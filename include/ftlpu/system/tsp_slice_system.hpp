@@ -870,12 +870,21 @@ private:
                         + " IW tile " + std::to_string(tile) + ": " + ex.what());
                 }
             };
+            auto scale_provider = [this,mxm](std::size_t tile,std::size_t stream) -> std::uint16_t {
+                StreamInputPort port(streams_[hemisphere_index(mxm_hemisphere(mxm))],
+                    stream_layout_.mxm_weight_input.column, stream_layout_.mxm_weight_input.direction,
+                    "MXM scale load");
+                const auto lo = port.consume_cell(tile,0,stream);
+                const auto hi = port.consume_cell(tile,0,stream+1);
+                if (!lo.valid || !hi.valid) throw std::logic_error("missing BF16 scale at MXM ingress");
+                return static_cast<std::uint16_t>(lo.data | (std::uint16_t(hi.data)<<8));
+            };
             try {
                 if (sinks.mxm != nullptr) {
-                    mxms_[mxm].control().tick(*sinks.mxm, provider, false, sinks.mxm_log_tile);
+                    mxms_[mxm].control().tick(*sinks.mxm, provider, false, sinks.mxm_log_tile,scale_provider);
                 } else {
                     static NullStream null_stream;
-                    mxms_[mxm].control().tick(null_stream.stream(), provider, false);
+                    mxms_[mxm].control().tick(null_stream.stream(), provider, false, std::nullopt, scale_provider);
                 }
             } catch (const std::exception& error) {
                 throw std::logic_error(
@@ -927,6 +936,17 @@ private:
             || instruction->opcode != MxmControlOpcode::IW) {
             throw std::logic_error(
                 "MXM weight input requested without an active IW instruction");
+        }
+        if (instruction->weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0) {
+            const bool parameter = instruction->weight_load_mode == MxmWeightLoadMode::Block;
+            const auto count = parameter ? hw::kLanesPerTile : (hw::kLanesPerTile + 1) / 2;
+            for (std::size_t lane = 0; lane < count; ++lane) {
+                const auto cell = streams.consume_cell(tile, lane, instruction->weight_stream_base);
+                if (!cell.valid)
+                    throw std::logic_error("missing packed FP4 weight or UE8M0 parameter byte at MXM ingress");
+                input[lane][0] = MxmArray::Supercell::InputWord{cell.data, lane+1==count};
+            }
+            return input;
         }
         if (instruction->weight_input_mode
             != MxmWeightInputMode::Direct16) {

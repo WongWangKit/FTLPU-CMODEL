@@ -6,10 +6,10 @@
 
 namespace ftlpu::isa {
 
-// Reserve the old full-tile selector (15 on LPU32) so previously timed
-// binaries fail explicitly instead of consuming a different output wave.
+// A new selector prevents an old FIFO program from using a MEM write
+// scheduled for the later output wave. Keep the previous selectors reserved.
 inline constexpr unsigned kSxmFifoTransposeRow = SxmEncodingLayout::kExtended
-    ? 3 * SxmEncodingLayout::kRowModeUnit - 1 : 14;
+    ? 3 * SxmEncodingLayout::kRowModeUnit - 2 : 13;
 inline constexpr std::size_t sxm_macro_native_bits(bool transpose) {
     // The old queue geometry remains readable in binary headers.
     return 12 + SxmEncodingLayout::kRowBits + (transpose ? 0 : hw::kSxmTileSelectorBits

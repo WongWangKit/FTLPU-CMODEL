@@ -2189,6 +2189,8 @@ private:
             switch (instruction.weight_input_mode) {
             case MxmWeightInputMode::Int8DequantBf16: os << " int8"; break;
             case MxmWeightInputMode::Fp8DequantBf16: os << " fp8_e4m3fn"; break;
+            case MxmWeightInputMode::PackedFp4Ue8m0:
+                os << (instruction.weight_load_mode == MxmWeightLoadMode::Block ? " load_ue8m0" : " packed_fp4_e2m1"); break;
             case MxmWeightInputMode::Direct16: os << " direct16"; break;
             }
         } else if (instruction.opcode == MxmControlOpcode::Compute) {

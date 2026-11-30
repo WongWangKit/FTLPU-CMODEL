@@ -370,8 +370,8 @@ inline EncodedMxmInstruction encode_mxm_instruction(const MxmControlInstruction&
                    instruction.weight_load_mode == MxmWeightLoadMode::Vector)
                << MxmEncodingLayout::kIwMode)
             | (static_cast<std::uint64_t>(instruction.weight_inner_column) << MxmEncodingLayout::kIwInner)
-            | (static_cast<std::uint64_t>(instruction.weight_input_mode == MxmWeightInputMode::Direct16) << MxmEncodingLayout::kIwInput)
-            | (static_cast<std::uint64_t>(instruction.weight_input_mode == MxmWeightInputMode::Fp8DequantBf16) << MxmEncodingLayout::kIwEnd)
+            | ((static_cast<std::uint64_t>(instruction.weight_input_mode) & 1u) << MxmEncodingLayout::kIwInput)
+            | ((static_cast<std::uint64_t>(instruction.weight_input_mode) >> 1) << MxmEncodingLayout::kIwEnd)
             | (static_cast<std::uint64_t>(instruction.weight_stream_base) << MxmEncodingLayout::kIwStream);
     case MxmControlOpcode::Compute:
         MxmControlInstruction::check_data_format(instruction.data_format);

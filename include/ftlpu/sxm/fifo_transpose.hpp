@@ -44,7 +44,7 @@ class SxmFifoTranspose {
     int next_bank_{};
 
     // For an ingress wave emitted at t, source s and target d obey
-    // t = issue + K + skew + K*(s+d) + local_column. Two overlapping
+    // t = issue + K + K*(s+d) + local_column. Two overlapping
     // matrices have sums differing by at least S because issue II >= S*K.
     // Their active intervals are disjoint, even with arbitrary issue gaps.
     Wave interval_exchange(Wave input) {

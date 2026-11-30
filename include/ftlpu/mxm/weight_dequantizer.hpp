@@ -18,10 +18,23 @@ enum class MxmWeightInputMode {
     Int8DequantBf16 = 0,
     Direct16 = 1,
     Fp8DequantBf16 = 2,
+    PackedFp4Ue8m0 = 3,
 };
 
 struct MxmDequantInstruction {
     std::uint16_t scale_bf16{Bf16::from_float(1.0f).bits()};
+
+    // Negative quiet NaNs are control words. Finite immediate BF16 scales
+    // retain their original 16-bit representation in both FU and ICU packets.
+    static constexpr std::uint16_t kLoadScaleBase = 0xffc0;
+    static constexpr std::uint16_t kUseScale = 0xffff;
+    static MxmDequantInstruction LoadScale(std::size_t stream) {
+        if (stream >= hw::kEastStreams-1 || stream >= kUseScale-kLoadScaleBase)
+            throw std::out_of_range("MXM scale load needs two adjacent forward streams");
+        return ScaleBits(static_cast<std::uint16_t>(kLoadScaleBase + stream));
+    }
+    static constexpr MxmDequantInstruction UseScale() { return ScaleBits(kUseScale); }
+    bool loads_scale() const { return scale_bf16 >= kLoadScaleBase && scale_bf16 != kUseScale; }
 
     static MxmDequantInstruction Scale(float scale)
     {

@@ -85,6 +85,10 @@ void check_interval_routes() {
     }
 }
 int main(){
+    static_assert(sxm_fifo::input_delay(0) == 0);
+    static_assert(sxm_fifo::output_delay(sxm_fifo::superlanes - 1) == 0);
+    static_assert(sxm_fifo::output_offset == sxm_fifo::width
+        + (sxm_fifo::binary_exchange ? 0 : 1));
     check_interval_routes();
     auto system=std::make_unique<TspSliceSystem>(SystemHardwareConfiguration{},SxmTransposeArchitecture::Fifo);
 
@@ -106,7 +110,9 @@ int main(){
         try { slice.issue(retired); } catch (const std::invalid_argument&) { refused = true; }
         check(refused && slice.idle());
     }
-    for (auto row : {0u, 15u}) {
+    constexpr unsigned old_fifo = isa::SxmEncodingLayout::kExtended
+        ? 3 * isa::SxmEncodingLayout::kRowModeUnit - 1 : 14;
+    for (auto row : {0u, 15u, old_fifo}) {
         const unsigned fields[]{0u, 2u, row};
         unsigned index = 0;
         bool rejected = false;

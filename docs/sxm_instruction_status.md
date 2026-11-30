@@ -1,6 +1,6 @@
 # SXM 指令与历史矩阵实验
 
-现有程序的整块 Transpose 继续使用 FIFO 通路。LPU32 各 SL 错开一拍接收数据，首个输出在启动后第 38 拍，下块可在第 32 拍启动。实现见 fifo_transpose.hpp 和 fifo_timing.hpp。
+整块 Transpose 使用 FIFO 通路。LPU32 按行接收 32×32 个双字节元素，相邻 SL 的输入错开一拍。SL 内两个 8×8 bank 交替采集和转置读出。移除输入和输出端各 3 拍公共延时后，首个输出在启动后第 32 拍出现，下一块也可在第 32 拍启动。使用旧 FIFO 时序的 raw-macro 需要重新编译。实现见 `include/ftlpu/sxm/fifo_transpose.hpp` 和 `include/ftlpu/sxm/fifo_timing.hpp`。
 
 ## MEM 中转的局部转置与跨层循环移位
 
