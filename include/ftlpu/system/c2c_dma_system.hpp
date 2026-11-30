@@ -81,6 +81,7 @@ public:
         if(protocol_isolated())throw AxiResponseProtocolError("cannot retire unidentified AXI response");
         if(task_error_recovering_)return;
         if(!data_error() && !program_loader_.failed())throw std::logic_error("no DMA task error to recover");
+        chip_.require_peer_switch_boundary();
         last_program_error_=program_loader_.failed();
         for(std::size_t h=0;h<dmas_.size();++h) {
             last_data_errors_[h]=dmas_[h].error();dmas_[h].begin_task_abort();

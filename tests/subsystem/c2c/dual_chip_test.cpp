@@ -313,6 +313,43 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram(bool reliable=false)
     }
 }
 
+// Both payload routing and the implicit MEM_SYNC key must select the local
+// fabric SR. A successful link pop alone cannot satisfy either assertion.
+void test_independent_receive_sr_and_implicit_mem_tag()
+{
+    auto system = std::make_unique<DualChipC2cSystem>();
+    auto& chip = system->chip(1);
+    constexpr auto side = Hemisphere::West;
+    constexpr std::size_t lane=5, sr=19, slice=16, row=77;
+    const auto q = InstructionControlUnit::mem_queue(side, slice);
+    constexpr auto gap = hw::kMemEastBoundaryStreamRegisterColumn
+        - (slice / hw::kMemSlicesPerGroup + 1) - 1;
+    chip.icu().enqueue_c2c_receive(side,lane,side,slice,0,true,row,1,1,sr);
+    chip.icu().enqueue_mem_synchronized_write(q,MemInstruction::Write(row,StreamId::West(sr)),1,gap);
+    C2cVector word{};
+    for(std::size_t t=0;t<hw::kTileRows;++t)
+        for(std::size_t b=0;b<hw::kLanesPerTile;++b)
+            word.payload[t][b]=0x40+t*hw::kLanesPerTile+b;
+    system->link_0_to_1().send(word);
+    std::array<unsigned,hw::kTileRows> hits{};
+    for(unsigned edge=0;edge<96;++edge) {
+        system->tick();
+        const auto& fabric=chip.stream_fabric(side);
+        for(std::size_t t=0;t<hw::kTileRows;++t) for(std::size_t b=0;b<hw::kLanesPerTile;++b) {
+            const auto col=hw::kMemEastBoundaryStreamRegisterColumn;
+            require(!fabric.cell(col,t,b,StreamId::West(lane)).valid,"transport lane was used as SR");
+            const auto& cell=fabric.cell(col,t,b,StreamId::West(sr));
+            if(cell.valid) {require(cell.data==word.payload[t][b],"wrong W19 payload");++hits[t];}
+        }
+    }
+    for(std::size_t t=0;t<hw::kTileRows;++t) {
+        require(hits[t]==hw::kLanesPerTile,"missing or duplicate W19 tile");
+        for(std::size_t b=0;b<hw::kLanesPerTile;++b)
+            require(chip.read_mem_sram_lane_byte(side,slice,t,row,b)==word.payload[t][b],
+                "untagged MEM_SYNC did not commit W19");
+    }
+}
+
 void test_dual_hemisphere_endpoints_transfer_in_parallel()
 {
     constexpr auto kStream = 7U;
@@ -470,6 +507,7 @@ try {
     test_link_credit_and_serialization();
     test_dual_chip_rx_notifies_mem_and_writes_sram();
     test_dual_chip_rx_notifies_mem_and_writes_sram(true);
+    test_independent_receive_sr_and_implicit_mem_tag();
     test_reliable_window();
     test_reliable_sequence_exhaustion();
     test_dual_hemisphere_endpoints_transfer_in_parallel();

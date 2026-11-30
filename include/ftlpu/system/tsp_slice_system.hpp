@@ -253,11 +253,12 @@ public:
     {
         require_idle("attaching C2C");
         const auto index = hemisphere_index(hemisphere);
+        if (!loader_at_boundary() || (c2cs_[index] && (!can_load_program() || icu_.program_loading())))
+            throw std::logic_error("Peer attachment requires a drained program boundary");
         c2cs_[index].emplace(stream_layout_.c2c_ports);
+        peer_owner_[index] = true;
         c2c_outbound_links_[index] = &outbound_link;
         c2c_inbound_links_[index] = &inbound_link;
-        c2c_dmas_[index] = nullptr;
-        c2c_dma_clock_slots_[index].bind(nullptr);
     }
 
     void attach_c2c_dma(
@@ -266,13 +267,64 @@ public:
     {
         require_idle("attaching C2C DMA");
         const auto index = hemisphere_index(hemisphere);
-        c2cs_[index].emplace(stream_layout_.c2c_ports, "C2C DMA",
-            true);
-        c2c_outbound_links_[index] = nullptr;
-        c2c_inbound_links_[index] = nullptr;
+        if (!loader_at_boundary() || (c2cs_[index] && (!can_load_program() || icu_.program_loading())))
+            throw std::logic_error("DMA attachment requires a drained program boundary");
+        c2cs_[index].emplace(stream_layout_.c2c_ports, "C2C DMA", true);
+        peer_owner_[index] = false;
         if (!dma.clocked_mode()) dma.enable_clocked_mode();
         c2c_dmas_[index] = &dma;
         c2c_dma_clock_slots_[index].bind(&dma);
+    }
+
+    // One local issuer; both external protocol engines remain attached.
+    bool select_peer_transport(Hemisphere side, bool peer) {
+        const auto i=hemisphere_index(side);
+        if (i >= hw::kHemispheres || !timing_idle()) return false;
+        if ((peer && (!c2c_inbound_links_[i] || !c2c_outbound_links_[i])) ||
+            (!peer && !c2c_dmas_[i])) return false;
+        if (peer_owner_[i]==peer) return true;
+        if (!can_load_program() || icu_.program_loading() || !loader_at_boundary()) return false;
+        c2cs_[i].emplace(stream_layout_.c2c_ports, peer?"C2C Peer":"C2C DMA", !peer);
+        peer_owner_[i]=peer;
+        return true;
+    }
+
+    // Fixed-link host contract. The caller owns the local program queues until
+    // drain; no raw queue appends or competing link producer during this epoch.
+    // A posted RX may consume a word already at the head of the link.
+    bool try_issue_peer_vector(Hemisphere side, bool send, std::size_t slice,
+        std::size_t bank, std::size_t row, std::size_t lane, std::size_t sr) {
+        const auto h = hemisphere_index(side);
+        if (h >= hw::kHemispheres || slice >= hw::kMemSliceColumns ||
+            bank >= hw::kMemBanksPerSlice || row >= hardware_configuration_.sram_depth_rows ||
+            lane >= hardware_configuration_.c2c_streams_per_direction || sr >= hw::kStreamsPerDirection ||
+            !timing_idle() || !loader_at_boundary() || icu_.program_loading() || !icu_.program_issue_enabled() || icu_.program_generation()!=0 || !icu_.program_queues_done() ||
+            !local_transport_drained() || !peer_owner_[h]) return false;
+        auto* link = send ? c2c_outbound_links_[h] : c2c_inbound_links_[h];
+        if (!link || link->peer_error() || (send && !link->can_send())) return false;
+        const auto hops = hw::kMemEastBoundaryStreamRegisterColumn - (slice / hw::kMemSlicesPerGroup + 1);
+        // The synchronized MEM frontend needs one edge after ordinary Peer
+        // notification. A zero-hop RX cannot meet that rendezvous.
+        if (!send && hops == 0) return false;
+        const auto q = InstructionControlUnit::mem_queue(side, slice, bank);
+        // Direct host epoch, not an overlay on a loaded task. Even an empty
+        // queue may already have launched, so reopen the two drained i-MEMs.
+        icu_.mem_iq(q).reset();
+        if (send) icu_.c2c_tx_iq(side).reset();
+        else icu_.c2c_rx_iq(side).reset();
+        if (send) {
+            icu_.enqueue_c2c_send(side, lane, 1, sr);
+            icu_.enqueue_mem(q, MemInstruction::Read(row, StreamId::East(sr)));
+        } else {
+            auto rx = C2cInstruction::Receive(lane, side, slice, bank, true, row, 1, 1, sr);
+            rx.sync_tag = 1; // private to this exclusive one-vector epoch, including SR0
+            const auto delay = hops - 1;
+            auto consumer = InstructionControlUnit::encode_mem_synchronized_packet(
+                1, rx.sync_tag, delay, 1, MemInstruction::Write(row, StreamId::West(sr)));
+            icu_.push_mem_synchronized_raw(q, consumer);
+            icu_.enqueue_c2c(side, rx);
+        }
+        return true;
     }
 
     void attach_c2c_ddr(Ddr4Model& ddr4)
@@ -293,6 +345,12 @@ public:
             throw std::logic_error(
                 "TSP already has a ProgramLoader");
         if (!loader.clocked_mode()) loader.enable_clocked_mode();
+        loader.set_program_admission([this] {
+            return std::none_of(peer_owner_.begin(),peer_owner_.end(),[](bool owner){ return owner; });
+        });
+        loader_at_boundary_=[&loader] {
+            return !loader.busy() && !loader.failed() && (!loader.started() || loader.kernel_done());
+        };
         program_loader_clock_slot_.bind(&loader);
         program_loader_dma_clock_slot_.bind(&loader.dma());
         program_loader_begin_low_=[&loader](std::size_t cycle) {
@@ -307,9 +365,16 @@ public:
         };
     }
 
+    // Local task recovery cannot revoke a word already offered to the fixed peer.
+    void require_peer_switch_boundary() const {
+        if (std::any_of(peer_owner_.begin(),peer_owner_.end(),[](bool x){return x;}) &&
+            !can_load_program()) throw std::logic_error("drain Peer before task switch");
+        if (!peer_links_drained()) throw std::logic_error("undrained Peer link");
+    }
     void stage_program_reset()
     {
         require_idle("staging a program reset");
+        require_peer_switch_boundary();
         for(auto& mem:mems_)mem.retire_task_transport_commits();
         for(auto* dma:c2c_dmas_) if(dma) {
             while(dma->take_completion_sync_tag()) {}
@@ -347,8 +412,10 @@ public:
     void detach_c2c(Hemisphere hemisphere)
     {
         require_idle("detaching C2C");
+        if (!can_load_program()) throw std::logic_error("cannot detach live transport");
         const auto index = hemisphere_index(hemisphere);
         c2cs_[index].reset();
+        peer_owner_[index]=false;
         c2c_outbound_links_[index] = nullptr;
         c2c_inbound_links_[index] = nullptr;
         c2c_dmas_[index] = nullptr;
@@ -358,8 +425,10 @@ public:
     void detach_c2c()
     {
         require_idle("detaching all C2C endpoints");
+        if (!can_load_program()) throw std::logic_error("cannot detach live transports");
         for (std::size_t index = 0; index < hw::kHemispheres; ++index) {
             c2cs_[index].reset();
+            peer_owner_[index]=false;
             c2c_outbound_links_[index] = nullptr;
             c2c_inbound_links_[index] = nullptr;
             c2c_dmas_[index] = nullptr;
@@ -583,13 +652,22 @@ public:
         return true;
     }
 
-    bool program_resources_drained() const noexcept {
+    bool local_transport_drained() const noexcept {
         if (!common_barrier_resources_drained()) return false;
         for (std::size_t h=0;h<hw::kHemispheres;++h) {
             if (c2cs_[h] && (!c2cs_[h]->tx().idle() || !c2cs_[h]->rx().idle())) return false;
             if (c2c_dmas_[h] && !c2c_dmas_[h]->drained()) return false;
         }
         return true;
+    }
+    bool peer_links_drained() const noexcept {
+        for (std::size_t h=0;h<hw::kHemispheres;++h)
+            for (auto* link : {c2c_inbound_links_[h],c2c_outbound_links_[h]})
+                if (link && (link->outstanding_vector_count() || link->awaiting_ack() || link->peer_error())) return false;
+        return true;
+    }
+    bool program_resources_drained() const noexcept {
+        return local_transport_drained() && peer_links_drained();
     }
     bool can_load_program() const
     {
@@ -651,6 +729,7 @@ public:
     // The caller must separately drain every already-admitted AXI transaction.
     void abort_task_execution() {
         require_idle("aborting task execution");
+        require_peer_switch_boundary();
         for (auto& mem : mems_) mem.reset_execution_state(cycle());
         for (auto& streams : streams_) streams.reset();
         vxm_.reset(cycle());
@@ -745,7 +824,7 @@ private:
              ++hemisphere) {
             c2c_endpoints[hemisphere] = c2cs_[hemisphere].has_value()
                 ? &*c2cs_[hemisphere] : nullptr;
-            c2c_dmas[hemisphere] = c2c_dmas_[hemisphere];
+            c2c_dmas[hemisphere] = peer_owner_[hemisphere] ? nullptr : c2c_dmas_[hemisphere];
         }
         icu_.dispatch(
             mems_, vxm_, sxms_, mxms_, sinks.icu, c2c_endpoints, c2c_dmas);
@@ -859,7 +938,7 @@ private:
         }
 
         std::optional<C2cReceiveNotification> notification;
-        if (c2c_dmas_[hemisphere] != nullptr) {
+        if (!peer_owner_[hemisphere] && c2c_dmas_[hemisphere] != nullptr) {
             endpoint->tx().evaluate(fabric, *c2c_dmas_[hemisphere]);
             while (const auto request =
                        endpoint->tx().take_mem_read_request()) {
@@ -1513,9 +1592,12 @@ private:
     InstructionControlUnit icu_{};
     OptionalClockedModuleSlot program_loader_clock_slot_{};
     OptionalClockedModuleSlot program_loader_dma_clock_slot_{};
+    std::function<bool()> loader_at_boundary_{};
+    bool loader_at_boundary() const { return !loader_at_boundary_ || loader_at_boundary_(); }
     std::function<void(std::size_t)> program_loader_begin_low_{};
     std::function<void(std::size_t)> program_loader_advance_low_{};
     std::function<void()> program_loader_high_{};
+    std::array<bool,hw::kHemispheres> peer_owner_{};
     std::array<std::optional<C2cEndpoint>, hw::kHemispheres> c2cs_{};
     std::array<C2cEndpointClockSlot, hw::kHemispheres> c2c_clock_slots_{};
     std::array<OptionalClockedModuleSlot, hw::kHemispheres>

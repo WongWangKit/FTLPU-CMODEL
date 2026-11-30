@@ -50,6 +50,7 @@ struct C2cStreamPortMap {
 
 struct C2cReceiveNotification {
     C2cConsumer consumer{};
+    // Local MEM_SYNC fallback when no explicit tag is supplied.
     std::size_t stream_index{0};
     std::uint32_t sync_tag{0};
     std::uint64_t vector_tag{0};
@@ -577,7 +578,7 @@ public:
             auto vector = external.pop_received();
             notification = C2cReceiveNotification {
                 state.queue.front().consumer,
-                state.queue.front().stream_index,
+                state.queue.front().fabric_stream_index,
                 state.queue.front().sync_tag,
                 vector.vector_tag,
             };
@@ -592,7 +593,7 @@ public:
             const auto& stage = state.pipeline[tile];
             if (!stage.has_value()) continue;
             output.write_payload_segment(tile,
-                stage->instruction.stream_index,
+                stage->instruction.fabric_stream_index,
                 stage->vector.payload[tile],
                 stage->vector.vector_tag);
         }

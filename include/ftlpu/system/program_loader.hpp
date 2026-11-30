@@ -184,9 +184,13 @@ public:
     bool ready_to_start() const noexcept { return state_ == State::Ready; }
     bool started() const noexcept { return stats_.program_start.has_value(); }
     bool kernel_done() const noexcept {return stats_.kernel_done_cycle.has_value();}
+    // Called before any image/lifecycle mutation; independent of the drain
+    // predicate used to retire the *previous* kernel.
+    void set_program_admission(std::function<bool()> checker) {program_admission_=std::move(checker);}
     void set_drain_checker(std::function<bool()> checker) {drain_checker_=std::move(checker);}
     bool can_load_program() const {
-        return !failed() && !busy() && (!started() || kernel_done()) && dma_.drained()
+        return (!program_admission_ || program_admission_()) && !failed() && !busy()
+            && (!started() || kernel_done()) && dma_.drained()
             && commits_.empty() && reassembly_.empty()
             && std::none_of(route_.begin(),route_.end(),[](const auto& p){return p.has_value();})
             && icu_.program_queues_done() && (!drain_checker_ || drain_checker_());
@@ -201,6 +205,7 @@ public:
     }
     std::uint64_t last_generation() const noexcept {return std::max(last_generation_,icu_.program_generation());}
     void begin_direct_program(std::size_t cycle,std::uint64_t generation=0) {
+        check_program_admission();
         more_segments_pending_=false;
         last_generation_=std::max(last_generation_,generation);
         stats_={};stats_.program_start=cycle;state_=State::Started;
@@ -228,6 +233,7 @@ public:
     void submit(std::vector<ProgramImage> images, std::size_t physical_cycle,
                 bool compute_segment=false, bool more_segments=false)
     {
+        check_program_admission();
         if(ddr_.axi().isolated())throw AxiResponseProtocolError("program submission on isolated DDR link");
         if (!compute_segment && !can_load_program()) throw std::logic_error("previous program has not completed and drained");
         if(compute_segment) {
@@ -752,6 +758,11 @@ private:
     std::array<std::array<std::deque<PendingWrite>,hw::config::kProgramLoadRelaysPerHemisphere>,hw::kHemispheres> relay_fifos_;
     InstructionFetchDma dma_;
     Ddr4Model& ddr_;
+    std::function<bool()> program_admission_{};
+    void check_program_admission() const {
+        if(program_admission_ && !program_admission_())
+            throw std::logic_error("loaded programs cannot borrow the decoded Peer epoch");
+    }
     std::function<bool()> drain_checker_{};
     std::function<void()> program_reset_{};
     InstructionControlUnit& icu_;
