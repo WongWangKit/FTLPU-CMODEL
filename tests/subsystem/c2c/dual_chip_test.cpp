@@ -1,4 +1,5 @@
 #include "ftlpu/c2c/slice.hpp"
+#include "ftlpu/c2c/product_peer_program.hpp"
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/icu/location.hpp"
 #include "ftlpu/system/dual_chip_c2c_system.hpp"
@@ -498,6 +499,23 @@ void test_reliable_sequence_exhaustion() {
     require(seen==decltype(seen){{limit-1,limit-1},{limit,0},{limit,1}},
             "generation exhaustion aliased old sequence or changed live state");
 }
+void test_product_send_admission()
+{
+    using namespace ftlpu::product_peer;
+    // West half, bank 0. The native word has independent E31 and lane 5;
+    // the MEM read supplies the row, not the endpoint envelope.
+    std::array<Word, 1> mem{{{(3u << 17) | (31u << 5), 0, 0}}};
+    Image image{Endpoint{1, {(31u << 7) | (5u << 4) | 8u, 0, 0}},
+                std::nullopt, 104, mem};
+    require(validate(image, 32, true) == Admission::ok, "valid product TX");
+    require(validate(image, 32, false) == Admission::not_drained, "live owner");
+    image.tx->half = 0;
+    require(validate(image, 32, true) == Admission::tx_pair, "wrong local half");
+    image.tx->half = 1;
+    mem[0][0] += 1024u << 17;
+    require(validate(image, 16, true) == Admission::tx_pair, "row outside mixed16");
+    require(validate(image, 32, true) == Admission::ok, "in-range mixed32 row");
+}
 } // namespace
 
 int main()
@@ -508,6 +526,7 @@ try {
     test_dual_chip_rx_notifies_mem_and_writes_sram();
     test_dual_chip_rx_notifies_mem_and_writes_sram(true);
     test_independent_receive_sr_and_implicit_mem_tag();
+    test_product_send_admission();
     test_reliable_window();
     test_reliable_sequence_exhaustion();
     test_dual_hemisphere_endpoints_transfer_in_parallel();

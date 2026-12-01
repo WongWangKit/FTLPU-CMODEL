@@ -183,6 +183,8 @@ ftlpu_add_demo(instruction_dma_golden_trace
 # Subsystem tests: multiple hardware blocks connected by physical SR routes.
 ftlpu_add_test(c2c_test tests/subsystem/c2c/dual_chip_test.cpp
     subsystem.c2c.dual_chip subsystem c2c fast)
+ftlpu_add_test(product_transport_wave_test tests/subsystem/c2c/product_transport_wave_test.cpp
+    subsystem.c2c.product_transport_wave subsystem c2c timing)
 ftlpu_add_test(c2c_clocked_test tests/subsystem/c2c/c2c_clocked_test.cpp
     subsystem.c2c.clocked subsystem c2c timing fast)
 ftlpu_add_test(c2c_dma_ddr4_test tests/subsystem/c2c/dma_ddr4_test.cpp
