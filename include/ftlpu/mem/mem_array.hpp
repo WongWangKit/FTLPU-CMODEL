@@ -525,10 +525,20 @@ public:
             output.write_payload_segment(response.tile, response.stream.index(),
                 response.bytes, response.vector_tag);
         }
-        last_control_trace_.reset();
         dispatch_from_queues();
         capture_trace_ = capture_trace;
         execute_current_instructions(fabric);
+        evaluate_control_port();
+        advance_instructions();
+        ++cycle_;
+    }
+
+    // One edge of the existing bank-owned control port. Isolated routing
+    // simulations can clock just this port when no MEM instruction, SR
+    // transfer, or DMA is in flight. The system uses the identical transition.
+    void evaluate_control_port()
+    {
+        last_control_trace_.reset();
         if(control_pending_) {
             auto& p=*control_pending_;
             if(--p.remaining==0) {
@@ -538,8 +548,6 @@ public:
                 control_pending_.reset();
             }
         }
-        advance_instructions();
-        ++cycle_;
     }
 
     void log_cycle(std::ostream& os, std::optional<std::size_t> log_tile = std::nullopt) const
