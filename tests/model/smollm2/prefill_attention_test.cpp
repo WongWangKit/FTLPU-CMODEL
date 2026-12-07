@@ -1337,7 +1337,7 @@ bool full_layer_attention_tiles()
 #ifndef FTLPU_SMOLLM2_LAYER_PHASE_ONLY
 int main()
 try {
-    auto system = ftlpu::TspSliceSystem{};
+    auto system = ftlpu::TspSliceSystem{ftlpu::SystemHardwareConfiguration{}, ftlpu::SxmTransposeArchitecture::LocalBlocks};
     const auto reference_lut =
         ftlpu::test::softmax_dataflow::configure_luts(system);
     initialize_inputs(system);

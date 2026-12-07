@@ -53,7 +53,8 @@ public:
 
     bool can_issue(const SxmInstruction& instruction) const
     {
-        return issued_stream_ops_ + stream_op_count(instruction) <= kMaxConcurrentOps;
+        return !instruction.is_stream_operation()
+            && issued_stream_ops_ + stream_op_count(instruction) <= kMaxConcurrentOps;
     }
 
     std::size_t issued_count() const noexcept
@@ -136,6 +137,9 @@ private:
     static void validate_instruction_shape(const SxmInstruction& instruction)
     {
         switch (instruction.opcode) {
+        case SxmOpcode::LocalTransposeToStream:
+        case SxmOpcode::VectorRotate:
+            throw std::logic_error("wavefront operation requires the SR-facing SXM slice");
         case SxmOpcode::Distribute:
             require_stream_count(instruction, 1);
             break;
@@ -196,6 +200,9 @@ private:
     static void execute(const StreamState& inputs, Evaluation& result, const SxmInstruction& instruction)
     {
         switch (instruction.opcode) {
+        case SxmOpcode::LocalTransposeToStream:
+        case SxmOpcode::VectorRotate:
+            throw std::logic_error("wavefront operation requires the SR-facing SXM slice");
         case SxmOpcode::Distribute:
             execute_distribute(inputs, result, instruction);
             break;

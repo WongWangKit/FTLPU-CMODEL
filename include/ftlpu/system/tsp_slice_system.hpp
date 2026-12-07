@@ -56,7 +56,7 @@ public:
 
     explicit TspSliceSystem(
         SystemHardwareConfiguration hardware = {},
-        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::Fifo)
+        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::MemBuffered)
         : hardware_configuration_(hardware)
         , stream_layout_(make_configured_stream_layout())
         , active_stream_routes_ {
@@ -76,6 +76,8 @@ public:
             SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
         }
     {
+        if (stream_layout_.vxm_input.column != stream_layout_.vxm_output.column)
+            throw std::invalid_argument("quantizer requires one shared VXM boundary SR column");
         if (stream_layout_.fabric_names.size() != hw::kHemispheres) {
             throw std::invalid_argument(
                 "stream layout fabric count does not match the CModel");
@@ -399,7 +401,7 @@ public:
         if (!vxm_.idle()) return false;
         for (const auto& mxm : mxms_) if (!mxm.idle()) return false;
         for (std::size_t h = 0; h < hw::kHemispheres; ++h)
-            if (!mems_[h].idle() || !sxms_[h].idle() || !streams_[h].empty()) return false;
+            if (!mems_[h].idle() || !sxms_[h].idle() || !quantizers_[h].idle() || !streams_[h].empty()) return false;
         return true;
     }
 
@@ -430,7 +432,7 @@ public:
         if (!vxm_.idle()) return false;
         for (const auto& mxm : mxms_) if (!mxm.idle()) return false;
         for (std::size_t h = 0; h < hw::kHemispheres; ++h)
-            if (!mems_[h].compute_idle(ignored_routing_owner) || !sxms_[h].idle()
+            if (!mems_[h].compute_idle(ignored_routing_owner) || !sxms_[h].idle() || !quantizers_[h].idle()
                 || !streams_[h].compute_empty()) return false;
         return true;
     }
@@ -470,6 +472,7 @@ public:
         for (auto& mem : mems_) mem.reset_execution_state();
         for (auto& streams : streams_) streams.reset();
         vxm_.reset();
+        for (auto& q : quantizers_) q.reset();
         for (auto& sxm : sxms_) sxm.reset();
         for (auto& mxm : mxms_) mxm.reset();
         icu_.reset();
@@ -643,7 +646,7 @@ private:
                     throw StaticScheduleError("unsafe common barrier: MXM has in-flight computation");
             for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
                 if (!(icu_.transport_overlap_enabled() ? mems_[hemisphere].compute_idle() : mems_[hemisphere].idle())
-                    || !sxms_[hemisphere].idle()
+                    || !sxms_[hemisphere].idle() || !quantizers_[hemisphere].idle()
                     || !(icu_.transport_overlap_enabled() ? streams_[hemisphere].compute_empty() : streams_[hemisphere].empty()))
                     throw StaticScheduleError("unsafe common barrier: MEM/SXM/SR has in-flight data; schedule a drain window before C");
             }
@@ -679,6 +682,13 @@ private:
         transfer_mem_edges_to_vxm(sinks);
         vxm_.tick(sinks.vxm, sinks.vxm_log_tile);
         transfer_vxm_to_mem_edges(sinks);
+        for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
+            auto& iq = icu_.quantize_iq(static_cast<Hemisphere>(h));
+            auto command = icu_.compute_enabled() ? iq.dispatch_next() : std::nullopt;
+            auto& scale_iq = icu_.quant_scale_iq(static_cast<Hemisphere>(h));
+            auto load = icu_.compute_enabled() ? scale_iq.dispatch_next() : std::nullopt;
+            quantizers_[h].tick(streams_[h], stream_layout_.vxm_input.column, command, load);
+        }
         transfer_unconsumed_streams_across_vxm(sinks);
         phase_ = CyclePhase::VxmEvaluated;
     }
@@ -870,21 +880,12 @@ private:
                         + " IW tile " + std::to_string(tile) + ": " + ex.what());
                 }
             };
-            auto scale_provider = [this,mxm](std::size_t tile,std::size_t stream) -> std::uint16_t {
-                StreamInputPort port(streams_[hemisphere_index(mxm_hemisphere(mxm))],
-                    stream_layout_.mxm_weight_input.column, stream_layout_.mxm_weight_input.direction,
-                    "MXM scale load");
-                const auto lo = port.consume_cell(tile,0,stream);
-                const auto hi = port.consume_cell(tile,0,stream+1);
-                if (!lo.valid || !hi.valid) throw std::logic_error("missing BF16 scale at MXM ingress");
-                return static_cast<std::uint16_t>(lo.data | (std::uint16_t(hi.data)<<8));
-            };
             try {
                 if (sinks.mxm != nullptr) {
-                    mxms_[mxm].control().tick(*sinks.mxm, provider, false, sinks.mxm_log_tile,scale_provider);
+                    mxms_[mxm].control().tick(*sinks.mxm, provider, false, sinks.mxm_log_tile);
                 } else {
                     static NullStream null_stream;
-                    mxms_[mxm].control().tick(null_stream.stream(), provider, false, std::nullopt, scale_provider);
+                    mxms_[mxm].control().tick(null_stream.stream(), provider, false);
                 }
             } catch (const std::exception& error) {
                 throw std::logic_error(
@@ -936,17 +937,6 @@ private:
             || instruction->opcode != MxmControlOpcode::IW) {
             throw std::logic_error(
                 "MXM weight input requested without an active IW instruction");
-        }
-        if (instruction->weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0) {
-            const bool parameter = instruction->weight_load_mode == MxmWeightLoadMode::Block;
-            const auto count = parameter ? hw::kLanesPerTile : (hw::kLanesPerTile + 1) / 2;
-            for (std::size_t lane = 0; lane < count; ++lane) {
-                const auto cell = streams.consume_cell(tile, lane, instruction->weight_stream_base);
-                if (!cell.valid)
-                    throw std::logic_error("missing packed FP4 weight or UE8M0 parameter byte at MXM ingress");
-                input[lane][0] = MxmArray::Supercell::InputWord{cell.data, lane+1==count};
-            }
-            return input;
         }
         if (instruction->weight_input_mode
             != MxmWeightInputMode::Direct16) {
@@ -1260,15 +1250,8 @@ private:
                         continue;
                     }
 
-                    auto complete = true;
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        complete = complete
-                            && source_fabric.cell(
-                                transfer.source.column,
-                                tile, lane, stream_id)
-                              .valid;
-                    }
-                    if (!complete) continue;
+                    if (!source_fabric.segment_available_for_forwarding(
+                            transfer.source.column, tile, stream_id)) continue;
 
                     for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
                         const auto& cell = source_fabric.cell(
@@ -1446,6 +1429,7 @@ private:
     std::array<MemArrayModel, hw::kHemispheres> mems_;
     std::array<StreamRegisterFabric, hw::kHemispheres> streams_;
     VxmSlice vxm_{};
+    std::array<rtl::ActivationQuantizer, hw::kHemispheres> quantizers_;
     std::array<SxmSlice, hw::kHemispheres> sxms_;
     std::array<Mxm, kMxmCount> mxms_{};
     InstructionControlUnit icu_{};

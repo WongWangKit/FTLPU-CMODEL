@@ -7,7 +7,7 @@
 
 ## 配置与接口
 
-RTL 对齐测试使用 `config/ftlpu-rtl-lpu32.json`，另提供 LPU16、LPU64 配置。
+默认使用 `config/ftlpu-rtl-lpu32.json`，另提供 LPU16、LPU64 配置。
 `Config::profile(16/32/64)` 可在原生模块接口上显式选择几何参数。
 编译期配置通过 `-DFTLPU_HARDWARE_CONFIG=<绝对路径>` 指定；已有 CMake cache
 不会自动更换配置，应使用新的 build 目录或显式设置该变量。
@@ -142,7 +142,7 @@ LUT 编程接口要求 Tile 空闲，向各 Lane 副本广播写入。
 ## 构建与黑盒对拍
 
 ```powershell
-cmake -S . -B build-rtl -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFTLPU_HARDWARE_CONFIG=$PWD/config/ftlpu-rtl-lpu32.json
+cmake -S . -B build-rtl -G Ninja -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-rtl
 ctest --test-dir build-rtl --output-on-failure
 python scripts/test_rtl_alignment.py --vmodel <VMODEL目录> --probe build-rtl/rtl_probe.exe --output build-rtl/compare --samples 1024
@@ -154,7 +154,7 @@ python scripts/test_rtl_edges.py --vmodel <VMODEL目录> --probe build-rtl/rtl_p
 不调用 RTL 内部算术函数。输入、两侧逐拍 trace、日志及 SHA256 写到指定输出目录。
 原生 C++ 单测还独立检查 50,000 组 FP32 加乘除，并包含数值相消测试。
 MXM 入口对拍覆盖全部 13 种权重/scale/zero 组合、双缓冲交替、
-非法指令、字节缺失及同组冲突。每次运行在输出目录记录对应源码摘要和比较结果。
+非法指令、字节缺失及同组冲突。已有存档的 `rtl_alignment_verification.json` 对应此前的验证快照。
 
 Icarus 对 VXM 原代码的 package 常量、packed struct cast 和组合逻辑调度存在兼容问题。
 runner 只在测试输出目录生成副本：补全 package 名、将等宽 packed struct 的恒等 cast
@@ -165,7 +165,7 @@ runner 只在测试输出目录生成副本：补全 package 名、将等宽 pac
 ## 兼容边界
 
 `TspSliceSystem`、旧 ISA、旧 workload 和 SXM/C2C/ICU 实现继续保留。
-使用仓库默认目标即可构建现有整芯片目标。切换至 RTL 专用配置时，默认构建独立 RTL 模型与测试。
+构建这些兼容目标应显式使用旧 JSON 和 `-DFTLPU_BUILD_LEGACY_TARGETS=ON`。
 新 CModel 已包含完整 MXM 阵列→回传→后端通路，MEM 为完整 Bank column，VXM 为完整 Tile；
 尚未把新的三个模块替换进旧整芯片网络。MEM→SRF→MXM/VXM 的整机程序仍需后续在该集成边界迁移，
 不能把旧整芯片 kernel 回归通过解释成新模块整机对拍完成。

@@ -266,9 +266,7 @@
       "accumulator_depth": 1024,
       "banks_per_result_group": 2,
       "accumulator_read_to_write_cycles": 5,
-      "dequant_stages": 5,
-      "param_load_instruction_bits": 5,
-      "dequant_instruction_bits": 3
+      "dequant_stages": 3
     },
     "vxm": {
       "physical_stages": 16,

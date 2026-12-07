@@ -17,7 +17,7 @@ module vxm_tile_oracle;
     .lut_write_valid_i(1'b0),.lut_write_bank_i(2'b0),.lut_write_address_i(6'b0),.lut_write_k_i(16'b0),.lut_write_b_i(16'b0),.lut_write_log_i(50'b0),
     .output_ready_i(output_ready),.output_valid_o(ov),.output_data_o(out_data),.tail_valid_o(tail_valid),.fault_o(fault));
   integer t,s,l,q,fd;reg [31:0] value;reg [15:0] half_value;reg [31:0] consume_before;
-  string output_path;
+  reg [1023:0] output_path;
   initial begin
     if(!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"path");
     if($value$plusargs("CHAIN=%d",selected_chain))begin end
@@ -30,7 +30,6 @@ module vxm_tile_oracle;
     words[(length-1)*7+:7]=selected_op|(mode==4?24:0);
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fd=$fopen(output_path,"w");
-    if (!fd) $fatal(1,"cannot open test trace file");
     for(t=0;t<(mode==4?100:50);t=t+1)begin
       load=t==0;execute=t==1;
       output_ready=(mode==1&&t<28)?0:32'hffffffff;

@@ -1,4 +1,5 @@
-#include "ftlpu/sxm/slice.hpp"
+// Historical SXM compatibility regression; not the default datapath.
+#include "ftlpu/sxm/legacy_slice.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -6,9 +7,9 @@
 
 namespace {
 
-using TileVector = ftlpu::SxmSlice::TileVector<std::int32_t>;
-using StreamVector = ftlpu::SxmSlice::StreamVector<std::int32_t>;
-using Matrix16 = ftlpu::SxmSlice::Matrix16<std::int32_t>;
+using TileVector = ftlpu::LegacySxmSlice::TileVector<std::int32_t>;
+using StreamVector = ftlpu::LegacySxmSlice::StreamVector<std::int32_t>;
+using Matrix16 = ftlpu::LegacySxmSlice::Matrix16<std::int32_t>;
 
 TileVector lane_vector(std::int32_t base)
 {
@@ -46,7 +47,7 @@ int main()
     map[0] = ftlpu::hw::kLanesPerTile - 1;
     map[1] = 0;
     map[2] = ftlpu::Distribute16::kZeroFill;
-    const auto distributed = ftlpu::SxmSlice::distribute(lane_vector(100), map, -1);
+    const auto distributed = ftlpu::LegacySxmSlice::distribute(lane_vector(100), map, -1);
     assert(distributed[0] == 107);
     assert(distributed[1] == 100);
     assert(distributed[2] == -1);
@@ -58,13 +59,13 @@ int main()
             matrix[stream][lane] = static_cast<std::int32_t>(stream * 100 + lane);
         }
     }
-    const auto transposed = ftlpu::SxmSlice::transpose(matrix);
+    const auto transposed = ftlpu::LegacySxmSlice::transpose(matrix);
     assert(transposed[0][1] == 100);
     assert(transposed[7][3] == 307);
     assert(transposed[7][6] == 607);
 
     const auto input_stream = stream_vector();
-    const auto north = ftlpu::SxmSlice::shift_select(input_stream, ftlpu::SxmShiftSource::NorthShifted, 1, -1);
+    const auto north = ftlpu::LegacySxmSlice::shift_select(input_stream, ftlpu::SxmShiftSource::NorthShifted, 1, -1);
     assert(north[0][0] == 1);
     assert(north[0][6] == 7);
     assert(north[0][7] == 8);
@@ -72,7 +73,7 @@ int main()
     assert(north[ftlpu::hw::kTileRows - 1][0] == 25);
     assert(north[ftlpu::hw::kTileRows - 1][7] == -1);
 
-    const auto south = ftlpu::SxmSlice::shift_select(input_stream, ftlpu::SxmShiftSource::SouthShifted, 2, -1);
+    const auto south = ftlpu::LegacySxmSlice::shift_select(input_stream, ftlpu::SxmShiftSource::SouthShifted, 2, -1);
     assert(south[0][0] == -1);
     assert(south[0][1] == -1);
     assert(south[0][2] == 0);
@@ -83,7 +84,7 @@ int main()
     for (std::size_t index = 0; index < ftlpu::Permute320::kTotalLanes; ++index) {
         permutation[index] = ftlpu::Permute320::kTotalLanes - 1 - index;
     }
-    const auto permuted = ftlpu::SxmSlice::permute(input_stream, permutation);
+    const auto permuted = ftlpu::LegacySxmSlice::permute(input_stream, permutation);
     assert(permuted[0][0] == 31);
     assert(permuted[0][7] == 24);
     assert(permuted[ftlpu::hw::kTileRows - 1][7] == 0);
@@ -91,7 +92,7 @@ int main()
     bool caught = false;
     permutation[1] = permutation[0];
     try {
-        static_cast<void>(ftlpu::SxmSlice::permute(input_stream, permutation));
+        static_cast<void>(ftlpu::LegacySxmSlice::permute(input_stream, permutation));
     }
     catch (const std::logic_error&) {
         caught = true;
@@ -206,7 +207,7 @@ int main()
 
     auto sr_map = ftlpu::Distribute16::identity_map();
     sr_map[0] = ftlpu::hw::kLanesPerTile - 1;
-    ftlpu::SxmSlice sr_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice sr_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     sr_sxm.issue(ftlpu::SxmInstruction::Distribute(
         ftlpu::SxmStreamId {east0.packed()},
         ftlpu::SxmStreamId {east1.packed()},
@@ -223,7 +224,7 @@ int main()
 
     // The physical SXM path has one width: eight FP16 values represented by
     // sixteen byte streams. The former two-stream serial mode is rejected.
-    ftlpu::SxmSlice physical_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice physical_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     caught = false;
     try {
         physical_sxm.issue(ftlpu::SxmInstruction::Transpose(
@@ -248,7 +249,7 @@ int main()
     // produces the canonical block.  Permute exchanges complete 8x8 blocks
     // across superlanes on the following cycle.
     ftlpu::StreamRegisterFabric parallel_fabric(2);
-    ftlpu::SxmSlice parallel_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice parallel_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     const auto parallel_value = [](
                                     std::size_t plane,
                                     std::size_t row,
@@ -259,9 +260,9 @@ int main()
     for (std::size_t cycle = 0; cycle < ftlpu::hw::kTileRows; ++cycle) {
         const auto tile = cycle;
         for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
-            for (std::size_t plane = 0; plane < ftlpu::SxmSlice::kTransposeBytePlanes; ++plane) {
+            for (std::size_t plane = 0; plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes; ++plane) {
                 const auto input_stream = ftlpu::StreamId::East(
-                    row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                    row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                 for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
                     parallel_fabric.initialize_cell(
                         0, tile, lane, input_stream,
@@ -297,9 +298,9 @@ int main()
     parallel_fabric.commit_cycle();
 
     for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
-        for (std::size_t plane = 0; plane < ftlpu::SxmSlice::kTransposeBytePlanes; ++plane) {
+        for (std::size_t plane = 0; plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes; ++plane) {
             const auto output_stream = ftlpu::StreamId::East(
-                row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
             for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile) {
                 const auto source_tile = ftlpu::hw::kTileRows - 1 - tile;
                 for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
@@ -313,16 +314,16 @@ int main()
     // A selected permute emits only the requested destination tile. This is
     // used by the compiler to drain one 8x8 block without replaying capture.
     ftlpu::StreamRegisterFabric selected_fabric(2);
-    ftlpu::SxmSlice selected_sxm(
+    ftlpu::LegacySxmSlice selected_sxm(
         ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     for (std::size_t cycle = 0;
          cycle < ftlpu::hw::kTileRows; ++cycle) {
         for (std::size_t row = 0;
              row < ftlpu::hw::kLanesPerTile; ++row) {
             for (std::size_t plane = 0;
-                 plane < ftlpu::SxmSlice::kTransposeBytePlanes; ++plane) {
+                 plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes; ++plane) {
                 const auto input_stream = ftlpu::StreamId::East(
-                    row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                    row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                 for (std::size_t lane = 0;
                      lane < ftlpu::hw::kLanesPerTile; ++lane) {
                     selected_fabric.initialize_cell(
@@ -368,7 +369,7 @@ int main()
     // carries B[i][(i+p)%4] on source superlane i; Permute moves the locally
     // transposed block to destination superlane (i+p)%4.
     ftlpu::StreamRegisterFabric diagonal_fabric(2);
-    ftlpu::SxmSlice diagonal_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice diagonal_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     const auto diagonal_value = [](
                                     std::size_t plane,
                                     std::size_t block_row,
@@ -383,10 +384,10 @@ int main()
             const auto source_tile = cycle;
             for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
                 for (std::size_t plane = 0;
-                     plane < ftlpu::SxmSlice::kTransposeBytePlanes;
+                     plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes;
                      ++plane) {
                     const auto input_stream = ftlpu::StreamId::East(
-                        row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                        row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                     const auto block_column =
                         (source_tile + diagonal) % ftlpu::hw::kTileRows;
                     for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
@@ -437,10 +438,10 @@ int main()
                 % ftlpu::hw::kTileRows;
             for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
                 for (std::size_t plane = 0;
-                     plane < ftlpu::SxmSlice::kTransposeBytePlanes;
+                     plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes;
                      ++plane) {
                     const auto output_stream = ftlpu::StreamId::East(
-                        row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                        row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                     for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
                         assert(diagonal_fabric.cell(
                                    1, destination_tile, lane, output_stream).data
@@ -456,7 +457,7 @@ int main()
     // superlane.  A south-to-north one-cycle skew turns row-major block beats
     // B[p][i] into the physical-cycle diagonal p+i=c.
     ftlpu::StreamRegisterFabric wavefront_fabric(2);
-    ftlpu::SxmSlice wavefront_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice wavefront_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     const auto wavefront_value = [](
                                      std::size_t plane,
                                      std::size_t block_row,
@@ -477,10 +478,10 @@ int main()
                 if (block_row >= ftlpu::hw::kTileRows) continue;
                 for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
                     for (std::size_t plane = 0;
-                         plane < ftlpu::SxmSlice::kTransposeBytePlanes;
+                         plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes;
                          ++plane) {
                         const auto input_stream = ftlpu::StreamId::East(
-                            row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                            row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                         for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
                             wavefront_fabric.initialize_cell(
                                 0, source_tile, lane, input_stream,
@@ -532,10 +533,10 @@ int main()
             if (block_row != destination_tile) continue;
             for (std::size_t row = 0; row < ftlpu::hw::kLanesPerTile; ++row) {
                 for (std::size_t plane = 0;
-                     plane < ftlpu::SxmSlice::kTransposeBytePlanes;
+                     plane < ftlpu::LegacySxmSlice::kTransposeBytePlanes;
                      ++plane) {
                     const auto output_stream = ftlpu::StreamId::East(
-                        row * ftlpu::SxmSlice::kTransposeBytePlanes + plane);
+                        row * ftlpu::LegacySxmSlice::kTransposeBytePlanes + plane);
                     for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
                         assert(wavefront_fabric.cell(
                                    1, destination_tile, lane, output_stream).data
@@ -552,7 +553,7 @@ int main()
     // the four-cycle output skew and that the discarded source blocks are
     // released for a subsequent transpose.
     ftlpu::StreamRegisterFabric fanout_fabric(2);
-    ftlpu::SxmSlice fanout_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
+    ftlpu::LegacySxmSlice fanout_sxm(ftlpu::SxmStreamPortMap::SameDirection(0, 1));
     for (std::size_t iteration = 0; iteration < 3; ++iteration) {
         for (std::size_t cycle = 0; cycle < 10; ++cycle) {
             if (cycle < 4) {

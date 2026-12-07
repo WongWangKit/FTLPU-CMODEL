@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ftlpu/vxm/compact_instruction.hpp"
+#include "ftlpu/icu/vxm_run_2d.hpp"
 
 #include <array>
 #include <cstdint>
@@ -13,9 +14,7 @@ namespace ftlpu::isa {
 // [1:0] is the common ICU envelope (00 = instruction), [55:2] is the
 // compact configuration's 54 used control bits, [87:56] is its immediate,
 // and [95:88] is reserved. WAIT/SYNC use the existing common envelope.
-struct EncodedVxmIcuWord {
-    std::array<std::uint32_t, 3> lanes{};
-};
+using EncodedVxmIcuWord = EncodedVxmIcuRun2DWord;
 static_assert(sizeof(EncodedVxmIcuWord) == 12);
 
 inline EncodedVxmIcuWord encode_vxm_icu_instruction(

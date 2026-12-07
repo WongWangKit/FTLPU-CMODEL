@@ -11,12 +11,11 @@ module backend_oracle;
     .bank_request_valid_o(req),.bank_write_o(wr),.bank_address_o(ba),.bank_write_data_o(wd),.fault_o(fault));
   integer fi,fo,rc,t=0,runi,reseti,launch,operation,quant,address,valid,tagi,l;
   reg [31:0] word;reg [1:0] checked_req,checked_wr;reg [7:0] checked_ba;reg [511:0] checked_wd;
-  string input_path,output_path;
+  reg [1023:0] input_path,output_path;
   initial begin
     if(!$value$plusargs("INPUT=%s",input_path)||!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"paths");
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fi=$fopen(input_path,"r");fo=$fopen(output_path,"w");
-    if (!fi || !fo) $fatal(1,"cannot open test trace file");
     while(!$feof(fi))begin
       rc=$fscanf(fi,"%d %d %d %d %d %d %d %d",runi,reseti,launch,operation,quant,address,valid,tagi);
       if(rc==8)begin

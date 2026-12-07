@@ -18,12 +18,11 @@ module dequant_oracle;
   reg [7:0] raw_byte;
   reg [47:0] mask,cc;
   reg ca,cp;
-  string input_path,output_path;
+  reg [2047:0] input_path,output_path;
   initial begin
     if(!$value$plusargs("INPUT=%s",input_path)||!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"paths");
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fi=$fopen(input_path,"r");fo=$fopen(output_path,"w");
-    if (!fi || !fo) $fatal(1,"cannot open test trace file");
     while(!$feof(fi))begin
       rc=$fscanf(fi,"%d %d %d %d %d %d %d %h",ri,runi,rqi,wbi,li,param_word,dq_word,mask);
       if(rc==8)begin

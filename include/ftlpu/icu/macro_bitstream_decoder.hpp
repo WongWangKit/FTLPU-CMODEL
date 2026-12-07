@@ -1,8 +1,8 @@
 #pragma once
 
 #include "ftlpu/core/instruction_codec.hpp"
-#include "ftlpu/icu/sxm_macro_instruction.hpp"
 #include "ftlpu/icu/macro_task_binding.hpp"
+#include "ftlpu/icu/active_macro_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,7 +75,6 @@ struct IcuMacroDecoderStatistics {
     std::size_t descriptor_count{0};
     std::size_t mem_descriptor_count{0};
     std::size_t mxm_descriptor_count{0};
-    std::size_t sxm_descriptor_count{0};
     std::size_t descriptor_decode_cycles{0};
     std::size_t max_descriptor_decode_cycles{0};
     std::size_t ddb_entries_committed{0};
@@ -287,7 +286,7 @@ private:
     static constexpr unsigned kCompactOperandDeltaBits = 14;
     static constexpr std::size_t kExtendedTemplatePayloadBits = 6 * 32 + 2;
     static constexpr std::size_t kTemplatePayloadWords =
-        (kExtendedTemplatePayloadBits + (std::is_same_v<FuncInstruction, SxmInstruction> ? isa::sxm_macro_native_bits(false) : 0) + 63) / 64;
+        (kExtendedTemplatePayloadBits + 63) / 64;
     static constexpr unsigned kMemAddressBits = static_cast<unsigned>(
         std::bit_width(hw::kSramDepthRows - 1));
 
@@ -340,7 +339,7 @@ private:
         std::bit_width(DdbRunCapacity - 1);
     static constexpr std::size_t kMaxDdbScheduleBits = 193;
     static constexpr std::size_t kMaxDdbPayloadBits =
-        (std::is_same_v<FuncInstruction, SxmInstruction> ? isa::sxm_macro_native_bits(false) : 49) + kMaxDdbScheduleBits + 32 + 13 + 2 * kDdbIndexBits
+        49 + kMaxDdbScheduleBits + 32 + 13 + 2 * kDdbIndexBits
         + 64 * (DdbRunCapacity - 1);
     static constexpr std::size_t kMaxDdbPayloadWords =
         (kMaxDdbPayloadBits + 63) / 64;
@@ -615,12 +614,12 @@ private:
             if (kind_ != IcuMacroQueueKind::MxmDequant)
                 throw std::invalid_argument(
                     "MXM dequant Macro decoder has an invalid queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            if (kind_ != IcuMacroQueueKind::SxmTranspose && kind_ != IcuMacroQueueKind::SxmPermute)
-                throw std::invalid_argument("SXM Macro decoder queue kind mismatch");
         } else {
-            throw std::invalid_argument(
-                "Macro v1 is unsupported for this ICU instruction type");
+            if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+                if (kind_ == IcuMacroQueueKind::SxmTranspose || kind_ == IcuMacroQueueKind::SxmPermute)
+                    return;
+            }
+            throw std::invalid_argument("Macro v1 is unsupported for this ICU instruction type or queue");
         }
     }
 
@@ -628,11 +627,11 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return kMemAddressBits;
-        case IcuMacroQueueKind::MxmLoad: return isa::MxmEncodingLayout::kLoadOperandBits;
-        case IcuMacroQueueKind::MxmCompute: return isa::MxmEncodingLayout::kComputeOperandBits;
-        case IcuMacroQueueKind::MxmDequant:
+        case IcuMacroQueueKind::MxmLoad: return 2;
+        case IcuMacroQueueKind::MxmCompute: return 13;
         case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute: return 0;
+        case IcuMacroQueueKind::SxmPermute:
+        case IcuMacroQueueKind::MxmDequant: return 0;
         }
         throw std::logic_error("unknown Macro queue kind");
     }
@@ -641,11 +640,11 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return 32;
-        case IcuMacroQueueKind::MxmLoad: return std::max(isa::MxmEncodingLayout::kIsTemplateBits, isa::MxmEncodingLayout::kWsTemplateBits);
+        case IcuMacroQueueKind::MxmLoad: return 29;
+        case IcuMacroQueueKind::SxmTranspose:
+        case IcuMacroQueueKind::SxmPermute: return isa::kSxmStreamOperandBits;
         case IcuMacroQueueKind::MxmDequant: return 16;
-        case IcuMacroQueueKind::MxmCompute: return isa::MxmEncodingLayout::kComputeTemplateBits;
-        case IcuMacroQueueKind::SxmTranspose: return isa::sxm_macro_native_bits(true);
-        case IcuMacroQueueKind::SxmPermute: return isa::sxm_macro_native_bits(false);
+        case IcuMacroQueueKind::MxmCompute: return 49;
         }
         throw std::logic_error("unknown Macro queue kind");
     }
@@ -655,7 +654,7 @@ private:
         if (kind_ == IcuMacroQueueKind::MxmLoad)
             return static_cast<MxmControlOpcode>(opcode & 0x3u)
                     == MxmControlOpcode::IS
-                ? isa::MxmEncodingLayout::kIsTemplateBits : isa::MxmEncodingLayout::kWsTemplateBits;
+                ? 29 : 16;
         return native_instruction_bits();
     }
 
@@ -672,8 +671,7 @@ private:
         result.inner_interval = cursor; cursor += 32;
         result.outer_count = cursor; cursor += 32;
         result.outer_interval = cursor; cursor += 32;
-        if (kind_ != IcuMacroQueueKind::MxmDequant
-            && kind_ != IcuMacroQueueKind::SxmTranspose && kind_ != IcuMacroQueueKind::SxmPermute) {
+        if (operand_bits() != 0) {
             result.inner_stride = cursor; cursor += 32;
             result.outer_stride = cursor; cursor += 32;
         }
@@ -717,6 +715,8 @@ private:
         } else if constexpr (std::is_same_v<FuncInstruction,
                                  MxmDequantInstruction>) {
             return isa::encode_mxm_dequant_instruction(instruction);
+        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+            return isa::encode_sxm_stream_operand(instruction);
         }
         throw std::logic_error(
             "Macro v1 native encode is unsupported for this instruction type");
@@ -733,16 +733,9 @@ private:
 
         const auto layout = ddb_field_layout();
         DdbSlot result;
-        if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            auto offset = layout.instruction;
-            isa::pack_sxm_context(descriptor.descriptor_template.instruction,
-                kind_ == IcuMacroQueueKind::SxmTranspose, [&](std::uint64_t value, unsigned width) {
-                    result.payload.write(offset,width,value); offset += width;
-                });
-        } else {
-            result.payload.write(layout.instruction, layout.summary.instruction_bits,
-                encode_native(descriptor.descriptor_template.instruction));
-        }
+        result.payload.write(layout.instruction,
+            layout.summary.instruction_bits,
+            encode_native(descriptor.descriptor_template.instruction));
 
         const auto& schedule = descriptor.descriptor_template.schedule;
         const auto write32 = [&](std::size_t offset, std::uint64_t value) {
@@ -939,10 +932,7 @@ private:
 
         if (address == 0) {
             const std::uint32_t low = word.lanes[0];
-            const auto allowed = std::is_same_v<FuncInstruction, SxmInstruction>
-                ? isa::kSxmStreamMacroFlag : 0u;
-            stream_macro_ = (low & isa::kSxmStreamMacroFlag) != 0;
-            if ((low & 0xf0000000u & ~allowed) != 0)
+            if ((low & 0xf0000000u) != 0)
                 throw StaticScheduleError(
                     "Macro control word has non-zero reserved bits");
             for (std::size_t lane = 1; lane < word.lanes.size(); ++lane)
@@ -1151,8 +1141,6 @@ private:
         ++statistics_.descriptor_count;
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>)
             ++statistics_.mem_descriptor_count;
-        else if (kind_==IcuMacroQueueKind::SxmTranspose || kind_==IcuMacroQueueKind::SxmPermute)
-            ++statistics_.sxm_descriptor_count;
         else
             ++statistics_.mxm_descriptor_count;
         run_decode_start_cycle_ = statistics_.cycles;
@@ -1221,13 +1209,6 @@ private:
                 plan.mem_preserve = bit_field(*header, 10, 1) != 0;
                 plan.payload_bits = compact_schedule_bits(plan.shape);
             }
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            header_bits = plan.extended ? 1 : 3;
-            const auto header = peek_bits(header_bits);
-            if (!header) return;
-            if (!plan.extended) plan.shape = static_cast<Shape>(bit_field(*header,1,2));
-            plan.payload_bits = (stream_macro_ ? isa::kSxmStreamOperandBits : native_instruction_bits()) + (plan.extended
-                ? kExtendedTemplatePayloadBits : compact_schedule_bits(plan.shape));
         } else {
             const auto opcode_header = peek_bits(3);
             if (!opcode_header.has_value()) return;
@@ -1307,20 +1288,6 @@ private:
                 decoded = read_compact_schedule(
                     cursor, template_plan_.shape, result.schedule);
             }
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            const bool transpose = kind_ == IcuMacroQueueKind::SxmTranspose;
-            auto read = [&](unsigned width) {
-                auto value = cursor.read(width);
-                if (!value) throw StaticScheduleError("truncated SXM Macro template");
-                return *value;
-            };
-            result.instruction = stream_macro_
-                ? isa::decode_sxm_stream_operand(isa::sxm_stream_queue_opcode(transpose),
-                    read(isa::kSxmStreamOperandBits))
-                : isa::read_sxm_macro_native(transpose, read);
-            result.schedule = IcuMacroSchedule{};
-            decoded = template_plan_.extended ? read_extended_schedule(cursor,result.schedule)
-                : read_compact_schedule(cursor,template_plan_.shape,result.schedule);
         } else {
             result.instruction = decode_native(template_plan_.native);
             if (template_plan_.extended) {
@@ -1414,6 +1381,9 @@ private:
                                  MxmDequantInstruction>) {
             return isa::decode_mxm_dequant_instruction(
                 static_cast<std::uint16_t>(native));
+        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+            return isa::decode_sxm_stream_operand(kind_ == IcuMacroQueueKind::SxmTranspose
+                ? SxmOpcode::LocalTransposeToStream : SxmOpcode::VectorRotate, native);
         } else {
             throw std::logic_error(
                 "Macro v1 native decode is unsupported for this instruction type");
@@ -1748,7 +1718,8 @@ private:
         auto result = DecodedContext{
             slot.sidecar.first_record_index + next_context_index,
             unpack_ddb_schedule(payload, start_cycle),
-            unpack_ddb_native(payload),
+            decode_native(payload.read(layout.instruction,
+                layout.summary.instruction_bits)),
             ignore_timing ? 0 : current_cycle};
         set_operand(result.instruction, static_cast<std::size_t>(
             payload.read(layout.next_operand,
@@ -1802,16 +1773,6 @@ private:
         return result;
     }
 
-    FuncInstruction unpack_ddb_native(const PackedDdbEntry& payload) const
-    {
-        const auto layout = ddb_field_layout();
-        if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            auto offset = layout.instruction;
-            return isa::unpack_sxm_context(kind_ == IcuMacroQueueKind::SxmTranspose,
-                [&](unsigned width) { auto value=payload.read(offset,width); offset+=width; return value; });
-        } else return decode_native(payload.read(layout.instruction,layout.summary.instruction_bits));
-    }
-
     void set_operand(FuncInstruction& instruction, std::size_t operand) const
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
@@ -1829,7 +1790,7 @@ private:
         } else {
             if (operand != 0)
                 throw StaticScheduleError(
-                    "MXM dequant Macro has an operand");
+                    "operand supplied to a Macro without an induction operand");
         }
     }
 
@@ -1891,7 +1852,7 @@ private:
                 || schedule.inner_stride != 0
                 || schedule.outer_stride != 0)
                 throw StaticScheduleError(
-                    "decoded MXM dequant Macro is invalid");
+                    "decoded Macro requires fixed operands");
         }
     }
 
@@ -1910,7 +1871,6 @@ private:
     Reservoir reservoir_{};
     State state_{State::WaitingForControl};
     bool control_latched_{false};
-    bool stream_macro_{false};
     bool disabled_{false};
     bool waiting_for_bits_{false};
     bool decoder_active_this_cycle_{false};

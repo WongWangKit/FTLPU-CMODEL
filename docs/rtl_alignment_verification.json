@@ -1,0 +1,595 @@
+{
+  "verified_at_utc": "2026-11-12T08:00:45.261064+00:00",
+  "vmodel_commit": "2ec0824c2b5a014b8a0b6c1d08a05d4e03175e4b",
+  "scope": "Native replacement blocks: MEM bank column, MXM core including return/backend, VXM Tile. Legacy whole-chip ICU/SRF/SXM integration is preserved and not migrated.",
+  "main": {
+    "cases": 78,
+    "observations": 305546,
+    "all_passed": true,
+    "results": [
+      {
+        "name": "mem_rows2",
+        "passed": true,
+        "observations": 520,
+        "differences": []
+      },
+      {
+        "name": "mem_rows4",
+        "passed": true,
+        "observations": 1040,
+        "differences": []
+      },
+      {
+        "name": "mem_rows8",
+        "passed": true,
+        "observations": 2080,
+        "differences": []
+      },
+      {
+        "name": "mxm_core",
+        "passed": true,
+        "observations": 700,
+        "differences": []
+      },
+      {
+        "name": "mxm_supercell_random",
+        "passed": true,
+        "observations": 1056,
+        "differences": []
+      },
+      {
+        "name": "vxm_special_kind2",
+        "passed": true,
+        "observations": 83997,
+        "differences": [],
+        "requests": 9333
+      },
+      {
+        "name": "vxm_special_kind1",
+        "passed": true,
+        "observations": 27999,
+        "differences": [],
+        "requests": 3111
+      },
+      {
+        "name": "vxm_basic",
+        "passed": true,
+        "observations": 167994,
+        "differences": [],
+        "requests": 18666
+      },
+      {
+        "name": "vxm_conversion",
+        "passed": true,
+        "observations": 16560,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f0_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f1_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c0_f2_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f0_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f1_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c1_f2_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f0_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f1_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op3",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op4",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_c2_f2_op5",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode1_f0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode1_f1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode1_f2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode2_f0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode2_f1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode2_f2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode3_f0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode3_f1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode3_f2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode4_f0",
+        "passed": true,
+        "observations": 100,
+        "differences": []
+      },
+      {
+        "name": "tile_mode4_f1",
+        "passed": true,
+        "observations": 100,
+        "differences": []
+      },
+      {
+        "name": "tile_mode4_f2",
+        "passed": true,
+        "observations": 100,
+        "differences": []
+      },
+      {
+        "name": "tile_mode5_f0",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode5_f1",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      },
+      {
+        "name": "tile_mode5_f2",
+        "passed": true,
+        "observations": 50,
+        "differences": []
+      }
+    ]
+  },
+  "edges": {
+    "cases": 3,
+    "observations": 5048,
+    "all_passed": true,
+    "results": [
+      {
+        "name": "dequant",
+        "passed": true,
+        "observations": 4096,
+        "differences": []
+      },
+      {
+        "name": "backend",
+        "passed": true,
+        "observations": 440,
+        "differences": []
+      },
+      {
+        "name": "controller",
+        "passed": true,
+        "observations": 512,
+        "differences": []
+      }
+    ]
+  },
+  "native_config_build_and_ctest": {
+    "LPU16": {
+      "passed": true,
+      "tests": 2
+    },
+    "LPU32": {
+      "passed": true,
+      "tests": 2
+    },
+    "LPU64": {
+      "passed": true,
+      "tests": 2
+    }
+  },
+  "full_mxm_rtl_geometry": {
+    "rows": 4,
+    "columns": 4,
+    "terms": 8,
+    "outputs_per_cell": 8
+  },
+  "arithmetic_unit": {
+    "random_fp32_pairs": 50000,
+    "operations": [
+      "add",
+      "multiply",
+      "divide"
+    ],
+    "passed": true
+  },
+  "legacy_regression": {
+    "passed": true,
+    "tests": [
+      "unit.core.instruction_codec",
+      "unit.mem.array",
+      "unit.mem.sync_read",
+      "unit.mem.read_mode",
+      "unit.mxm.supercell",
+      "unit.mxm.control_slice",
+      "unit.mxm.weight_dequantizer",
+      "unit.vxm.alu",
+      "unit.vxm.special_alu",
+      "unit.vxm.log"
+    ]
+  },
+  "simulator_adaptation": "Read-only copies: qualify imported VXM package constants, replace identity packed-struct cast, partition acyclic adder comb cone into front/shift/pack processes; no arithmetic statement/register changes",
+  "probe_sha256": "edee97f312bdae4b9a2418a2b64dc35edd8dedff7ac460b8b0b9f9b38c353058",
+  "candidate_file_sha256": {
+    "CMakeLists.txt": "dbb5558873b678342bba78380219954de550512486cb0adad2e6db42c7c612c5",
+    "config/ftlpu-rtl-lpu16.json": "1cc7f912b85dc368a231d6c2c46efe68bdc76a3bd9cf5c3b3fdd4061215b84b2",
+    "config/ftlpu-rtl-lpu32.json": "d0db1ca13935a1892e202dfa3e5f7d4991e1b15cb57a494528306fe6f39a284d",
+    "config/ftlpu-rtl-lpu64.json": "5f9c8d20438e12dde4533dd60417228a4cd922ff018dabdc868ed4d550c73ab3",
+    "docs/README.md": "5815799a1dd63469d7c6aaaf1dd92a868dd7ee9a70af7719a8f65971de9e3033",
+    "docs/rtl_alignment.md": "769aa16e404378d9f9ec9a80c4ffe80a49807826ff7f880d1fd9d4eaaea1e37a",
+    "examples/rtl/schedule_demo.cpp": "1442fd6d3c6523d747ea7a7b1070915c3c4b6c8e07c00d93f3483fea5b110397",
+    "include/ftlpu/cmodel.hpp": "016039ca293271d07afb3004b249f6b34aa3a2c0e6487239412ee22dcf09d039",
+    "include/ftlpu/rtl/config.hpp": "d7bb26f61a9894111feb4a1f9e7aca4ffce5b5b4c0273df6de0a9879bb7310b1",
+    "include/ftlpu/rtl/float_bits.hpp": "69075180923487aa5ab6f55a4fabd2dd993a61bdc237b6dccddad4389ad21130",
+    "include/ftlpu/rtl/mem.hpp": "69a558693798329868f4bfc668212071f9f419ed2f6e7f6795d20706cea63992",
+    "include/ftlpu/rtl/model.hpp": "9197f53a4892b8a8493485a124383066602ccdcfc0a283816d3543db362107d3",
+    "include/ftlpu/rtl/mxm.hpp": "de849bfe54870d84d687ff130b510d22d65ad5953d09bf451577797a3f7f4ec7",
+    "include/ftlpu/rtl/mxm_core.hpp": "bc46a6e249cf7269d1e221aaed95f3bf44c0361d1a42a4ee24f744f91b071687",
+    "include/ftlpu/rtl/pipeline.hpp": "0c190e441467ea9126ddc2782e6c60992f43dc26b17a648099f5a6f85093dd9a",
+    "include/ftlpu/rtl/program.hpp": "b42cb666910e0a0b37a35d3997e798e9451e69af4d28cd17bbedf1ab3f3b2dfa",
+    "include/ftlpu/rtl/vxm.hpp": "46937ccd41b161c705e9cf1520bb13b9a2b827fbd44b4d1e92a676c6ec050bf7",
+    "include/ftlpu/rtl/vxm_tile.hpp": "9cc0c90b3c55fca16bb2b82b5fa9cfd0f4c7a3d389e462e11df239916d62f274",
+    "README.md": "e0322b1592547bd007ff4d816fe34286e88fe17f42c955a59e397b8cbea3f5a0",
+    "README.zh-CN.md": "a148fa6e34b3a65bf78b96a5f04d1b2c6efadaa08071ecdb26af9bf028d3fd1e",
+    "scripts/generate_rtl_profiles.py": "eba13ddfd6a90f6e4120bea136111cf2d9b16651b5dbec73fc315c88b0c6c91e",
+    "scripts/test_rtl_alignment.py": "ade5d57e20482832aff5c2711ef4bc862c74a66c8a79719dfa6471624e8a8dee",
+    "scripts/test_rtl_edges.py": "f58d709225df1213832809c682582bc0f134aa3f3c4199e24c80c602b02d8efc",
+    "tests/unit/rtl/alu_oracle.sv": "b76c1c178e971c7872f4e22450b42eed802610b8378f6214365f9f476f0064f1",
+    "tests/unit/rtl/backend_oracle.sv": "035d874ca8980fa463ac2bb56d5c349a9cf860340f94326e631ab5cc6d92a9b6",
+    "tests/unit/rtl/cell_oracle.sv": "03872cdc6964021ddd768f5135b1c451f45ed21ace8e72ca263050eb07f0aba5",
+    "tests/unit/rtl/controller_oracle.sv": "243120e67001c99f229aa9f4dbb9a19d6af4f69c2cfaffb0f748bde1d490756f",
+    "tests/unit/rtl/conversion_oracle.sv": "5ebdc4e153bbc966f006fdf05f5be72fb4c54ec9b8795df2e2531d87485b4282",
+    "tests/unit/rtl/dequant_oracle.sv": "08dcae625a3b041f7f24e19d40cde30563e3140103669dc17521e90d76caa266",
+    "tests/unit/rtl/mem_oracle.sv": "508abdf8dec00c546efe10aeedde51c430f69e4bcceb3d4a9383f67108f38aca",
+    "tests/unit/rtl/mxm_core_oracle.sv": "d940c9056d52cda78d7ce18e8feca867a61a9d0acf2114a8f1a9117b691f6018",
+    "tests/unit/rtl/native_test.cpp": "322d73b83f1496b89a83662cc139eac392efb2d22d1ed6c4d8b13f0c8a12d831",
+    "tests/unit/rtl/probe.cpp": "d66531f4d52b6ba1e55ac4600d65ccd54674b6d2dee73f6c245d950ad76022ec",
+    "tests/unit/rtl/vxm_tile_oracle.sv": "02643494d3b8cfcf9eff2d47fcd735c84e2909a5234893a87ec232b9c6ee1d1b"
+  },
+  "raw_evidence": [
+    "C:\\Users\\zhaodong.feng\\Desktop\\LPU\\FTLPU-VMODEL-develop\\build\\cmodel_alignment\\final_release",
+    "C:\\Users\\zhaodong.feng\\Desktop\\LPU\\FTLPU-VMODEL-develop\\build\\cmodel_alignment\\final_release_edges"
+  ],
+  "backup_root": "C:\\Users\\zhaodong.feng\\Desktop\\LPU\\FTLPU-VMODEL-develop\\build\\cmodel_alignment\\backup_before_sync"
+}
