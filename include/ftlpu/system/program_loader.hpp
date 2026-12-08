@@ -45,7 +45,7 @@ struct ProgramLoadStatistics {
     std::size_t dma_credit_wait_cycles{0}, bus_wait_cycles{0}, target_wait_cycles{0};
     std::size_t peak_reassembly_bytes{0}, peak_dma_vectors{0};
     std::vector<ProgramImageStatistics> images{};
-    std::array<ProgramStorageStatistics,7> stores{};
+    std::array<ProgramStorageStatistics,9> stores{};
 
     void print(std::ostream& os) const
     {

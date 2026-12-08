@@ -101,15 +101,15 @@ inline MemIcuInstruction lower_legacy_mem_to_3d(
         if (instruction.preserve_stream)
             throw std::invalid_argument(
                 "legacy MEM read cannot carry write-tap semantics");
-        return MemIcuInstruction::Read3D(loop, address, stream);
+        return MemIcuInstruction::Read3D(loop, address, stream).with_delay3(instruction.delay3);
     case MemOpcode::DiagonalRead:
-        return MemIcuInstruction::DiagonalRead3D(loop, address, stream);
+        return MemIcuInstruction::DiagonalRead3D(loop, address, stream).with_delay3(instruction.delay3);
     case MemOpcode::DiagonalWrite:
-        return MemIcuInstruction::DiagonalWrite3D(loop, address, stream);
+        return MemIcuInstruction::DiagonalWrite3D(loop, address, stream).with_delay3(instruction.delay3);
     case MemOpcode::Write:
         return instruction.preserve_stream
-            ? MemIcuInstruction::WriteTap3D(loop, address, stream)
-            : MemIcuInstruction::Write3D(loop, address, stream);
+            ? MemIcuInstruction::WriteTap3D(loop, address, stream).with_delay3(instruction.delay3)
+            : MemIcuInstruction::Write3D(loop, address, stream).with_delay3(instruction.delay3);
     case MemOpcode::Gather:
     case MemOpcode::Scatter:
         throw std::invalid_argument(

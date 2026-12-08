@@ -87,6 +87,10 @@ struct MemIcuInstruction {
     IcuLoop3D loop{};
     MemIcuAddress3D address{};
     std::size_t stream{0};
+    bool delay3{false};
+    MemIcuInstruction with_delay3(bool enabled = true) const {
+        auto result = *this; result.delay3 = enabled; return result;
+    }
 
     static MemIcuInstruction Read3D(
         IcuLoop3D loop,
@@ -722,15 +726,15 @@ inline MemInstruction expand_mem_icu_instruction(
     const auto address = mem_icu_address_3d(instruction, coordinate);
     switch (instruction.opcode) {
     case MemIcuOpcode::Read3D:
-        return MemInstruction::Read(address, instruction.stream);
+        return MemInstruction::Read(address, instruction.stream).with_delay3(instruction.delay3);
     case MemIcuOpcode::DiagonalRead3D:
-        return MemInstruction::DiagonalRead(address, StreamId::from_packed(instruction.stream));
+        return MemInstruction::DiagonalRead(address, StreamId::from_packed(instruction.stream)).with_delay3(instruction.delay3);
     case MemIcuOpcode::DiagonalWrite3D:
-        return MemInstruction::DiagonalWrite(address, StreamId::from_packed(instruction.stream));
+        return MemInstruction::DiagonalWrite(address, StreamId::from_packed(instruction.stream)).with_delay3(instruction.delay3);
     case MemIcuOpcode::Write3D:
-        return MemInstruction::Write(address, instruction.stream);
+        return MemInstruction::Write(address, instruction.stream).with_delay3(instruction.delay3);
     case MemIcuOpcode::WriteTap3D:
-        return MemInstruction::WriteTap(address, instruction.stream);
+        return MemInstruction::WriteTap(address, instruction.stream).with_delay3(instruction.delay3);
     }
     throw std::logic_error("MEM ICU 3-D opcode is invalid");
 }

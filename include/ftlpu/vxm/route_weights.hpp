@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ftlpu/core/bf16.hpp"
-#include "ftlpu/vxm/special_alu.hpp"
+#include "ftlpu/rtl/vxm.hpp"
 #include "ftlpu/vxm/topk_instruction.hpp"
 
 #include <array>
@@ -27,33 +27,33 @@ public:
 
     void selected_exp(std::uint32_t bits, unsigned slot)
     {
-        submit(VxmSpecialAluOpcode::Exp, std::bit_cast<float>(bits) - maximum_,
+        submit(0, arithmetic(rtl::VxmOperation::Subtract, std::bit_cast<float>(bits), maximum_),
                {Operation::SelectedExp, slot});
     }
 
     void selected_reciprocal()
     {
-        submit(VxmSpecialAluOpcode::Reciprocal, sum_, {Operation::SelectedInverse, 0});
+        submit(1, sum_, {Operation::SelectedInverse, 0});
     }
 
     std::uint32_t selected_weight(unsigned slot) const
     {
-        return weight_bits(values_.at(slot) * inverse_);
+        return weight_bits(arithmetic(rtl::VxmOperation::Multiply, values_.at(slot), inverse_));
     }
 
     void shared_exp(std::uint32_t bits)
     {
         const auto logit = Bf16::from_float(std::bit_cast<float>(bits)).to_float();
-        submit(VxmSpecialAluOpcode::Exp, -logit, {Operation::SharedExp, 0});
+        submit(0, -logit, {Operation::SharedExp, 0});
     }
 
     void shared_reciprocal()
     {
-        submit(VxmSpecialAluOpcode::Reciprocal, 1.0f + shared_, {Operation::SharedInverse, 0});
+        submit(1, arithmetic(rtl::VxmOperation::Add, 1.0f, shared_), {Operation::SharedInverse, 0});
     }
 
     std::uint32_t shared_weight() const { return weight_bits(shared_); }
-    bool idle() const { return !request_ && lookup_.empty() && !ready_; }
+    bool idle() const { return !request_ && !inflight_ && !ready_; }
 
     bool take_ready()
     {
@@ -62,32 +62,29 @@ public:
         return ready;
     }
 
-    void tick(const VxmSpecialAlu& alu)
+    void tick(const rtl::LaneLuts& luts)
     {
-        const auto result = lookup_.tick(alu, request_);
+        const auto result = alu_.tick(request_, luts);
         request_.reset();
         if (!result) return;
-        const auto& [op, slot] = result->metadata;
+        if (result->fault) throw std::logic_error("native VXM routing LUT fault");
+        const auto [op, slot] = tag_;
+        const auto value = std::bit_cast<float>(result->bits);
         switch (op) {
         case Operation::SelectedExp:
-            values_.at(slot) = result->value;
-            sum_ += result->value;
-            break;
-        case Operation::SelectedInverse:
-            inverse_ = result->value;
-            break;
+            values_.at(slot) = value;
+            sum_ = arithmetic(rtl::VxmOperation::Add, sum_, value); break;
+        case Operation::SelectedInverse: inverse_ = value; break;
         case Operation::SharedExp:
-        case Operation::SharedInverse:
-            shared_ = result->value;
-            break;
+        case Operation::SharedInverse: shared_ = value; break;
         }
-        ready_ = true;
+        inflight_ = false; ready_ = true;
     }
 
 private:
     enum class Operation { SelectedExp, SelectedInverse, SharedExp, SharedInverse };
     struct Tag { Operation op{}; unsigned slot{}; };
-    using Lookup = VxmSpecialAlu::Pipeline<Tag>;
+
 
     void require_idle() const
     {
@@ -95,10 +92,17 @@ private:
             throw std::logic_error("VXM route weight lookup still in flight");
     }
 
-    void submit(VxmSpecialAluOpcode opcode, float value, Tag tag)
+    static float arithmetic(rtl::VxmOperation op, float a, float b) {
+        return std::bit_cast<float>(rtl::vxmath::basic(op, rtl::Format::Fp32,
+            std::bit_cast<std::uint32_t>(a), std::bit_cast<std::uint32_t>(b)));
+    }
+    void submit(unsigned function, float value, Tag tag)
     {
         require_idle();
-        request_ = Lookup::Request{opcode, value, tag};
+        alu_ = rtl::VxmAlu(function == 0 ? 1 : 3);
+        request_ = rtl::VxmAlu::Request{rtl::VxmOperation::Special0, rtl::Format::Fp32,
+            std::bit_cast<std::uint32_t>(value), 0, 0};
+        tag_ = tag; inflight_ = true;
     }
 
     static std::uint32_t weight_bits(float value)
@@ -106,8 +110,10 @@ private:
         return std::bit_cast<std::uint32_t>(Bf16::from_float(value).to_float());
     }
 
-    Lookup lookup_;
-    std::optional<Lookup::Request> request_;
+    rtl::VxmAlu alu_{1};
+    std::optional<rtl::VxmAlu::Request> request_;
+    Tag tag_{};
+    bool inflight_{};
     std::array<float, VxmTopKInstruction::max_k> values_{};
     float maximum_{}, sum_{}, inverse_{}, shared_{};
     bool ready_{};

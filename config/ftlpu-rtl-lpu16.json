@@ -288,6 +288,6 @@
       "lut_private_per_lane": true,
       "fp32_input_beats": 2
     },
-    "scope": "Replacement block interfaces; legacy whole-chip TspSliceSystem remains a compatibility API."
+    "scope": "Native MXM/VXM interfaces integrated with local MEM/SXM in TspSliceSystem."
   }
 }

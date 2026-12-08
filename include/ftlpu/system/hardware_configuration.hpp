@@ -24,6 +24,8 @@ struct SystemHardwareConfiguration {
     void validate() const
     {
         routing.validate();
+        if(mxm_weight_buffers!=2 || vxm_alus!=16 || !mxm_local_dequant_enabled || !mxm_weight_activation_overlap_enabled)
+            throw std::invalid_argument("native MXM/VXM require two weight buffers, 16 ALUs and the native dequant/overlap datapath");
         if (sram_depth_rows == 0
             || sram_depth_rows > hw::kSramDepthRows)
             throw std::invalid_argument(

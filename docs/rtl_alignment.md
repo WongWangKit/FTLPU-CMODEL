@@ -164,8 +164,11 @@ runner 只在测试输出目录生成副本：补全 package 名、将等宽 pac
 
 ## 兼容边界
 
-`TspSliceSystem`、旧 ISA、旧 workload 和 SXM/C2C/ICU 实现继续保留。
-构建这些兼容目标应显式使用旧 JSON 和 `-DFTLPU_BUILD_LEGACY_TARGETS=ON`。
-新 CModel 已包含完整 MXM 阵列→回传→后端通路，MEM 为完整 Bank column，VXM 为完整 Tile；
-尚未把新的三个模块替换进旧整芯片网络。MEM→SRF→MXM/VXM 的整机程序仍需后续在该集成边界迁移，
-不能把旧整芯片 kernel 回归通过解释成新模块整机对拍完成。
+`TspSliceSystem` 已采用同一个 `rtl::MxmCore`，通过五条独立指令流接入 ICU，
+MEM 增加逐指令的 3 拍传播，并迁移 MoE expert 模板。整机 VXM 也已切换为
+`rtl::VxmTile` 和驻留控制器；本地 MEM、SXM 及 C2C/DMA 保持原有组织。
+VXM 接口、MoE 扩展及限制见 [原生 VXM 整机说明](native_vxm_system.zh-CN.md)。
+接口、SR 字节布局、程序镜像及回归范围见
+[整机与 MoE 新版接口](native_mxm_system.zh-CN.md)。
+旧 MXM 执行路径和对应 kernel 构建目标已移除，历史 ISA 编解码资料保留用于识别旧程序。
+本次 C++ 整机测试不等于重新完成了 VMODEL 的整芯片 RTL 对拍。

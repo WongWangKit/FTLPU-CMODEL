@@ -19,6 +19,7 @@ public:
                  const ExpertWeightTableDescriptor *w) {
     if (!idle())
       throw std::logic_error("configure busy expert macro executor");
+    validate_expert_macro_template(t);
     template_ = &t;
     address_ = &a;
     weights_ = w;
@@ -110,6 +111,9 @@ public:
       for (auto &m : mems)
         m.begin_expert_output(task_.identity.generation,
                               task_.identity.task_id);
+      for (const auto &p : template_->mxm_programs)
+        icu.install_mxm_program(p, task_.valid_rows, weight_buffer_ == 1);
+      if (template_->vxm_program) icu.install_vxm_program(*template_->vxm_program,task_.valid_rows);
       queue_index_ = 0;
       // The MoE template reserves one MXM buffer for Gate across tasks.
       // Only a completed task from this plan can establish its contents.
@@ -148,6 +152,8 @@ public:
                                   ready &= queue.task_ready();
                                 });
       if (ready) {
+        for (const auto &p : template_->mxm_programs) icu.launch_mxm_program(p.unit);
+        if (template_->vxm_program) icu.launch_vxm_program();
         const auto advance = gate_weight_hit_ ? template_->gate_hit_cycle_advance : 0;
         for (const auto &q : template_->queues)
           icu.visit_program_queue(static_cast<IcuMacroQueueKind>(q.kind),
@@ -172,7 +178,8 @@ public:
         template_->output.bytes() * hw::kTileRows;
     if (committed > expected)
       throw std::logic_error("duplicate expert output SRAM commit");
-    bool done = true;
+    bool done = !template_->vxm_program || icu.native_vxm_iq().done();
+    for (const auto &p : template_->mxm_programs) done &= icu.native_mxm_iq(p.unit).done();
     for (const auto &q : template_->queues)
       icu.visit_program_queue(static_cast<IcuMacroQueueKind>(q.kind), q.index,
                               false,

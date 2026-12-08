@@ -1,5 +1,14 @@
 # FTLPU-CMODEL
 
+The whole-chip VXM now uses native tiles and resident controllers, including
+8-cycle special functions, FP32 two-beat SR transfers and MoE integration.
+See the [native VXM integration guide](docs/native_vxm_system.zh-CN.md).
+
+Native projection, SwiGLU, RMSNorm, masked Softmax, FFN and quantized-KV attention
+are available through `ftlpu/kernels/native.hpp`. Current integration tests build
+by default; archived codec tests use a separate profile when explicitly enabled.
+See [compatibility and regression scope](docs/native_compatibility.zh-CN.md).
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 ## Current RTL block models
@@ -19,14 +28,16 @@ cmake --build build-rtl --config Release
 ctest --test-dir build-rtl -C Release --output-on-failure
 ```
 
-The native entry point provides independently clocked block ports. It does not
-replace the legacy whole-chip ICU/SXM/stream network. `TspSliceSystem` and the
-following whole-chip documentation remain the legacy compatibility path; they
-must not be used as evidence for the current replacement-block timing.
+`TspSliceSystem` now connects the same native three-cycle MXM core to the
+local MEM/SXM stream network, ICU and MoE task executor. Its five instruction
+streams replace the old one-hop MXM interface. MEM `delay3` is supported by
+ordinary instructions and macro queues. See the
+[whole-chip/MoE API and timing guide](docs/native_mxm_system.zh-CN.md).
 
-FTLPU-CMODEL also retains a cycle-oriented C++20 model of an FTLPU/TSP-style processor.
-It models stream-register timing, per-queue ICU control, two mirrored MEM
-hemispheres, MXM units, a central VXM, and one SXM per hemisphere.
+The architecture and workload results below are archived descriptions of the
+retired MXM ISA. Native kernel entry points have been restored with new schedules;
+the original full-size schedules are retained in `tests/archive/`. Historical
+performance results do not describe the new bounded regression fixtures.
 
 The project is inspired by public Groq LPU/TSP material, but it is not a
 bit-accurate implementation of private Groq hardware or ISA. Its purpose is to
@@ -39,14 +50,13 @@ provide a concrete target for dataflow scheduling and future compiler work.
 | Vector shape | 4 tiles/superlanes x 8 lanes = 32 elements |
 | Streams | 32 eastward + 32 westward streams, one byte per register |
 | MEM | 52 slices per hemisphere, two bank queues per slice, 208 ICU queues total |
-| SRAM | Two 256 KiB single-port banks per slice, 26 MiB per hemisphere, 52 MiB total |
+| SRAM | Native LPU32: two 2048-row single-port banks per slice (128 KiB per slice) |
 | Accumulators | Legacy target: result length 32, depth 128 (4 contexts); native target: depth 1024 |
-| MXM | JSON-selected 32 x 32 FP16 arrays; the supplied legacy target enables one per hemisphere |
-| MXM weights | Two peer buffers per supercell, selected by `IW`/`Compute` |
-| MXM decode | Selectable `Linear1x16` or activation-stationary `Native4x4` |
-| VXM | One central slice; 16 physical ALUs per lane, two mirrored eight-stage chains sharing 8 ICU queues |
+| MXM | Native BF16/INT8 datapath, three-cycle superlane input spacing |
+| MXM weights | Two buffers; separate parameter, load, dequant, compute and backend streams |
+| VXM | One central native slice; 16 ALUs per lane, resident command controller, 2/4/8-stage mirrored chains |
 | SXM | One four-tile slice per hemisphere for Transpose/Permute |
-| ICU | 208 MEM, 12 MXM, 8 VXM compact-control, 4 SXM, and 6 C2C/DMA queues |
+| ICU | 208 MEM queues; native MXM/VXM program queues; SXM and C2C/DMA queues |
 
 The fixed full-chip topology is:
 
@@ -73,6 +83,10 @@ Whole-system workloads follow an offline-only contract:
 3. Start the clock and call only `TspSliceSystem::tick()`.
 4. Read final MEM state and compare it with a software golden model.
 
+`kernels::Native` prepares successive input tiles at drained program boundaries.
+Each tile follows the clocked execution contract above; host preparation time
+is outside its device cycle count.
+
 MEM, MXM, VXM, and SXM instructions must meet their stream operands in the same
 cycle. Each MEM slice has independent bank-0 and bank-1 queues. A bank is
 single-port and performs at most one read or write per tile per cycle; the two
@@ -80,35 +94,22 @@ banks may operate concurrently. Queue-local `NOP N` and `Repeat n,d` commands
 encode delays and regular instruction trains. MEM repeats may also apply a
 signed address stride.
 
-## Validated Workloads
+## Current Workload Validation
 
-| Test | Workload | Validation |
-| --- | --- | --- |
-| `w8a16_projection_test` | `[128,576] x [576,1536]` W8A16 projection | 196,608 FP32 outputs |
-| `w8a16_swiglu_test` | gate/up projection plus SwiGLU | 196,608 FP16 outputs |
-| `dual_hemisphere_w8a16_swiglu_test` | full gate/up, SwiGLU, and down FFN | `[128,576]` final FP16 output |
-| `rmsnorm_test` | `[32,32]` FP16 RMSNorm | all stored FP16 outputs |
-| `smollm2_attention_test` | ICU-driven Q/K RoPE, QK, softmax, and P x V hardware tile | bit-checked RoPE plus `8 x 32` attention output |
-| `mxm_decode_layout_comparison_test` | Same `K=128, N=32` GEMV in both decode layouts | bit-identical BF16 outputs and cycle comparison |
-| `smollm2_decode_ffn_test` | Native 4 x 4 weight-streaming decode FFN | `[1,576]` final BF16 output |
-| `sxm_mem_transpose_test` | continuous MEM -> SXM -> MEM FP16 transpose | four 32 x 32 matrices |
+| Test mode (`native_kernel_test`) | Shape / behavior |
+| --- | --- |
+| `projection` | `[3,35] x [35,37]`, tails and accumulator across K tiles |
+| `swiglu` | 71 FP32 elements and residual addition |
+| `rmsnorm` / `softmax` | `[5,35]` normalization / `[5,13]` masked softmax |
+| `ffn` / `attention` | `[3,35]` FFN with intermediate 37 / quantized KV attention |
+| `decode_attention` | one query, 129 KV entries |
+| `layer` | continuous RMSNorm, Q/attention/O, residual, RMSNorm, FFN, residual |
+| `ffn_full` (opt-in) | `[1,576] -> [1,1536] -> [1,576]` |
 
-The full FFN uses all four MXMs and currently schedules 90,817 cycles. Its final
-gate/up reduction streams accumulator results directly into the shared VXM
-SwiGLU pipeline. The standalone attention executable validates one physical
-`8-token x 4-head x 8-dimension` tile. The layer-phase harness repeats that
-tile mapping over a `[128,576]` API shape.
-
-MXM Decode instructions carry an explicit layout bit. `Linear1x16` loads four
-independent 8-element activation vectors per tile from eight streams and walks
-one partial sum through all 16 supercells. `Native4x4` loads one 8-element
-vector per tile from two BF16 streams, broadcasts it across that physical row,
-and computes four vertical reduction chains in parallel. Its 32 INT8 weight
-streams map to four 8-stream physical columns; column `c` reaches the MXM
-boundary `c` cycles after column 0, producing a seven-cycle diagonal wave.
-The layout comparison test keeps both implementations numerically locked to
-the same golden GEMV. The SmolLM2 decode FFN selects `Native4x4`; the current
-decode attention resident layout intentionally remains on `Linear1x16`.
+MEM/SXM, native MXM/VXM, DMA, program loading, and MoE have separate integration
+regressions. See [compatibility and validation boundaries](docs/native_compatibility.zh-CN.md).
+The former IS/Direct16 and compact VXM schedules are historical references;
+their cycle counts and full-model performance claims do not describe this build.
 
 ## Legacy Build
 

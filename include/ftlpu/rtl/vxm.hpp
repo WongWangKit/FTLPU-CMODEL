@@ -67,16 +67,16 @@ struct VxmLocal {
                stage % length == length - 1};
     unsigned lc = 0, rc = 0;
     if (q == 0) {
-      if (word & 0x40)
+      if (word & 0xc0)
         throw std::invalid_argument("Q0 width");
       lc = (word >> 3) & 3;
       rc = (word >> 5) & 1;
     } else if (q == 1 || q == 5) {
-      if (word & 0x60)
+      if (word & 0xe0)
         throw std::invalid_argument("Q1/5 width");
       rc = (word >> 3) & 3;
     } else if (q == 3 || q == 7) {
-      if (word & 0x40)
+      if (word & 0xc0)
         throw std::invalid_argument("Q3/7 width");
       rc = (word >> 3) & 3;
       if (word & 0x20) {

@@ -1,3 +1,5 @@
+> 当前默认 MXM 回归为 `unit.rtl.native` 与 `subsystem.mxm.native`，后者覆盖整机和 MoE。旧 MXM kernel 目标已退出构建；下方旧目标名为历史记录。
+
 # 测试分层与命名
 
 测试按照行为范围组织，不再按照实现历史堆放。

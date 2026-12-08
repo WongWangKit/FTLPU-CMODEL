@@ -1,3 +1,5 @@
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
+
 # Complete FP32 fixed-port VXM inputs
 
 `VxmLaneOperand::StreamFloat32()` reads all four little-endian IEEE-754

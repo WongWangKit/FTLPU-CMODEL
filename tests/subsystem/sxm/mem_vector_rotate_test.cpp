@@ -27,38 +27,39 @@ std::uint16_t value(std::size_t row, std::size_t sl, std::size_t lane)
 void program_identity_mxm(TspSliceSystem& system, std::size_t compute)
 {
     auto& icu = system.icu();
-    constexpr std::size_t iw = 32;
-    for (std::size_t col = 0; col < K; ++col)
-        for (std::size_t p = 0; p < 2; ++p) {
-            const auto slice = 8 + 2*col+p;
-            for (std::size_t block=0; block<S; ++block)
-                for (std::size_t sl=0; sl<S; ++sl)
-                    for (std::size_t lane=0; lane<K; ++lane) {
-                        const std::uint16_t weight = block==sl && col==lane ? 0x3f80 : 0;
-                        system.initialize_mem_sram_lane_byte(Hemisphere::East,slice,sl,block,lane,
-                            static_cast<std::uint8_t>(weight >> (8*p)));
-                    }
-            const auto queue = InstructionControlUnit::mem_queue(Hemisphere::East,slice,0);
-            icu.enqueue_mem_nop(queue,iw-(distance_to_mem+1-slice/hw::kMemSlicesPerGroup));
-            icu.enqueue_mem(queue,MemInstruction::Read(0,StreamId::East(2*col+p)));
-            icu.enqueue_mem_repeat(queue,S-1,1,1);
-        }
-    icu.enqueue_mxm_load_nop(0,iw);
-    for (std::size_t block=0; block<S; ++block)
-        icu.enqueue_mxm(0,MxmControlInstruction::IWDirect16(0,block));
-    icu.enqueue_mxm_compute_nop(0,compute);
-    icu.enqueue_mxm(0,MxmControlInstruction::Compute(0,0,16,0,1,MxmAccumulatorDestination::Stream,
-        MxmDataFormat::BFloat16,true,MxmAccumulatorOutputFormat::BFloat16));
-    icu.enqueue_mxm_compute_repeat(0,beats-1,1);
+    constexpr unsigned parameter=28, load=32;
+    for (std::size_t sl=0;sl<S;++sl) for (std::size_t lane=0;lane<K;++lane) {
+        system.initialize_mem_sram_lane_byte(Hemisphere::East,9,sl,0,lane,0x80);
+        system.initialize_mem_sram_lane_byte(Hemisphere::East,10,sl,0,lane,0x3f);
+        for (std::size_t j=0;j<beats;++j)
+            system.initialize_mem_sram_lane_byte(Hemisphere::East,8,sl,j,lane,j==beats-1-(sl*K+lane));
+    }
+    for (unsigned slice=8;slice<=10;++slice) {
+        auto q=InstructionControlUnit::mem_queue(Hemisphere::East,slice,0);
+        icu.enqueue_mem_nop(q,(slice==8?load:parameter)-distance_to_mem+slice/hw::kMemSlicesPerGroup);
+        icu.enqueue_mem(q,MemInstruction::Read(0,StreamId::East(slice-8)).with_delay3());
+        if(slice==8) icu.enqueue_mem_repeat(q,beats-1,1,1);
+    }
+    MxmProgram p;
+    p.result_stream=StreamId::West(16).packed();
+    p.runs={
+        {MxmStream::Parameter,parameter,1,1,rtl::ParamLoadInstruction{}.encode()},
+        {MxmStream::Load,load,1,1,rtl::LoadInstruction{}.encode()},
+        {MxmStream::Dequant,load,beats,1,rtl::DequantInstruction{}.encode()},
+        {MxmStream::Compute,static_cast<unsigned>(compute),beats,1,rtl::ComputeInstruction{}.encode()},
+        {MxmStream::Backend,static_cast<unsigned>(compute+4*S+7),beats,1,
+            rtl::BackendInstruction{rtl::BackendOperation::DirectOut,0,true}.encode({})}
+    };
+    icu.install_mxm_program(p); icu.launch_mxm_program(0);
 }
 
 void run(Hemisphere side, bool from_mxm)
 {
     auto system = std::make_unique<TspSliceSystem>();
     auto& icu = system->icu();
-    constexpr std::size_t compute = 48;
-    const std::size_t read = from_mxm ? compute-distance_to_mem-1 : 4;
-    const auto transpose = from_mxm ? compute+S : read+distance_to_mem;
+    constexpr std::size_t compute = 32+beats+16;
+    const std::size_t read = from_mxm ? compute-distance_to_mem : 4;
+    const auto transpose = from_mxm ? compute+4*S+14 : read+distance_to_mem;
     if (from_mxm) program_identity_mxm(*system,compute);
     const auto save = transpose+K+distance_to_mem;
     const auto load = save+beats+S+2;
@@ -80,7 +81,7 @@ void run(Hemisphere side, bool from_mxm)
         const auto src = InstructionControlUnit::mem_queue(side,p,0);
         const auto tmp = InstructionControlUnit::mem_queue(side,2+p,0);
         icu.enqueue_mem_nop(src,read);
-        icu.enqueue_mem(src,MemInstruction::Read(source_row,StreamId::East((from_mxm ? 0 : 16)+p)));
+        icu.enqueue_mem(src,MemInstruction::Read(source_row,StreamId::East((from_mxm ? 0 : 16)+p)).with_delay3(from_mxm));
         icu.enqueue_mem_repeat(src,beats-1,1,1);
         icu.enqueue_mem_nop(src,write-read-beats);
         icu.enqueue_mem_3d(src,MemIcuInstruction::DiagonalWrite3D(

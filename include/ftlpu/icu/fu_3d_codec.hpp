@@ -491,7 +491,8 @@ inline EncodedMemIcu3DPacket encode_mem_icu_3d_instruction(
     EncodedMemIcu3DPacket packet{};
     const bool diagonal_write = instruction.opcode == MemIcuOpcode::DiagonalWrite3D;
     codec::initialize_word_headers(packet, static_cast<std::uint8_t>(
-        diagonal_write ? MemIcuOpcode::DiagonalRead3D : instruction.opcode));
+        diagonal_write ? MemIcuOpcode::DiagonalRead3D : instruction.opcode),
+        instruction.delay3 ? 11 : codec::kFu3DExtendedSubtype);
     codec::write_unsigned(packet, 259, 1, diagonal_write, "MEM diagonal direction");
     codec::encode_loop(packet, instruction.loop);
     codec::write_unsigned(packet, 144, 6, instruction.stream,
@@ -544,18 +545,21 @@ inline MemIcuInstruction decode_mem_icu_3d_instruction(
         return instruction;
     }
     namespace codec = fu_3d_codec_detail;
+    const bool delay3 = ((packet.words[0].lanes[2] >> 24) & 15u) == 11;
+    const auto subtype = delay3 ? 11 : codec::kFu3DExtendedSubtype;
     const auto local_operation = codec::decode_word0_local_operation(packet,
-        "encoded MEM ICU 3-D packet has an invalid word-0 header");
+        "encoded MEM ICU 3-D packet has an invalid word-0 header", subtype);
     if (local_operation > static_cast<std::uint8_t>(
             MemIcuOpcode::DiagonalRead3D))
         throw std::logic_error(
             "encoded MEM ICU 3-D packet has an invalid local operation");
     codec::validate_word_headers(packet, local_operation,
-        "encoded MEM ICU 3-D packet has an invalid word header");
+        "encoded MEM ICU 3-D packet has an invalid word header", subtype);
     const bool diagonal = local_operation == static_cast<unsigned>(MemIcuOpcode::DiagonalRead3D);
     codec::require_reserved_zero(packet, diagonal ? 260 : 259,
         "encoded MEM ICU 3-D packet has non-zero reserved bits");
     auto instruction = MemIcuInstruction {};
+    instruction.delay3 = delay3;
     instruction.loop = codec::decode_loop(packet);
     instruction.opcode = diagonal && codec::read_unsigned(packet, 259, 1)
         ? MemIcuOpcode::DiagonalWrite3D : static_cast<MemIcuOpcode>(local_operation);
@@ -1152,7 +1156,7 @@ inline EncodedMemIcu3DPacket encode_mem_icu_shortest_instruction(MemIcuInstructi
     instruction = canonical_mem_icu_domain(instruction);
     // Validate the complete domain and original field limits before selecting.
     const auto full = encode_mem_icu_3d_instruction(instruction);
-    if (instruction.address.outer_group_size != 1) return full;
+    if (instruction.delay3 || instruction.address.outer_group_size != 1) return full;
     unsigned rank = 0;
     while (rank < 3 && instruction.loop.counts[rank] > 1) ++rank;
     if (rank == 3) return full;

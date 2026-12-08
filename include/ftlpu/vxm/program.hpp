@@ -1,0 +1,189 @@
+#pragma once
+#include "ftlpu/rtl/program.hpp"
+
+namespace ftlpu {
+// Resident native configuration, with scalar ports held for the whole command.
+struct VxmCommand {
+  rtl::VxmController::Command resident;
+  std::array<std::optional<std::uint32_t>, 8> immediate{};
+  // MoE contributions share accumulators across separately weighted launches.
+  std::optional<rtl::VxmTile::Phase> phase;
+};
+inline void validate_vxm_command(const VxmCommand &c) {
+  const auto &r = c.resident;
+  const auto &g = r.config.global;
+  g.encode();
+  if (!r.count || r.count > 1023 || !r.interval || r.interval > 255 ||
+      g.lhs_bits != unsigned(g.lhs == rtl::Format::Fp32) ||
+      g.rhs_bits != unsigned(g.rhs == rtl::Format::Fp32))
+    throw std::invalid_argument("native VXM repeat/format fields");
+  if (g.right_to_left || g.active_width)
+    throw std::invalid_argument(
+        "native VXM tile currently supports forward full-width chains only");
+  const unsigned length = 2u << g.chain;
+  bool any = false;
+  for (unsigned head = 0; head < 8; head += length) {
+    bool active = r.config.active[head];
+    for (unsigned q = head; q < head + length; ++q) {
+      if (r.config.active[q] != active)
+        throw std::invalid_argument("native VXM needs a complete active chain");
+      if (!active)
+        continue;
+      any = true;
+      const auto d = rtl::VxmLocal::decode(q, g.chain, r.config.words[q]);
+      if ((d.lhs == rtl::OperandSource::Immediate ||
+           d.rhs == rtl::OperandSource::Immediate) &&
+          !c.immediate[q])
+        throw std::invalid_argument("native VXM immediate port is not bound");
+    }
+  }
+  if (!any || (c.phase && r.count != 1))
+    throw std::invalid_argument(
+        "native VXM empty chain or repeated phase override");
+}
+struct VxmCommandRun {
+  std::uint32_t start{}; // Command acceptance edge, relative to program launch.
+  VxmCommand command;
+  bool per_token{}; // Multiply the resident repeat count by valid task rows.
+};
+struct VxmProgram {
+  std::vector<VxmCommandRun> runs;
+};
+inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
+  if (p.runs.empty() || p.runs.size() > 4096 || !rows || rows > 32)
+    throw std::invalid_argument("native VXM program capacity");
+  for (std::size_t i = 0; i < p.runs.size(); ++i) {
+    auto c = p.runs[i].command;
+    if (p.runs[i].per_token) {
+      if (c.resident.count > 1023 / rows)
+        throw std::invalid_argument("native VXM task repeat overflow");
+      c.resident.count *= rows;
+    }
+    validate_vxm_command(c);
+    if (i && p.runs[i].start <= p.runs[i - 1].start)
+      throw std::invalid_argument("native VXM command starts must increase");
+  }
+}
+class VxmProgramQueue {
+public:
+  void reset() { *this = {}; }
+  bool done() const { return !active_; }
+  void install(VxmProgram p, std::uint32_t rows = 1) {
+    if (active_)
+      throw std::logic_error("native VXM program busy");
+    validate_vxm_program(p, rows);
+    program_ = std::move(p);
+    rows_ = rows;
+    prepared_ = true;
+  }
+  void launch() {
+    if (!prepared_ || active_)
+      throw std::logic_error("native VXM program not prepared");
+    prepared_ = false;
+    active_ = true;
+    cycle_ = index_ = 0;
+  }
+  std::optional<VxmCommand> tick(bool ready) {
+    if (!active_)
+      return {};
+    std::optional<VxmCommand> command;
+    if (cycle_ == program_.runs[index_].start) {
+      if (!ready)
+        throw std::logic_error(
+            "native VXM scheduled command before previous command drained");
+      const auto &run = program_.runs[index_++];
+      command = run.command;
+      if (run.per_token)
+        command->resident.count *= rows_;
+      if (index_ == program_.runs.size())
+        active_ = false;
+    }
+    ++cycle_;
+    return command;
+  }
+
+private:
+  VxmProgram program_;
+  std::uint64_t cycle_{};
+  std::size_t index_{};
+  std::uint32_t rows_{1};
+  bool active_{}, prepared_{};
+};
+inline std::vector<std::uint32_t>
+encode_vxm_program_image(const VxmProgram &p, std::uint32_t rows = 1) {
+  validate_vxm_program(p, rows);
+  std::vector<std::uint32_t> w{0x3158564eu, rows, std::uint32_t(p.runs.size())};
+  for (const auto &run : p.runs) {
+    const auto &c = run.command;
+    const auto &r = c.resident;
+    unsigned active = 0, immediate = 0;
+    for (unsigned q = 0; q < 8; ++q) {
+      active |= unsigned(r.config.active[q]) << q;
+      immediate |= unsigned(c.immediate[q].has_value()) << q;
+    }
+    w.insert(w.end(),
+             {run.start, unsigned(run.per_token), r.config.global.encode(),
+              active, r.count, r.interval,
+              unsigned(r.accumulate) | (unsigned(r.output) << 1), immediate});
+    for (auto word : r.config.words)
+      w.push_back(word);
+    for (auto v : c.immediate)
+      w.push_back(v.value_or(0));
+    w.push_back(c.phase ? 16u | unsigned(c.phase->first) |
+                              (unsigned(c.phase->last) << 1) |
+                              (unsigned(c.phase->accumulate) << 2) |
+                              (unsigned(c.phase->output) << 3)
+                        : 0u);
+  }
+  return w;
+}
+inline std::pair<VxmProgram, std::uint32_t>
+decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
+  std::size_t at = 0;
+  auto get = [&](std::uint32_t max = UINT32_MAX) {
+    if (at == w.size() || w[at] > max)
+      throw std::invalid_argument("native VXM image field/truncation");
+    return w[at++];
+  };
+  if (get() != 0x3158564eu)
+    throw std::invalid_argument("native VXM image version");
+  const auto rows = get(32), count = get(4096);
+  VxmProgram p;
+  for (unsigned n = 0; n < count; ++n) {
+    VxmCommandRun run;
+    auto &c = run.command;
+    auto &r = c.resident;
+    run.start = get();
+    run.per_token = get(1);
+    r.config.global = rtl::VxmGlobalConfig::decode(get(32767));
+    const auto active = get(255);
+    r.count = get(1023);
+    r.interval = get(255);
+    const auto flags = get(3), immediate = get(255);
+    r.accumulate = flags & 1;
+    r.output = flags & 2;
+    for (unsigned q = 0; q < 8; ++q) {
+      r.config.active[q] = (active >> q) & 1;
+      r.config.words[q] = get(255);
+    }
+    for (unsigned q = 0; q < 8; ++q) {
+      auto v = get();
+      if (immediate & (1u << q))
+        c.immediate[q] = v;
+      else if (v)
+        throw std::invalid_argument("unbound VXM immediate payload");
+    }
+    const auto phase = get(31);
+    if (phase & 16)
+      c.phase = rtl::VxmTile::Phase{bool(phase & 1), bool(phase & 2),
+                                    bool(phase & 4), bool(phase & 8)};
+    else if (phase)
+      throw std::invalid_argument("VXM phase flags");
+    p.runs.push_back(run);
+  }
+  if (at != w.size())
+    throw std::invalid_argument("native VXM image trailing words");
+  validate_vxm_program(p, rows);
+  return {p, rows};
+}
+} // namespace ftlpu

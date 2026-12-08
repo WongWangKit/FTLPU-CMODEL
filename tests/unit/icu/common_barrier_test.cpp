@@ -357,6 +357,13 @@ void commits_are_independent_of_compute_and_trace()
 
 int main()
 try {
+    if constexpr(hw::kCommonBarrierCapacity==0) {
+        IcuCommonBarrierController controller;
+        rejects([&]{controller.configure(1,{{0,1}},{{1,{1}}});});
+        commits_are_independent_of_compute_and_trace();
+        std::cout<<"disabled common barrier rejected; transport commit accounting passed\n";
+        return 0;
+    }
     controller_events();
     physical_response_and_context_hold();
     independent_transport_and_shared_clock();

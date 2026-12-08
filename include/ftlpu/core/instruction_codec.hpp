@@ -239,6 +239,7 @@ inline EncodedMemInstruction encode_mem_instruction(const MemInstruction& instru
         | (static_cast<std::uint64_t>(instruction.stream) << 3)
         | (static_cast<std::uint64_t>(instruction.map_stream) << 9)
         | (static_cast<std::uint64_t>(instruction.address) << 15)
+        | (static_cast<std::uint64_t>(instruction.delay3) << 30)
         | (static_cast<std::uint64_t>(instruction.preserve_stream) << 31));
 }
 
@@ -248,29 +249,30 @@ inline MemInstruction decode_mem_instruction(EncodedMemInstruction word)
     const auto stream = static_cast<std::size_t>(detail::low_bits(word, 3, 0x3f));
     const auto address = static_cast<std::size_t>(
         detail::low_bits(word, 15, hw::kSramDepthRows - 1));
-    constexpr std::uint64_t kUsedMask = 0x80007fffull
+    constexpr std::uint64_t kUsedMask = 0xc0007fffull
         | ((hw::kSramDepthRows - 1) << 15);
     detail::require_reserved_zero(word, kUsedMask, "encoded MEM instruction has non-zero reserved bits");
     const auto map_stream = static_cast<std::size_t>(detail::low_bits(word, 9, 0x3f));
     const bool preserve_stream = detail::low_bits(word, 31, 0x1) != 0;
+    const bool delay3 = detail::low_bits(word, 30, 0x1) != 0;
     if (preserve_stream && opcode != MemOpcode::Write)
         throw std::logic_error(
             "only encoded MEM Write can preserve its input stream");
     switch (opcode) {
     case MemOpcode::Read:
-        return MemInstruction::Read(address, stream);
+        return MemInstruction::Read(address, stream).with_delay3(delay3);
     case MemOpcode::DiagonalRead:
-        return MemInstruction::DiagonalRead(address, StreamId::from_packed(stream));
+        return MemInstruction::DiagonalRead(address, StreamId::from_packed(stream)).with_delay3(delay3);
     case MemOpcode::DiagonalWrite:
-        return MemInstruction::DiagonalWrite(address, StreamId::from_packed(stream));
+        return MemInstruction::DiagonalWrite(address, StreamId::from_packed(stream)).with_delay3(delay3);
     case MemOpcode::Write:
-        return preserve_stream
+        return (preserve_stream
             ? MemInstruction::WriteTap(address, stream)
-            : MemInstruction::Write(address, stream);
+            : MemInstruction::Write(address, stream)).with_delay3(delay3);
     case MemOpcode::Gather:
-        return MemInstruction::Gather(stream, map_stream);
+        return MemInstruction::Gather(stream, map_stream).with_delay3(delay3);
     case MemOpcode::Scatter:
-        return MemInstruction::Scatter(stream, map_stream);
+        return MemInstruction::Scatter(stream, map_stream).with_delay3(delay3);
     }
     throw std::logic_error("unknown encoded MEM opcode");
 }

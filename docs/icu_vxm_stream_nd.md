@@ -1,3 +1,5 @@
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
+
 # VXM_STREAM_ND
 
 `VXM_STREAM_ND` carries one native 96-bit compact VXM packet and a one-to-three-

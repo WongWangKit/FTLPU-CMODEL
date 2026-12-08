@@ -159,6 +159,8 @@ public:
                     for (auto& slot : port) slot.reset();
             }
         }
+        delay1_ = {};
+        delay2_ = {};
         executed_mem_.clear();
         executed_instructions_.clear();
         transport_commits_.clear();
@@ -192,6 +194,7 @@ public:
     bool idle() const noexcept
     {
         if (has_pending_read_responses()) return false;
+        if (relays_busy([](const MemInstruction&) { return true; })) return false;
         if(control_pending_ || control_response_) return false;
         for(const auto& s:gather_addresses_)for(const auto& b:s)if(!b.empty())return false;
         for (const auto& slice : instruction_queues_)
@@ -213,6 +216,7 @@ public:
             return !instruction.transport_generation &&
                 (!ignored_routing_owner || instruction.routing_owner != ignored_routing_owner);
         };
+        if (relays_busy(busy)) return false;
         for (const auto& slice : instruction_queues_)
             for (const auto& bank : slice)
                 for (const auto& queue : bank)
@@ -229,6 +233,7 @@ public:
     bool transport_idle() const noexcept
     {
         if (pending_transport_read_) return false;
+        if (relays_busy([](const MemInstruction& i) { return i.transport_generation != 0; })) return false;
         for (const auto& slice : instruction_queues_)
             for (const auto& bank : slice)
                 for (const auto& queue : bank)
@@ -448,6 +453,8 @@ public:
         check_mem_slice(slice);check_bank(bank);
         for(const auto& q:instruction_queues_[slice][bank])if(!q.empty())return false;
         for(const auto& p:instruction_rows_[slice][bank])for(const auto& i:p)if(i)return false;
+        for(const auto& p:delay1_[slice][bank])for(const auto& i:p)if(i)return false;
+        for(const auto& p:delay2_[slice][bank])for(const auto& i:p)if(i)return false;
         return !control_pending_ || control_pending_->slice!=slice || control_pending_->bank!=bank;
     }
     bool routing_bank_owned(std::size_t slice,std::size_t bank) const {check_mem_slice(slice);check_bank(bank);return routing_owners_[slice][bank]!=0 && routing_owners_[slice][bank]!=kResidentWeightOwner;}
@@ -908,28 +915,49 @@ private:
         }
     }
 
+    template<class Predicate>
+    bool relays_busy(Predicate predicate) const noexcept
+    {
+        for (const auto* stages : {&delay1_, &delay2_})
+            for (const auto& slice : *stages)
+                for (const auto& bank : slice)
+                    for (const auto& port : bank)
+                        for (const auto& slot : port)
+                            if (slot && predicate(*slot)) return true;
+        return false;
+    }
+
     void advance_instructions()
     {
-        for (auto& mem_slice : instruction_rows_) {
-            for (auto& bank : mem_slice) {
-                for (auto& port : bank) {
-                    for (std::size_t tile = hw::kTileRows - 1;
-                         tile > 0; --tile) {
-                        port[tile] = port[tile - 1];
-                        auto& next = port[tile];
-                        if (next && is_diagonal_mem_access(next->opcode)) {
-                            if (++next->diagonal_phase == hw::kTileRows) {
-                                next->diagonal_phase = 0;
-                                next->address -= hw::kTileRows - 1;
+        for (std::size_t s = 0; s < hw::kMemSliceColumns; ++s)
+            for (std::size_t b = 0; b < hw::kMemBanksPerSlice; ++b)
+                for (std::size_t p = 0; p < 2; ++p) {
+                    auto& rows = instruction_rows_[s][b][p];
+                    auto& d1 = delay1_[s][b][p];
+                    auto& d2 = delay2_[s][b][p];
+                    for (std::size_t tile = hw::kTileRows - 1; tile > 0; --tile) {
+                        auto incoming = rows[tile - 1];
+                        if (incoming && !incoming->delay3 && (d1[tile] || d2[tile]))
+                            throw StaticScheduleError("unsafe MEM 3-to-1 schedule: pending long instruction");
+                        // Address advances once per SL boundary, never in relay slots.
+                        if (incoming && is_diagonal_mem_access(incoming->opcode)) {
+                            if (++incoming->diagonal_phase == hw::kTileRows) {
+                                incoming->diagonal_phase = 0;
+                                incoming->address -= hw::kTileRows - 1;
                             } else {
-                                ++next->address;
+                                ++incoming->address;
                             }
                         }
+                        rows[tile] = d2[tile];
+                        d2[tile] = d1[tile];
+                        d1[tile].reset();
+                        if (incoming) {
+                            if (incoming->delay3) d1[tile] = incoming;
+                            else rows[tile] = incoming;
+                        }
                     }
-                    port[0].reset();
+                    rows[0].reset();
                 }
-            }
-        }
     }
 
     static void print_hex_bytes(std::ostream& os, const StreamPayloadTileSegment& bytes)
@@ -1015,6 +1043,7 @@ private:
             std::array<std::array<InstructionSlot, hw::kTileRows>, 2>,
             hw::kMemBanksPerSlice>,
         hw::kMemSliceColumns> instruction_rows_{};
+    decltype(instruction_rows_) delay1_{}, delay2_{};
     std::vector<MemTransfer> executed_mem_{};
     std::vector<InstructionTrace> executed_instructions_{};
     std::vector<MemTransfer> read_responses_{};

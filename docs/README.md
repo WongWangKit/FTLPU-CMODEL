@@ -1,8 +1,15 @@
 # Documentation layout
 
+- [Native interface compatibility and kernel regressions](native_compatibility.zh-CN.md):
+  current build targets, host scheduling API, archived codecs and validation limits.
+
+- [Native MXM whole-chip and MoE integration](native_mxm_system.zh-CN.md): five command streams,
+  MEM delay3, SR layout, task binding and DMA program images.
+
 - [Current MEM/MXM/VXM RTL alignment](rtl_alignment.md) documents the native
   entry point, current instructions, cycle contracts and port-level RTL comparisons.
-  Older MEM Main/R1 and whole-chip documents below describe the legacy API.
+  Older MXM IS/Direct16 and dense-kernel schedules below are archived;
+  the whole-chip integration above uses native MXM instructions.
 
 - [MXM scheduling contract](mxm_scheduling_contract.md), [instruction encoding](mxm_instructions.md),
   and [weight ingress](mxm_weight_ingress.md) are the shared VMODEL references.
@@ -43,3 +50,5 @@ example, serve the repository and open:
 ```text
 http://127.0.0.1:8765/tools/pipeline_viewer/?trace=/docs/traces/smollm2_attention_schedule.csv
 ```
+
+- [Native VXM whole-chip integration and MoE scheduling](native_vxm_system.zh-CN.md)

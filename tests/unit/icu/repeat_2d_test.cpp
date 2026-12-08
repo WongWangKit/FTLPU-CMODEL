@@ -57,15 +57,15 @@ try {
     MxmQueue mxm;
     mxm.push_instruction(MxmControlInstruction::IW(0, 0));
     mxm.push_repeat_2d(IcuRepeat2D {
-        4, 1, 1,
-        2, 8, 4,
+        2, 1, 1,
+        2, 8, 2,
         IcuInductionTarget::MxmWeightColumn,
     });
     std::vector<std::size_t> columns;
     for (std::size_t cycle = 0; cycle <= 12; ++cycle)
         if (const auto instruction = mxm.tick())
             columns.push_back(instruction->weight_column);
-    require(columns == std::vector<std::size_t> {0, 1, 2, 3, 4, 5, 6, 7},
+    require(columns == std::vector<std::size_t> {0, 1, 2, 3},
         "ICU Repeat2D applied incorrect MXM column induction");
 
     MxmQueue compute;

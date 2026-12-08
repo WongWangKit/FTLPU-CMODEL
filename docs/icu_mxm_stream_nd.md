@@ -1,3 +1,5 @@
+> 历史 MXM ISA 文档：当前整机已移除旧执行通路。请使用 [新版整机与 MoE 接口](native_mxm_system.zh-CN.md)。
+
 # MXM ICU N-D Stream Descriptor
 
 ## Purpose

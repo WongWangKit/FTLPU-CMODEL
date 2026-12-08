@@ -385,7 +385,21 @@ public:
         if (image.word_bytes()>64 || image.byte_count%image.word_bytes())
             throw std::invalid_argument("invalid program word width or length");
         switch(image.storage) {
+        case ProgramStorage::NativeVxm:
+            if (image.word_bytes()!=4 || image.word_count()<3 || image.word_count()>3+25*4096 || image.queue_index!=0 || image.mode!=IcuQueueMode::Native)
+                throw std::invalid_argument("native VXM image geometry");
+            break;
+        case ProgramStorage::NativeMxm:
+            if (image.word_bytes()!=4 || image.word_count()<12 || image.word_count()>12+7*4096
+                || image.queue_index>=kMxmQueues || image.mode!=IcuQueueMode::Native)
+                throw std::invalid_argument("native MXM program image geometry");
+            break;
         case ProgramStorage::Imem: case ProgramStorage::TransportImem:
+            if (image.kind==IcuMacroQueueKind::Vxm)
+                throw std::invalid_argument("legacy VXM image retired; use ProgramStorage::NativeVxm");
+            if (image.kind==IcuMacroQueueKind::MxmLoad || image.kind==IcuMacroQueueKind::MxmCompute ||
+                image.kind==IcuMacroQueueKind::MxmDequant)
+                throw std::invalid_argument("legacy MXM image retired; use ProgramStorage::NativeMxm");
             if (image.mode!=IcuQueueMode::Native && image.mode!=IcuQueueMode::Macro)
                 throw std::invalid_argument("invalid program encoding mode");
             if (image.storage==ProgramStorage::TransportImem
@@ -476,6 +490,22 @@ public:
             std::vector<std::uint32_t> words;for(std::size_t p=0;p<bytes.size();p+=4)words.push_back(u32(p));
             install_routing_descriptors(decode_routing_descriptors(words));return;
         }
+        if(image.storage==ProgramStorage::NativeVxm) {
+            std::vector<std::uint32_t> words;
+            for(std::size_t p=0;p<bytes.size();p+=4)words.push_back(u32(p));
+            auto [program,rows]=decode_vxm_program_image(words);
+            install_vxm_program(std::move(program),rows);launch_vxm_program();return;
+        }
+        if(image.storage==ProgramStorage::NativeMxm) {
+            std::vector<std::uint32_t> words;
+            for(std::size_t p=0;p<bytes.size();p+=4) words.push_back(u32(p));
+            auto native=decode_mxm_program_image(words);
+            if (native.program.unit!=image.queue_index)
+                throw std::invalid_argument("native MXM image unit mismatch");
+            install_mxm_program(std::move(native.program),native.rows,native.weight_buffer);
+            launch_mxm_program(image.queue_index);
+            return;
+        }
         if(image.storage==ProgramStorage::Qctl) {
             std::vector<IcuQueueControl> entries;
             bool transport=false;
@@ -523,8 +553,21 @@ public:
         for(auto& q:sxm_transpose_queues_)fn(q);for(auto& q:sxm_permute_queues_)fn(q);
         for(auto& q:c2c_dma_queues_)fn(q);for(auto& q:c2c_tx_queues_)fn(q);for(auto& q:c2c_rx_queues_)fn(q);
     }
+    VxmProgramQueue& native_vxm_iq() { return native_vxm_queue_; }
+    const VxmProgramQueue& native_vxm_iq() const { return native_vxm_queue_; }
+    void install_vxm_program(VxmProgram p,std::uint32_t rows=1) { native_vxm_queue_.install(std::move(p),rows); }
+    void launch_vxm_program() { native_vxm_queue_.launch(); }
+    MxmProgramQueue& native_mxm_iq(std::size_t unit) { return native_mxm_queues_.at(unit); }
+    const MxmProgramQueue& native_mxm_iq(std::size_t unit) const { return native_mxm_queues_.at(unit); }
+    void install_mxm_program(MxmProgram program, std::uint32_t rows = 1, bool buffer = false) {
+        native_mxm_iq(program.unit).install(std::move(program), rows, buffer);
+    }
+    void launch_mxm_program(std::size_t unit) {
+        native_mxm_iq(unit).launch(); native_mxm_configure_.at(unit) = true;
+    }
     bool program_queues_done() const {
-        bool done=common_barriers_.done();
+        bool done=common_barriers_.done() && native_vxm_queue_.done();
+        for (const auto& q : native_mxm_queues_) done &= q.done();
         const_cast<InstructionControlUnit*>(this)->for_each_program_queue([&](const auto& q){done &= q.done();});
         for(const auto& packet:pending_c2c_dma_raw_words_) done &= !packet.has_value();
         return done;
@@ -550,6 +593,9 @@ public:
     // A kernel switch must not reset transport queues, DDR or physical time.
     void reset_compute_program()
     {
+        native_vxm_queue_.reset();
+        for (auto& q : native_mxm_queues_) q.reset();
+        native_mxm_configure_.fill(false);
         for (auto& queue : vxm_queues_) queue.reset();
         for (auto& queue : mem_queues_) queue.reset();
         for (auto& queue : mxm_load_queues_) queue.reset();
@@ -577,6 +623,9 @@ public:
     }
     void reset()
     {
+        native_vxm_queue_.reset();
+        for (auto& q : native_mxm_queues_) q.reset();
+        native_mxm_configure_.fill(false);
         for (auto& queue : vxm_queues_) queue.reset();
         for (auto& queue : mem_queues_) {
             queue.reset();
@@ -1915,43 +1964,15 @@ public:
 
         if (compute_enabled_)
         for (std::size_t mxm = 0; mxm < kMxmQueues; ++mxm) {
-            const auto instruction =
-                mxm_dequant_queues_[mxm].dispatch_next();
-            if (!instruction.has_value()) {
-                continue;
+            if (!mxm_load_queues_[mxm].done() || !mxm_compute_queues_[mxm].done() ||
+                !mxm_dequant_queues_[mxm].done())
+                throw std::invalid_argument("legacy MXM ISA retired; install a native five-stream MxmProgram");
+            auto& q = native_mxm_queues_[mxm];
+            if (native_mxm_configure_[mxm]) {
+                mxms[mxm].configure(q.program());
+                native_mxm_configure_[mxm] = false;
             }
-            mxms[mxm].control().issue_dequant_south(*instruction);
-            any = true;
-            if (os != nullptr) {
-                *os << "  ICU -> MXM" << mxm
-                    << ".dequant scale=" << instruction->scale() << '\n';
-            }
-        }
-
-        if (compute_enabled_)
-        for (std::size_t mxm = 0; mxm < kMxmQueues; ++mxm) {
-            const auto instruction = mxm_load_queues_[mxm].dispatch_next();
-            if (!instruction.has_value()) {
-                continue;
-            }
-            mxms[mxm].control().issue_south(*instruction);
-            any = true;
-            if (os != nullptr) {
-                *os << "  ICU -> MXM" << mxm << ".load " << describe_mxm(*instruction) << '\n';
-            }
-        }
-
-        if (compute_enabled_)
-        for (std::size_t mxm = 0; mxm < kMxmQueues; ++mxm) {
-            const auto instruction = mxm_compute_queues_[mxm].dispatch_next();
-            if (!instruction.has_value()) {
-                continue;
-            }
-            mxms[mxm].control().issue_south(*instruction);
-            any = true;
-            if (os != nullptr) {
-                *os << "  ICU -> MXM" << mxm << ".compute " << describe_mxm(*instruction) << '\n';
-            }
+            if (!q.done()) { mxms[mxm].issue(q.tick()); any = true; }
         }
 
         log_dispatch_idle(os, any);
@@ -2386,6 +2407,7 @@ private:
     bool issue_vxm_queues(VxmSlice& vxm, std::ostream* os)
     {
         bool issued = false;
+        if(auto command=native_vxm_queue_.tick(vxm.command_ready())) { vxm.issue_native(*command); issued=true; }
         for (std::size_t alu = 0; alu < kVxmQueues; ++alu) {
             auto& queue = vxm_queues_[alu];
             if (vxm.topk().active()) {
@@ -2477,6 +2499,10 @@ private:
     bool transport_overlap_enabled_{false};
     IcuCommonBarrierController common_barriers_{};
     std::size_t cycle_{0};
+    VxmProgramQueue native_vxm_queue_;
+    std::array<MxmProgramQueue, kMxmQueues> native_mxm_queues_{};
+    std::array<bool, kMxmQueues> native_mxm_configure_{};
+
 };
 
 } // namespace ftlpu

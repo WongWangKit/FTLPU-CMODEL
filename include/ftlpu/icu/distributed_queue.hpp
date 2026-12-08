@@ -3696,6 +3696,7 @@ private:
             return detail::raw_icu_opcode(entry)
                     == isa::IcuCommandOpcode::Extended
                 && (detail::raw_icu_extended_subtype(entry) == kFu3DExtendedSubtype
+                    || (QueueRole == IcuQueueRole::Mem && detail::raw_icu_extended_subtype(entry) == 11)
                     || (isa::supports_short_icu_packet<Encoded3DPacket>
                         && detail::raw_icu_extended_subtype(entry) >= 8
                         && detail::raw_icu_extended_subtype(entry) <= 10));

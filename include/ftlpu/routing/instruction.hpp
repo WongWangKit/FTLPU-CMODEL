@@ -1,4 +1,6 @@
 #pragma once
+#include "ftlpu/mxm/program.hpp"
+#include "ftlpu/vxm/program.hpp"
 
 #include "ftlpu/core/instruction_codec.hpp"
 #include "ftlpu/icu/macro_task_binding.hpp"
@@ -16,7 +18,7 @@ namespace ftlpu {
 // Version 1 is a finite, single-context, area-oriented device implementation.
 struct RoutingConfig {
   bool enabled{hw::config::kRoutingEnabled};
-  static constexpr std::uint32_t isa_version = 9;
+  static constexpr std::uint32_t isa_version = 11;
   static constexpr std::size_t max_experts = 1024, max_k = 16, max_tokens = 128;
   static constexpr std::size_t block_rows = 32, address_depth = 8;
   static constexpr std::size_t imem_depth = 256, iq_depth = 4,
@@ -154,6 +156,8 @@ struct ExpertMacroTemplateDescriptor {
   std::vector<ExpertTemplateQueue> queues;
   std::uint32_t vxm_output_east_mask{};
   std::uint32_t gate_hit_cycle_advance{};
+  std::vector<MxmProgram> mxm_programs;
+  std::optional<VxmProgram> vxm_program;
 };
 struct RouteCombineDescriptor {
   std::uint32_t context_id{1};
@@ -177,14 +181,17 @@ validate_expert_macro_template(const ExpertMacroTemplateDescriptor &t,
                                std::size_t depth = hw::kSramDepthRows) {
   if (t.vxm_output_east_mask & ~0xffu)
     throw std::invalid_argument("invalid expert output mux mask");
-  if (t.gate_hit_cycle_advance &&
-      (t.gate_hit_cycle_advance > 32 ||
-       !std::ranges::any_of(t.queues, [](const auto &q) {
-         return q.kind == 1 && std::ranges::any_of(q.bindings, [](const auto &b) {
-           return b.parameter == MacroTaskParameter::GateLoadCount;
-         });
-       })))
-    throw std::invalid_argument("expert launch advance requires conditional Gate weights");
+  if (t.gate_hit_cycle_advance)
+    throw std::invalid_argument("legacy expert launch advance retired; schedule native MXM streams explicitly");
+  if (t.mxm_programs.size() > hw::kMxmCount)
+    throw std::invalid_argument("expert native MXM capacity");
+  for (std::size_t i = 0; i < t.mxm_programs.size(); ++i) {
+    validate_mxm_program(t.mxm_programs[i]);
+    for (std::size_t j = 0; j < i; ++j)
+      if (t.mxm_programs[i].unit == t.mxm_programs[j].unit)
+        throw std::invalid_argument("duplicate expert native MXM unit");
+  }
+  if (t.vxm_program) validate_vxm_program(*t.vxm_program,32);
   t.output.validate(depth);
   if (t.output.columns % hw::kPhysicalVectorBytes || t.queues.empty() ||
       t.queues.size() > 64)
@@ -197,9 +204,15 @@ validate_expert_macro_template(const ExpertMacroTemplateDescriptor &t,
         : q.kind <= 3 ? hw::kMxmCount
         : q.kind == 4 ? hw::kVxmColumnsPerDirection
                       : hw::kHemispheres;
+    if (q.kind == 4) throw std::invalid_argument("legacy expert VXM queues retired; use vxm_program");
+    if (q.kind >= 1 && q.kind <= 3)
+      throw std::invalid_argument("legacy expert MXM queues retired; use mxm_programs");
     if (q.kind > 6 || q.index >= capacity)
       throw std::invalid_argument("expert macro queue identity");
     validate_macro_task_bindings(q.bindings);
+    for (const auto &b : q.bindings)
+      if (b.parameter == MacroTaskParameter::GateLoadCount)
+        throw std::invalid_argument("legacy four-beat Gate load binding retired; schedule native matrix loads explicitly");
     for (const auto &b : q.bindings)
       if ((q.kind == 4) !=
               (b.target == MacroBindingTarget::NativeRepeatCount) ||
@@ -311,6 +324,10 @@ validate_routing_descriptor_references(const std::vector<RoutingDescriptor> &ds,
         throw std::invalid_argument(
             "expert template requires Routing v4; only one template supported");
       template_seen = true;
+      if (d.expert_template.vxm_program && capability < 11)
+        throw std::invalid_argument("native VXM expert template requires ISA 11");
+      if (!d.expert_template.mxm_programs.empty() && capability < 10)
+        throw std::invalid_argument("native MXM expert programs require Routing v10");
       if (d.expert_template.vxm_output_east_mask && capability < 8)
         throw std::invalid_argument("expert output mux requires Routing v8");
       if (d.expert_template.gate_hit_cycle_advance && capability < 9)
@@ -484,7 +501,11 @@ inline std::vector<std::uint32_t>
 encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
   if (ds.size() > RoutingConfig::descriptor_depth)
     throw std::invalid_argument("routing descriptor capacity");
-  const bool retimed = std::ranges::any_of(ds, [](const auto &d) {
+  const bool native_vxm = std::ranges::any_of(ds, [](const auto &d) { return d.opcode==RoutingOpcode::ExpertTemplate && d.expert_template.vxm_program.has_value(); });
+  const bool native_mxm = native_vxm || std::ranges::any_of(ds, [](const auto &d) {
+    return d.opcode == RoutingOpcode::ExpertTemplate && !d.expert_template.mxm_programs.empty();
+  });
+  const bool retimed = native_mxm || std::ranges::any_of(ds, [](const auto &d) {
     return d.opcode == RoutingOpcode::ExpertTemplate &&
            d.expert_template.gate_hit_cycle_advance;
   });
@@ -493,7 +514,7 @@ encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
            (d.opcode == RoutingOpcode::ExpertTemplate &&
             d.expert_template.vxm_output_east_mask);
   });
-  std::vector<std::uint32_t> w{retimed ? 0x33554352u : extended ? 0x32554352u : 0x31554352u,
+  std::vector<std::uint32_t> w{native_vxm ? 0x35554352u : native_mxm ? 0x34554352u : retimed ? 0x33554352u : extended ? 0x32554352u : 0x31554352u,
                                static_cast<std::uint32_t>(ds.size())};
   for (const auto &d : ds) {
     w.push_back(static_cast<std::uint32_t>(d.opcode));
@@ -562,6 +583,23 @@ encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
                              b.multiplier, static_cast<std::uint32_t>(b.addend),
                              b.relative ? 1u : 0u});
       }
+      if (native_mxm) {
+        w.push_back(static_cast<std::uint32_t>(t.mxm_programs.size()));
+        for (const auto &p : t.mxm_programs) {
+          validate_mxm_program(p);
+          w.insert(w.end(), {p.unit, p.result_stream, p.weight_q_stream});
+          w.insert(w.end(), p.parameter_streams.begin(), p.parameter_streams.end());
+          w.push_back(static_cast<std::uint32_t>(p.runs.size()));
+          for (const auto &r : p.runs)
+            w.insert(w.end(), {static_cast<std::uint32_t>(r.stream), r.start, r.count,
+              r.interval, r.word, static_cast<std::uint32_t>(r.address_step),
+              (r.per_token ? 1u : 0u) | (r.task_weight_buffer ? 2u : 0u)});
+        }
+      }
+      if (native_vxm) {
+        const auto words=t.vxm_program ? encode_vxm_program_image(*t.vxm_program) : std::vector<std::uint32_t>{};
+        w.push_back(std::uint32_t(words.size()));w.insert(w.end(),words.begin(),words.end());
+      }
       break;
     }
     default:
@@ -581,7 +619,9 @@ decode_routing_descriptors(const std::vector<std::uint32_t> &w) {
     return w[at++];
   };
   const auto magic = get();
-  const bool retimed = magic == 0x33554352u;
+  const bool native_vxm = magic == 0x35554352u;
+  const bool native_mxm = native_vxm || magic == 0x34554352u;
+  const bool retimed = native_mxm || magic == 0x33554352u;
   const bool extended = retimed || magic == 0x32554352u;
   if (magic != 0x31554352u && !extended)
     throw std::invalid_argument("routing descriptor magic");
@@ -702,6 +742,38 @@ decode_routing_descriptors(const std::vector<std::uint32_t> &w) {
           q.bindings.push_back(b);
         }
         t.queues.push_back(std::move(q));
+      }
+      if (native_mxm) {
+        const auto count = get();
+        if (count > hw::kMxmCount) throw std::invalid_argument("native MXM program count");
+        for (std::uint32_t i = 0; i < count; ++i) {
+          MxmProgram p;
+          p.unit = get(); p.result_stream = get(); p.weight_q_stream = get();
+          for (auto &s : p.parameter_streams) s = get();
+          const auto runs = get();
+          if (runs > 4096) throw std::invalid_argument("native MXM run capacity");
+          for (std::uint32_t j = 0; j < runs; ++j) {
+            MxmCommandRun r;
+            r.stream = static_cast<MxmStream>(get()); r.start = get();
+            r.count = get(); r.interval = get(); r.word = get();
+            r.address_step = static_cast<std::int32_t>(get());
+            const auto flags = get();
+            if (flags > 3) throw std::invalid_argument("native MXM run flags");
+            r.per_token = flags & 1; r.task_weight_buffer = flags & 2;
+            p.runs.push_back(r);
+          }
+          validate_mxm_program(p); t.mxm_programs.push_back(std::move(p));
+        }
+      }
+      if (native_vxm) {
+        const auto n=get();
+        if(n>3+25*4096)throw std::invalid_argument("native VXM descriptor capacity");
+        if(n) {
+          std::vector<std::uint32_t> words;for(unsigned j=0;j<n;++j)words.push_back(get());
+          auto [program,rows]=decode_vxm_program_image(words);
+          if(rows!=1)throw std::invalid_argument("expert VXM template requires task-bound rows");
+          t.vxm_program=std::move(program);
+        }
       }
       break;
     }

@@ -1,3 +1,5 @@
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
+
 # VXM physical-ALU verification
 
 > From FTLPU-VMODEL. The table lists the position suite's scope. C3 Log has a separate [design and regression reference](vmodel_architecture.md#c3-log-extension).

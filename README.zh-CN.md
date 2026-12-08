@@ -1,5 +1,12 @@
 # FTLPU-CMODEL
 
+整机 VXM 已切换到原生 tile 和驻留控制器，包含八拍特殊函数、FP32 两拍 SR 传输和 MoE 集成。
+接口、时序和迁移边界见 [新版 VXM 整机说明](docs/native_vxm_system.zh-CN.md)。
+
+投影、SwiGLU、RMSNorm、带 mask 的 Softmax、FFN 和量化 KV Attention 已有原生算子入口，
+当前集成回归默认参与构建。历史编码测试使用独立配置。
+具体范围见 [兼容与回归说明](docs/native_compatibility.zh-CN.md)。
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 ## 当前 RTL 模块模型
@@ -17,12 +24,13 @@ cmake --build build-rtl --config Release
 ctest --test-dir build-rtl -C Release --output-on-failure
 ```
 
-新入口提供三个模块的独立逐拍端口，尚未替换旧整芯片的 ICU、SXM 和 Stream 网络。
-`TspSliceSystem` 以及下面的整芯片说明属于 legacy 兼容路径，不能代表新模块的时序。
+`TspSliceSystem` 已接入同一个新版 MXM 核心：相邻 superlane 输入相差 3 拍，
+采用五条指令流，并接入 ICU、MEM/SXM、MoE 任务执行器和 DMA 程序加载。
+MEM 普通指令和宏指令均可携带 `delay3`。
+使用方法见 [整机与 MoE 的新版 MXM 接口](docs/native_mxm_system.zh-CN.md)。
 
-FTLPU-CMODEL 同时保留面向 FTLPU/TSP 风格处理器的 C++20 legacy cycle model。它建模
-stream-register 时序、逐队列 ICU 控制、两个镜像 MEM hemisphere、MXM 单元、
-中心 VXM，以及每个 hemisphere 各一个 SXM。
+下方旧架构、旧 kernel 和性能数字作为历史资料保留。旧 MXM 执行目标已退出构建，
+IS/Direct16 等旧程序不能直接运行，需使用 `MxmProgram` 重新生成调度。
 
 项目参考公开的 Groq LPU/TSP 资料，但不追求与私有 Groq 硬件或 ISA
 bit-accurate。当前目标是提供一个可验证的数据流调度目标，并为后续编译器开发
@@ -35,14 +43,13 @@ bit-accurate。当前目标是提供一个可验证的数据流调度目标，�
 | 向量形态 | 4 个 tile/superlane x 8 lane = 32 个元素 |
 | Stream | 32 条 eastward + 32 条 westward，每个寄存器 1 byte |
 | MEM | 每个 hemisphere 52 个 slice，每 slice 两条 bank queue，全芯片 208 条 ICU queue |
-| SRAM | 每 slice 两个 256 KiB 单口 bank，每侧 26 MiB，全芯片 52 MiB |
+| SRAM | 原生 LPU32 每 bank 2048 行，每 slice 两个单口 bank，共 128 KiB |
 | Accumulator | Legacy 配置：结果长度 32、深度 128（4 contexts）；native 配置：深度 1024 |
-| MXM | 32 x 32 FP16 阵列数量由 JSON 选择；所附 legacy 配置每侧启用一个 |
-| MXM 权重 | 每个 supercell 两个对等 buffer，由 `IW`/`Compute` 选择 |
-| MXM decode | 可选择 `Linear1x16` 或 activation-stationary `Native4x4` |
-| VXM | 中心一个 slice；每 lane 16 个物理 ALU，两条八级链镜像执行、共享 8 条 ICU queue |
+| MXM | 原生 BF16/INT8 通路，superlane 输入间隔三拍 |
+| MXM 权重 | 两个 buffer；参数、加载、反量化、计算、后端五条指令流 |
+| VXM | 中心原生 slice；每 lane 16 个 ALU，驻留控制器，2/4/8 级镜像链 |
 | SXM | 每个 hemisphere 一个四-tile Transpose/Permute slice |
-| ICU | 208 MEM、12 MXM、8 条 VXM 紧凑控制、4 SXM、6 C2C/DMA queue |
+| ICU | 208 MEM queue；原生 MXM/VXM 程序队列；SXM 和 C2C/DMA queue |
 
 固定的完整芯片拓扑为：
 
@@ -67,36 +74,28 @@ Stream 支持广播读取：同一拍内多个功能单元可以消费同一个�
 3. 启动时钟后只调用 `TspSliceSystem::tick()`。
 4. 结束后读取最终 MEM，并与软件 golden model 比较。
 
+`kernels::Native` 在已排空的程序边界分批准备下一块输入；每批运行期间仍按上述规则
+推进时钟。该宿主调度接口与预先装入完整模型的离线程序具有不同的性能统计边界。
+
 MEM、MXM、VXM 和 SXM 指令必须在正确周期与 stream operand 相遇。每条 queue
 通过 `NOP N` 表示延迟，通过 `Repeat n,d` 表示规则指令序列；MEM Repeat 还可以
 携带 signed address stride。
 
-## 已验证 Workload
+## 当前 Workload 验证
 
-| 测试 | Workload | 验证内容 |
-| --- | --- | --- |
-| `w8a16_projection_test` | `[128,576] x [576,1536]` W8A16 projection | 196,608 个 FP32 输出 |
-| `w8a16_swiglu_test` | gate/up projection + SwiGLU | 196,608 个 FP16 输出 |
-| `dual_hemisphere_w8a16_swiglu_test` | 完整 gate/up、SwiGLU、down FFN | `[128,576]` 最终 FP16 输出 |
-| `rmsnorm_test` | `[32,32]` FP16 RMSNorm | 全部存回的 FP16 输出 |
-| `smollm2_attention_test` | ICU 驱动的 Q/K RoPE、QK、softmax 和 P x V hardware tile | RoPE 逐 bit 检查及 `8 x 32` attention 输出 |
-| `mxm_decode_layout_comparison_test` | 用两种 decode layout 执行相同 `K=128, N=32` GEMV | BF16 逐 bit 一致并比较周期数 |
-| `smollm2_decode_ffn_test` | 原生 4 x 4 weight-streaming decode FFN | `[1,576]` 最终 BF16 输出 |
-| `sxm_mem_transpose_test` | 连续 MEM -> SXM -> MEM FP16 transpose | 四个 32 x 32 矩阵 |
+| `native_kernel_test` 模式 | 尺寸与行为 |
+| --- | --- |
+| `projection` | `[3,35] x [35,37]`，尾块与跨 K 块累加 |
+| `swiglu` | 71 个 FP32 元素与残差加法 |
+| `rmsnorm` / `softmax` | `[5,35]` 归一化 / `[5,13]` 带 mask Softmax |
+| `ffn` / `attention` | hidden 35、intermediate 37 的 FFN / 量化 KV Attention |
+| `decode_attention` | 单 query、129 项 KV |
+| `layer` | 连续 RMSNorm、Q/Attention/O、残差、RMSNorm、FFN、残差 |
+| `ffn_full`（可选） | `[1,576] → [1,1536] → [1,576]` |
 
-完整 FFN 使用四个 MXM，当前调度为 90,817 拍。gate/up 的最终 reduction 会把
-accumulator 结果直接送入共享 VXM SwiGLU 流水线。standalone attention 可执行文件
-严格验证一个 `8-token x 4-head x 8-dimension` 物理 tile；layer-phase harness
-再把这一 tile 映射重复到 `[128,576]` API 外形。
-
-MXM Decode 指令带有显式 layout bit。`Linear1x16` 从 8 条 stream 为每个 tile
-装入 4 个独立的 8 元素 activation vector，让一个 partial sum 依次走过全部
-16 个 supercell。`Native4x4` 从 2 条 BF16 stream 为每个 tile 装入一个 8 元素
-vector，并在同一物理行的 4 个 supercell 间广播；阵列并行形成 4 条纵向 reduction
-链。32 条 INT8 权重 stream 分成 4 个 8-stream 物理列，第 `c` 列比第 0 列晚
-`c` 拍到达 MXM，构成 7 拍对角波前。对比测试用同一个 golden GEMV 锁定两种
-实现的数值一致性。当前 SmolLM2 decode FFN 选择 `Native4x4`，decode attention
-的 resident layout 暂时明确保留 `Linear1x16`。
+MEM/SXM、原生 MXM/VXM、DMA、程序加载和 MoE 另有独立集成回归，详见
+[兼容与验证边界](docs/native_compatibility.zh-CN.md)。旧 IS/Direct16 和 compact VXM
+调度保留为历史参考，其周期数及整模型性能数字不代表当前构建。
 
 ## Legacy 构建
 

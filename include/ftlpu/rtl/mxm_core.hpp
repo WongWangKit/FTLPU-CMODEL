@@ -36,6 +36,11 @@ public:
   }
   const auto &down_links() const { return down_; }
   const auto &left_links() const { return left_; }
+  bool idle() const {
+    for (const auto *a : {&down_, &left_})
+      for (const auto &x : *a) if (x) return false;
+    return true;
+  }
 
 private:
   Config c_;
@@ -56,6 +61,10 @@ public:
   void reset() {
     for (auto &s : stages_)
       s.reset();
+  }
+  bool idle() const {
+    for (const auto &s : stages_) if (s) return false;
+    return true;
   }
 
 private:
@@ -149,7 +158,29 @@ public:
     readiness(out_, false);
   }
   const Output &output() const { return out_; }
+  bool idle() const {
+    if (!compute_queue_.empty() || !load_queue_.empty() ||
+        !parameter_queue_.empty() || !dequant_queue_.empty() ||
+        !backend_queue_.empty() || !compute_.idle() || !load_.idle() ||
+        !parameter_.idle() || !dequant_.idle() || !backend_.idle() ||
+        !returns_.idle()) return false;
+    for (auto n : remaining_) if (n) return false;
+    for (const auto &c : cells_) if (!c.idle()) return false;
+    for (const auto &d : dequantizers_) if (!d.idle()) return false;
+    for (const auto &a : accumulators_) if (!a.idle()) return false;
+    for (const auto &t : out_.top) if (t) return false;
+    for (const auto &r : out_.result) if (r.values) return false;
+    return true;
+  }
   Accumulator &accumulator(std::size_t c) { return accumulators_.at(c); }
+  void bind_weight_streams(std::size_t q, const std::array<std::size_t, 5> &parameters) {
+    if (!idle()) throw std::logic_error("rebind busy native MXM");
+    auto next = c_;
+    next.weight_q_stream = q; next.weight_parameter_streams = parameters;
+    next.validate();
+    for (auto &d : dequantizers_) d.bind_streams(q, parameters);
+    c_ = next;
+  }
   const ResultReturn &return_fabric() const { return returns_; }
   const Output &tick(const Input &in) {
     if (!in.run) {

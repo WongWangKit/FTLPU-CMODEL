@@ -1,3 +1,5 @@
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
+
 # VXM_STREAM_ND
 
 `VXM_STREAM_ND` 在一条 ICU 宏指令中携带原生 96-bit VXM 紧凑配置包，以及

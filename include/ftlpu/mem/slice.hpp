@@ -54,6 +54,16 @@ struct MemInstruction {
     // Routing sideband, attached after decode; never encoded in a FU word.
     std::uint64_t routing_owner{0}, routing_transfer{0};
     std::uint64_t expert_task_generation{0},expert_task_id{0};
+    // Per-instruction vertical propagation: short=1 edge, long=3 edges.
+    // SRAM response timing and the horizontal SR routes are independent.
+    bool delay3{false};
+
+    MemInstruction with_delay3(bool enabled = true) const
+    {
+        auto result = *this;
+        result.delay3 = enabled;
+        return result;
+    }
 
     StreamId stream_id() const
     {

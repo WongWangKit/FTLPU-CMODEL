@@ -24,5 +24,5 @@ for width in (16,32,64):
         'vxm':{'physical_stages':16,'lanes':8,'local_instruction_bits':[6,5,7,6,7,5,7,6],
                'global_config_bits':15,'special_cycles':8,'lut_entries':64,'lut_functions':4,
                'lut_private_per_lane':True,'fp32_input_beats':2},
-        'scope':'Replacement block interfaces; legacy whole-chip TspSliceSystem remains a compatibility API.'}
+        'scope':'Native MXM/VXM interfaces integrated with local MEM/SXM in TspSliceSystem.'}
     (ROOT/'config'/f'ftlpu-rtl-lpu{width}.json').write_text(json.dumps(d,indent=2)+'\n',encoding='utf-8')

@@ -1,3 +1,5 @@
+// Historical pre-native schedule; excluded from current CMake targets.
+// Current whole-chip coverage: native_mxm_test.cpp / native_vxm_test.cpp.
 #include "ftlpu/core/bf16.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 

@@ -18,7 +18,7 @@ std::vector<IcuRawImemWord96> image()
         for(unsigned b=0;b<width;++b,++offset)
             if ((value>>b)&1u) words[1].lanes[offset/32]|=1u<<(offset%32);
     };
-    put(0,3);put(20,32);put(100,13);put(0,1);
+    put(0,3);put(20,32);put(100,std::bit_width(hw::kSramDepthRows-1));put(0,1);
     put(0,1);put(1,2);put(0,1);put(2,6);put(0,1);
     put(6,11);put(2,8);put(1,10); // 7 reads at local 20,23,...38
     return words;
@@ -154,7 +154,7 @@ void overlapping_contexts()
             if((value>>b)&1u) words[offset/96].lanes[(offset%96)/32]|=1u<<(offset%32);
     };
     put(1,3);put(3,22);put(100,14); // dictionary: next Macro starts +3, address +100
-    put(20,32);put(100,13);
+    put(20,32);put(100,std::bit_width(hw::kSramDepthRows-1));
     for(unsigned m=0;m<2;++m) {
         put(0,1);put(0,1);put(1,2);put(0,1);put(2,6);put(0,1);
         put(6,11);put(5,8);put(1,10);
