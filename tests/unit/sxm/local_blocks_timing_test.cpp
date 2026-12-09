@@ -1,4 +1,5 @@
-#include "ftlpu/sxm/slice.hpp"
+// Historical SXM compatibility regression; not the default datapath.
+#include "ftlpu/sxm/legacy_slice.hpp"
 
 #include <cstdint>
 #include <iostream>
@@ -21,7 +22,7 @@ ftlpu::SxmInstruction::StreamList streams(std::size_t base, std::size_t count)
 
 struct Fixture {
     ftlpu::StreamRegisterFabric fabric{2};
-    ftlpu::SxmSlice sxm{ftlpu::SxmStreamPortMap::SameDirection(0, 1)};
+    ftlpu::LegacySxmSlice sxm{ftlpu::SxmStreamPortMap::SameDirection(0, 1)};
 
     ftlpu::SxmInstruction transpose(bool row_input = false, std::size_t row = 0)
     {

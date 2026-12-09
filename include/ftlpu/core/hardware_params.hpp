@@ -3,7 +3,6 @@
 #include "ftlpu/core/hardware_config.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <bit>
 #include <string_view>
 
@@ -45,29 +44,10 @@ constexpr std::size_t kStreamRegisterBytes =
 
 // C2C transport beats do not grow when the on-chip vector grows. A complete
 // vector is injected into ordinary SR only after all its beats have arrived.
-constexpr std::size_t kC2cStreamsPerDirection = config::kC2cStreamsPerDirection;
+constexpr std::size_t kC2cStreamsPerDirection = kLanesPerTile;
 constexpr std::size_t kC2cBytesPerStreamPerCycle = config::kC2cBeatBytes;
 constexpr std::size_t kC2cBytesPerDirectionPerCycle =
     kC2cStreamsPerDirection * kC2cBytesPerStreamPerCycle;
-
-// External-memory timing of the target profile. kDdrPeakBytesPerSecond is the
-// sustained ceiling after the per-LPU budget/entrance reduction and efficiency
-// factor, so the DDR model never assumes the raw device pin rate. Latency and
-// outstanding depth are enforced separately by Ddr4Model, which is why the
-// achievable rate also obeys Little's law instead of being assumed.
-constexpr std::uint64_t kDdrClockHz = config::kDdrClockHz;
-constexpr std::uint64_t kDdrPeakBytesPerSecond = config::kDdrPeakBytesPerSecond;
-constexpr std::size_t kDdrReadLatencyCycles = config::kDdrReadLatencyCycles;
-constexpr std::size_t kDdrWriteLatencyCycles = config::kDdrWriteLatencyCycles;
-constexpr std::size_t kDdrRequestQueueDepth = config::kDdrRequestQueueDepth;
-constexpr std::size_t kDdrReadLatencyJitterCycles =
-    config::kDdrReadLatencyJitterCycles;
-constexpr std::size_t kDdrWriteLatencyJitterCycles =
-    config::kDdrWriteLatencyJitterCycles;
-static_assert(kDdrClockHz > 0);
-static_assert(kDdrPeakBytesPerSecond > 0);
-static_assert(kDdrRequestQueueDepth > 0);
-static_assert(kDdrReadLatencyCycles > 0 && kDdrWriteLatencyCycles > 0);
 
 // MEM/SRAM geometry for one modeled hemisphere.
 constexpr std::size_t kMemSliceColumns = config::kMemSlicesPerHemisphere;
@@ -89,38 +69,6 @@ constexpr std::size_t kC2cSxmBoundaryStreamRegisterColumn =
     kMemEastBoundaryStreamRegisterColumn + kC2cToSxmStreamRegisterColumns;
 constexpr std::size_t kMxmBoundaryStreamRegisterColumn =
     kSystemStreamRegisterColumns - 1;
-
-// Issue-to-consumer timing for MEM group zero. The actual SR fabric uses
-// these generated endpoint bindings and advances exactly one column per tick.
-// SXM capture observes its input SR at the current cycle; MXM instruction
-// admission has one additional cycle. Per-group MEM timing subtracts the
-// source group index from these baselines.
-constexpr std::size_t kMemToSxmLatency =
-    config::kStreamTopology.sxm.forward_input.column;
-constexpr std::size_t kMemToMxmLatency =
-    config::kStreamTopology.mxm.activation_input.column + 1;
-
-constexpr std::size_t stream_issue_latency(
-    std::size_t source_column, std::size_t destination_column)
-{
-    return (source_column > destination_column
-        ? source_column - destination_column
-        : destination_column - source_column) + 1;
-}
-
-// A producer writes its endpoint SR at the end of its issue cycle. Each
-// following SR hop takes one tick; the consumer observes the destination on
-// the next issue cycle. ACC_READ emits immediately, while WS compute first
-// crosses the configured local MXM supercell rows before emitting its result.
-constexpr std::size_t kVxmWeightToIwLatency = stream_issue_latency(
-    config::kStreamTopology.vxm.output.column,
-    config::kStreamTopology.mxm.weight_input.column);
-constexpr std::size_t kAccumulatorReadToVxmLatency = stream_issue_latency(
-    config::kStreamTopology.mxm.result_output.column,
-    config::kStreamTopology.vxm.input.column);
-constexpr std::size_t kMxmFirstResultLatency = kTileRows - 1;
-constexpr std::size_t kAccumulatorToVxmLatency =
-    kMxmFirstResultLatency + kAccumulatorReadToVxmLatency;
 
 // Compatibility names used by the existing code.  New code should use the
 // MEM-specific names above instead of assuming that the whole chip has only
@@ -237,16 +185,36 @@ constexpr std::size_t kIcuC2cMacroContextDepth = config::kIcuC2cMacroContextDept
 constexpr std::size_t kIcuMemMacroContextBits = config::kIcuMemMacroContextBits;
 constexpr std::size_t kIcuMxmMacroContextBits = config::kIcuMxmMacroContextBits;
 
+// Each physical FU ICU owns one decoded loop state. Each context retains the
+// decoded static fields, loop counters, and packet PC.
+// A physical ICU executes one coarse instruction to completion. The IQ may
+// prefetch following packets, but they never become simultaneously active.
+constexpr std::size_t kIcuMem3DContextDepth = 1;
+constexpr std::size_t kIcuMxmLoad3DContextDepth = 1;
+constexpr std::size_t kIcuMxmDequant3DContextDepth = 1;
+constexpr std::size_t kIcuMxmCompute3DContextDepth = 1;
+constexpr std::size_t kIcuVxmRun2DContextDepth = 1;
+constexpr std::size_t kIcuSxmRun2DContextDepth = 1;
+// WRITE_READ_2D shares the single MEM context slot but needs two independent
+// 2-D event cursors while its write and read sweeps overlap in time.
+constexpr std::size_t kIcuMem3DContextBits = 384;
+constexpr std::size_t kIcuMxmLoad3DContextBits =
+    ((288 + kMxmColumnBits - 2 + 31) / 32) * 32;
+constexpr std::size_t kIcuMxmDequant3DContextBits = 224;
+constexpr std::size_t kIcuMxmCompute3DContextBits =
+    ((320 + 2 * (kMxmAccumulatorAddressBits - 13)
+      + 3 * (kMxmAccumulatorStrideBits - 14) + 31) / 32) * 32;
 // Retained in the existing ABI encoding-version field. The 32-lane ISA keeps
 // version 1; wide packets/FU fields require version 2 on both sides.
 constexpr std::size_t kIcuIsaLayoutVersion =
-    kLanesPerTile > 8 ? 3 :
     kPhysicalVectorBytes > 32 || kMxmAccumulatorAddressBits > 13 || kMxmColumnBits > 2 ? 2 : 1;
-// VXM uses sequential 96-bit configurations and has no FU-loop context.
+// Compact VXM config (96), two-counter launch fields/state, and local i-MEM
+// PC. The third counter used by MEM/MXM does not exist in this context.
+constexpr std::size_t kIcuVxmRun2DContextBits = 256;
 // Queue-local compact SXM fields, two-counter launch state, and PC. Transpose
 // carries two stream bases and one input-row selector; Permute additionally
 // carries the physical-lane map and output selectors.
-constexpr std::size_t kIcuSxmTransposeMacroContextBits = 256;
+constexpr std::size_t kIcuSxmTransposeRun2DContextBits = 256;
 // Keep the 32-lane context unchanged; wider permutations retain their complete
 // lane map and larger tile selectors in the single active hardware context.
 constexpr std::size_t kSxmLaneIndexBits =
@@ -256,7 +224,7 @@ constexpr std::size_t kSxmTileSelectorBits =
     std::bit_width(kTileRows) < 3 ? 3 : std::bit_width(kTileRows);
 constexpr std::size_t kSxmGroupStrideBits =
     std::bit_width(kTileRows - 1) < 2 ? 2 : std::bit_width(kTileRows - 1);
-constexpr std::size_t kIcuSxmPermuteMacroContextBits =
+constexpr std::size_t kIcuSxmPermuteRun2DContextBits =
     ((384 + kPhysicalVectorBytes * kSxmLaneIndexBits - 160
       + kSxmTileSelectorBits - 3 + kSxmGroupStrideBits - 2 + 31) / 32) * 32;
 
@@ -301,8 +269,6 @@ static_assert(config::kStreamTopology.mem_slices_per_group
     == kMemSlicesPerGroup);
 static_assert(config::kStreamTopology.mem_boundary_columns.size()
     == kMemBoundaryStreamRegisterColumns);
-static_assert(kMemToSxmLatency == kSystemStreamRegisterColumns - 2);
-static_assert(kMemToMxmLatency == kSystemStreamRegisterColumns);
 static_assert(kModeledSramBlocks
     == kMemSliceColumns * kMemBanksPerSlice);
 static_assert(kEastStreams + kWestStreams == kStreams);
@@ -318,6 +284,7 @@ static_assert(kMxmAccumulatorBlockCount <= 256,
     "the current MXM supports at most 256 accumulator blocks");
 static_assert(kMxmAccumulatorRows
     == kMxmAccumulatorBlockCount * kMxmRows);
+static_assert(kSxmConcurrentStreamOps <= kStreamsPerDirection);
 static_assert(kIcuVxmImemDepth >= kIcuVxmIqDepth);
 static_assert(kIcuMemImemDepth >= kIcuMemIqDepth);
 static_assert(kIcuMxmImemDepth >= kIcuMxmIqDepth);

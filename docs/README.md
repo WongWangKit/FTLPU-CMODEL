@@ -1,11 +1,15 @@
-Current MEM/MXM/SXM ISA: [packed Macro](icu_macro_scheduler.zh-CN.md).
-
-Current VXM ISA: [96-bit sequential configurations](icu_vxm_sequential.md). The STREAM_ND documents below are historical and are not supported by the current decoder.
-
 # Documentation layout
 
-- [Native MEM/MXM/VXM RTL alignment](rtl_alignment.md) documents the native
+- [Native interface compatibility and kernel regressions](native_compatibility.zh-CN.md):
+  current build targets, host scheduling API, archived codecs and validation limits.
+
+- [Native MXM whole-chip and MoE integration](native_mxm_system.zh-CN.md): five command streams,
+  MEM delay3, SR layout, task binding and DMA program images.
+
+- [Current MEM/MXM/VXM RTL alignment](rtl_alignment.md) documents the native
   entry point, current instructions, cycle contracts and port-level RTL comparisons.
+  Older MXM IS/Direct16 and dense-kernel schedules below are archived;
+  the whole-chip integration above uses native MXM instructions.
 
 - [MXM scheduling contract](mxm_scheduling_contract.md), [instruction encoding](mxm_instructions.md),
   and [weight ingress](mxm_weight_ingress.md) are the shared VMODEL references.
@@ -27,11 +31,11 @@ Current VXM ISA: [96-bit sequential configurations](icu_vxm_sequential.md). The 
 - Markdown design notes remain directly under `docs/`.
 - `c2c_shared_streams.md` and `c2c_shared_streams.zh-CN.md` describe the
   default C2C RX -> ordinary SR -> MEM Write path.
-- `icu_vxm_stream_nd.md` and `icu_vxm_stream_nd.zh-CN.md` are historical records of the merged
+- `icu_vxm_stream_nd.md` and `icu_vxm_stream_nd.zh-CN.md` describe the merged
   VXM packet and N-D launch domain.
-- `icu_sxm_tile_program.md` and `icu_sxm_tile_program.zh-CN.md` are historical records of the
+- `icu_sxm_tile_program.md` and `icu_sxm_tile_program.zh-CN.md` describe the
   coarse transpose/permute tile program.
-- `icu_mem_slice_program.md` and `icu_mem_slice_program.zh-CN.md` are historical records of the
+- `icu_mem_slice_program.md` and `icu_mem_slice_program.zh-CN.md` describe the
   multi-operation program executed by one physical MEM slice ICU.
 - [SXM instruction status](sxm_instruction_status.md) describes the opt-in typed
   matrix reference, unchanged legacy ABI, and the remaining RTL/CModel boundaries.
@@ -46,3 +50,5 @@ example, serve the repository and open:
 ```text
 http://127.0.0.1:8765/tools/pipeline_viewer/?trace=/docs/traces/smollm2_attention_schedule.csv
 ```
+
+- [Native VXM whole-chip integration and MoE scheduling](native_vxm_system.zh-CN.md)

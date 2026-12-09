@@ -159,6 +159,8 @@ public:
                     for (auto& slot : port) slot.reset();
             }
         }
+        delay1_ = {};
+        delay2_ = {};
         executed_mem_.clear();
         executed_instructions_.clear();
         transport_commits_.clear();
@@ -192,6 +194,7 @@ public:
     bool idle() const noexcept
     {
         if (has_pending_read_responses()) return false;
+        if (relays_busy([](const MemInstruction&) { return true; })) return false;
         if(control_pending_ || control_response_) return false;
         for(const auto& s:gather_addresses_)for(const auto& b:s)if(!b.empty())return false;
         for (const auto& slice : instruction_queues_)
@@ -213,6 +216,7 @@ public:
             return !instruction.transport_generation &&
                 (!ignored_routing_owner || instruction.routing_owner != ignored_routing_owner);
         };
+        if (relays_busy(busy)) return false;
         for (const auto& slice : instruction_queues_)
             for (const auto& bank : slice)
                 for (const auto& queue : bank)
@@ -229,6 +233,7 @@ public:
     bool transport_idle() const noexcept
     {
         if (pending_transport_read_) return false;
+        if (relays_busy([](const MemInstruction& i) { return i.transport_generation != 0; })) return false;
         for (const auto& slice : instruction_queues_)
             for (const auto& bank : slice)
                 for (const auto& queue : bank)
@@ -284,12 +289,11 @@ public:
         check_mem_slice(mem_slice);
         check_bank(bank);
         if (is_diagonal_mem_access(instruction.opcode)) {
-            check_diagonal_row_group(instruction.address, sram_.bank(mem_slice, bank).active_rows());
+            check_diagonal_row_group(instruction.address);
             instruction.diagonal_phase = instruction.address % hw::kTileRows;
         }
         const std::size_t port = instruction.opcode == MemOpcode::Write
             || instruction.opcode == MemOpcode::DiagonalWrite
-            // Owned banks are issued only by the routing adapter.
             || instruction.opcode == MemOpcode::Scatter ? 1 : 0;
         const bool resident_read=routing_owners_[mem_slice][bank]==kResidentWeightOwner && instruction.opcode==MemOpcode::Read;
         if(routing_owners_[mem_slice][bank] && instruction.routing_owner!=routing_owners_[mem_slice][bank] && !resident_read)
@@ -449,6 +453,8 @@ public:
         check_mem_slice(slice);check_bank(bank);
         for(const auto& q:instruction_queues_[slice][bank])if(!q.empty())return false;
         for(const auto& p:instruction_rows_[slice][bank])for(const auto& i:p)if(i)return false;
+        for(const auto& p:delay1_[slice][bank])for(const auto& i:p)if(i)return false;
+        for(const auto& p:delay2_[slice][bank])for(const auto& i:p)if(i)return false;
         return !control_pending_ || control_pending_->slice!=slice || control_pending_->bank!=bank;
     }
     bool routing_bank_owned(std::size_t slice,std::size_t bank) const {check_mem_slice(slice);check_bank(bank);return routing_owners_[slice][bank]!=0 && routing_owners_[slice][bank]!=kResidentWeightOwner;}
@@ -530,20 +536,10 @@ public:
             output.write_payload_segment(response.tile, response.stream.index(),
                 response.bytes, response.vector_tag);
         }
+        last_control_trace_.reset();
         dispatch_from_queues();
         capture_trace_ = capture_trace;
         execute_current_instructions(fabric);
-        evaluate_control_port();
-        advance_instructions();
-        ++cycle_;
-    }
-
-    // One edge of the existing bank-owned control port. Isolated routing
-    // simulations can clock just this port when no MEM instruction, SR
-    // transfer, or DMA is in flight. The system uses the identical transition.
-    void evaluate_control_port()
-    {
-        last_control_trace_.reset();
         if(control_pending_) {
             auto& p=*control_pending_;
             if(--p.remaining==0) {
@@ -553,6 +549,8 @@ public:
                 control_pending_.reset();
             }
         }
+        advance_instructions();
+        ++cycle_;
     }
 
     void log_cycle(std::ostream& os, std::optional<std::size_t> log_tile = std::nullopt) const
@@ -648,7 +646,7 @@ private:
                         // A missing address stalls this indirect command only.
                         instruction_queues_[mem_slice][bank][port].front();
                     auto& slot=instruction_rows_[mem_slice][bank][port][0];
-                    if (slot->opcode == MemOpcode::Gather && slot->routing_owner) {
+                    if(slot->opcode==MemOpcode::Gather) {
                         auto& fifo=gather_addresses_[mem_slice][bank];
                         if(fifo.empty()){slot.reset();continue;}
                         if(slot->routing_owner!=fifo.front().owner)throw std::logic_error("Gather address/instruction owner mismatch");
@@ -690,14 +688,10 @@ private:
                                 *instruction);
                             break;
                         case MemOpcode::Gather:
-                            if (instruction->routing_owner)
-                                execute_read(fabric, mem_slice, bank, tile, *instruction);
-                            else
-                                execute_gather(fabric, mem_slice, bank, tile, *instruction);
+                            execute_read(fabric,mem_slice,bank,tile,*instruction);
                             break;
                         case MemOpcode::Scatter:
-                            execute_scatter(fabric, mem_slice, bank, tile, *instruction);
-                            break;
+                            throw std::logic_error("lane-wise Scatter is not implemented");
                         }
                     }
             }
@@ -921,211 +915,49 @@ private:
         }
     }
 
-    // Gather/Scatter map-stream contract: every tile of the control wave
-    // supplies one bank-local row index for its own leaf. The index occupies
-    // bytes 0..1 of the tile segment (little endian, 16 bit) and bytes 2..7
-    // must be zero, so a full-width payload write is accepted while a
-    // malformed or wider-than-16-bit index faults instead of being silently
-    // truncated. The direct row_address field is unused by indirect opcodes.
-    static constexpr std::size_t kMapIndexBytes = 2;
-
-    static void check_indirect_instruction(const MemInstruction& instruction)
+    template<class Predicate>
+    bool relays_busy(Predicate predicate) const noexcept
     {
-        if (instruction.address != 0) {
-            throw std::logic_error(
-                "MEM Gather/Scatter do not use the direct row address field");
-        }
-        if (instruction.preserve_stream) {
-            throw std::logic_error(
-                "MEM Gather/Scatter cannot preserve an input stream");
-        }
-        if (instruction.transport_generation) {
-            throw std::logic_error(
-                "MEM Gather/Scatter cannot commit transport data");
-        }
-    }
-
-    static std::size_t map_row_index(
-        const StreamTileSegment& segment,
-        std::size_t mem_slice,
-        std::size_t bank,
-        std::size_t tile,
-        const MemInstruction& instruction)
-    {
-        for (std::size_t lane = kMapIndexBytes; lane < hw::kLanesPerTile; ++lane) {
-            if (segment[lane].data == 0) continue;
-            throw std::logic_error(
-                "MEM Gather/Scatter map segment carries non-zero data above "
-                "the 16-bit row index: slice=" + std::to_string(mem_slice)
-                + " bank=" + std::to_string(bank)
-                + " tile=" + std::to_string(tile)
-                + " map_stream=" + std::to_string(instruction.map_stream)
-                + " lane=" + std::to_string(lane)
-                + " byte=" + std::to_string(
-                    static_cast<unsigned>(segment[lane].data)));
-        }
-        return static_cast<std::size_t>(segment[0].data)
-            | (static_cast<std::size_t>(segment[1].data) << 8);
-    }
-
-    // Resolves the indirect row for one tile and consumes its map segment.
-    // Only ZeroFill turns a missing map into a no-op; Error faults, because a
-    // gather without an index has no defensible data to return.
-    std::optional<std::size_t> resolve_map_row(
-        StreamRegisterFabric& fabric,
-        std::size_t mem_slice,
-        std::size_t bank,
-        std::size_t tile,
-        const MemInstruction& instruction)
-    {
-        const auto map = instruction.map_stream_id();
-        const auto column = ports_.input_column(mem_slice, map.direction());
-        StreamInputPort input(fabric, column, map.direction(), "MEM Map");
-        if (!input.segment_valid(tile, map.index())) {
-            if (missing_stream_policy_ == MissingStreamPolicy::ZeroFill) {
-                return std::nullopt;
-            }
-            std::string valid_streams;
-            for (std::size_t candidate = 0;
-                 candidate < hw::kStreamsPerDirection; ++candidate) {
-                if (!input.segment_valid(tile, candidate)) continue;
-                if (!valid_streams.empty()) valid_streams += ",";
-                valid_streams += std::to_string(candidate);
-            }
-            throw std::logic_error(
-                "MEM Gather/Scatter reached an invalid map segment: slice="
-                + std::to_string(mem_slice)
-                + " bank=" + std::to_string(bank)
-                + " tile=" + std::to_string(tile)
-                + " sr_column=" + std::to_string(column)
-                + " map_stream=" + std::to_string(instruction.map_stream)
-                + " valid_stream_indices_at_tile="
-                + (valid_streams.empty() ? "none" : valid_streams));
-        }
-        const auto row = map_row_index(
-            input.consume_segment(tile, map.index()),
-            mem_slice, bank, tile, instruction);
-        const auto active_rows = sram_.bank(mem_slice, bank).active_rows();
-        if (row >= active_rows) {
-            throw std::logic_error(
-                "MEM Gather/Scatter row index is outside the configured SRAM: "
-                "slice=" + std::to_string(mem_slice)
-                + " bank=" + std::to_string(bank)
-                + " tile=" + std::to_string(tile)
-                + " row=" + std::to_string(row)
-                + " active_rows=" + std::to_string(active_rows));
-        }
-        return row;
-    }
-
-    void execute_gather(
-        StreamRegisterFabric& fabric,
-        std::size_t mem_slice,
-        std::size_t bank,
-        std::size_t tile,
-        const MemInstruction& instruction)
-    {
-        check_indirect_instruction(instruction);
-        const auto row = resolve_map_row(fabric, mem_slice, bank, tile, instruction);
-        if (!row.has_value()) return;
-
-        const auto stream = instruction.stream_id();
-        const auto sr_column = ports_.output_column(mem_slice, stream.direction());
-        const auto bytes = sram_.bank(mem_slice, bank).read_segment(tile, *row);
-        const auto vector_tag =
-            static_cast<std::uint64_t>(cycle_) * hw::kTileRows + tile;
-
-        if (read_timing_ == ReadTiming::RegisteredR1) {
-            read_responses_.push_back(MemTransfer {
-                MemTransfer::Kind::LoadSramToStream,
-                mem_slice, bank, tile, sr_column, stream,
-                *row, vector_tag, bytes,
-            });
-            pending_compute_read_ = true;
-        } else {
-            StreamOutputPort output(
-                fabric, sr_column, stream.direction(), "MEM Gather");
-            output.write_payload_segment(tile, stream.index(), bytes, vector_tag);
-        }
-
-        if (capture_trace_) {
-            executed_mem_.push_back(MemTransfer {
-                MemTransfer::Kind::LoadSramToStream,
-                mem_slice, bank, tile, sr_column, stream,
-                *row, vector_tag, bytes,
-            });
-        }
-    }
-
-    void execute_scatter(
-        StreamRegisterFabric& fabric,
-        std::size_t mem_slice,
-        std::size_t bank,
-        std::size_t tile,
-        const MemInstruction& instruction)
-    {
-        check_indirect_instruction(instruction);
-        const auto row = resolve_map_row(fabric, mem_slice, bank, tile, instruction);
-        if (!row.has_value()) return;
-
-        const auto stream = instruction.stream_id();
-        const auto sr_column = ports_.input_column(mem_slice, stream.direction());
-        StreamInputPort input(
-            fabric, sr_column, stream.direction(), "MEM Scatter");
-        if (!input.segment_valid(tile, stream.index())) {
-            throw std::logic_error(
-                "MEM Scatter reached an invalid data stream segment: slice="
-                + std::to_string(mem_slice)
-                + " bank=" + std::to_string(bank)
-                + " tile=" + std::to_string(tile)
-                + " sr_column=" + std::to_string(sr_column)
-                + " stream=" + std::to_string(stream.packed())
-                + " row=" + std::to_string(*row));
-        }
-        const auto segment = input.consume_segment(tile, stream.index());
-        StreamPayloadTileSegment bytes{};
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            bytes[lane] = segment[lane].data;
-        }
-        sram_.bank(mem_slice, bank).write_segment(tile, *row, bytes);
-
-        const auto vector_tag = segment.front().vector_tag;
-        consumed_mem_.push_back(MemTransfer {
-            MemTransfer::Kind::StoreStreamToSram,
-            mem_slice, bank, tile, sr_column, stream,
-            *row, vector_tag, bytes,
-        });
-        if (capture_trace_) {
-            executed_mem_.push_back(MemTransfer {
-                MemTransfer::Kind::StoreStreamToSram,
-                mem_slice, bank, tile, sr_column, stream,
-                *row, vector_tag, bytes,
-            });
-        }
+        for (const auto* stages : {&delay1_, &delay2_})
+            for (const auto& slice : *stages)
+                for (const auto& bank : slice)
+                    for (const auto& port : bank)
+                        for (const auto& slot : port)
+                            if (slot && predicate(*slot)) return true;
+        return false;
     }
 
     void advance_instructions()
     {
-        for (auto& mem_slice : instruction_rows_) {
-            for (auto& bank : mem_slice) {
-                for (auto& port : bank) {
-                    for (std::size_t tile = hw::kTileRows - 1;
-                         tile > 0; --tile) {
-                        port[tile] = port[tile - 1];
-                        auto& next = port[tile];
-                        if (next && is_diagonal_mem_access(next->opcode)) {
-                            if (++next->diagonal_phase == hw::kTileRows) {
-                                next->diagonal_phase = 0;
-                                next->address -= hw::kTileRows - 1;
+        for (std::size_t s = 0; s < hw::kMemSliceColumns; ++s)
+            for (std::size_t b = 0; b < hw::kMemBanksPerSlice; ++b)
+                for (std::size_t p = 0; p < 2; ++p) {
+                    auto& rows = instruction_rows_[s][b][p];
+                    auto& d1 = delay1_[s][b][p];
+                    auto& d2 = delay2_[s][b][p];
+                    for (std::size_t tile = hw::kTileRows - 1; tile > 0; --tile) {
+                        auto incoming = rows[tile - 1];
+                        if (incoming && !incoming->delay3 && (d1[tile] || d2[tile]))
+                            throw StaticScheduleError("unsafe MEM 3-to-1 schedule: pending long instruction");
+                        // Address advances once per SL boundary, never in relay slots.
+                        if (incoming && is_diagonal_mem_access(incoming->opcode)) {
+                            if (++incoming->diagonal_phase == hw::kTileRows) {
+                                incoming->diagonal_phase = 0;
+                                incoming->address -= hw::kTileRows - 1;
                             } else {
-                                ++next->address;
+                                ++incoming->address;
                             }
                         }
+                        rows[tile] = d2[tile];
+                        d2[tile] = d1[tile];
+                        d1[tile].reset();
+                        if (incoming) {
+                            if (incoming->delay3) d1[tile] = incoming;
+                            else rows[tile] = incoming;
+                        }
                     }
-                    port[0].reset();
+                    rows[0].reset();
                 }
-            }
-        }
     }
 
     static void print_hex_bytes(std::ostream& os, const StreamPayloadTileSegment& bytes)
@@ -1211,6 +1043,7 @@ private:
             std::array<std::array<InstructionSlot, hw::kTileRows>, 2>,
             hw::kMemBanksPerSlice>,
         hw::kMemSliceColumns> instruction_rows_{};
+    decltype(instruction_rows_) delay1_{}, delay2_{};
     std::vector<MemTransfer> executed_mem_{};
     std::vector<InstructionTrace> executed_instructions_{};
     std::vector<MemTransfer> read_responses_{};

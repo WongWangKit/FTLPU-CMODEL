@@ -52,6 +52,12 @@ public:
     out_.partial.resize(c.outputs);
   }
   const Output &output() const { return out_; }
+  bool idle() const {
+    if (out_.activation || out_.weight) return false;
+    for (const auto &p : dot_) if (p.busy()) return false;
+    for (const auto &p : add_) if (p.busy()) return false;
+    return true;
+  }
   void reset() {
     for (auto &b : valid_)
       std::fill(b.begin(), b.end(), false);
@@ -161,6 +167,13 @@ public:
   } // run=0 retains parameter buffers
   const Output &output() const { return out_; }
   bool parameter_ready(bool buffer) const { return bool(parameters_[buffer]); }
+  bool idle() const { return !pipe_.busy(); }
+  void bind_streams(std::size_t q, const std::array<std::size_t, 5> &parameters) {
+    if (!idle()) throw std::logic_error("rebind busy weight ingress");
+    auto next = c_;
+    next.weight_q_stream = q; next.weight_parameter_streams = parameters;
+    next.validate(); c_ = next;
+  }
 
   const Output &tick(const Input &in, const Streams &streams = {}) {
     Output o;
@@ -313,6 +326,7 @@ public:
     initialized_.at(a) = true;
   }
   const auto &memory(std::size_t a) const { return memory_.at(a); }
+  bool idle() const { return pending_.empty(); }
   Output tick(std::optional<Request> launch = {},
               std::optional<std::vector<Value>> partial = {}) {
     Output o;

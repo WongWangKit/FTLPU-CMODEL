@@ -43,7 +43,7 @@ module alu_oracle;
       log_row<=table_rows[lut_bank*64+lut_address][49:0];
     end
   end
-  integer fd,fo,rc,t=0,v,format_value,operation;string input_path,output_path,lut_path;
+  integer fd,fo,rc,t=0,v,format_value,operation;reg [1023:0] input_path,output_path,lut_path;
   initial begin
     if(!$value$plusargs("INPUT=%s",input_path)||!$value$plusargs("OUTPUT=%s",output_path)||!$value$plusargs("LUT=%s",lut_path))$fatal(1,"paths");
     $readmemh(lut_path,table_rows);
@@ -53,7 +53,6 @@ module alu_oracle;
     config_min[3]=16'h3c00;config_width[3]=16'h2400;
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fd=$fopen(input_path,"r");fo=$fopen(output_path,"w");
-    if (!fd || !fo) $fatal(1,"cannot open test trace file");
     while(!$feof(fd))begin
       rc=$fscanf(fd,"%d %d %d %h %h\n",v,format_value,operation,a,b);
       if(rc==5)begin

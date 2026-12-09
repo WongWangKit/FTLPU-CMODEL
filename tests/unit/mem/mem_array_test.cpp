@@ -19,13 +19,14 @@ int main()
     constexpr std::size_t kMemSlice = 8; // group 2: east input SR2, east output SR3
     constexpr std::size_t kAddress = 64;
     const auto stream = ftlpu::StreamId::East(5);
+    // The 20-Superlane model exceeds a small host stack across these fixtures.
+    auto storage = std::make_unique<ftlpu::MemArrayModel>(ftlpu::MemStreamPortMap::BetweenBoundaries(),
+        ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+    auto& mem = *storage;
 
     // Read the last complete group, alternating diagonal and ordinary reads.
     // A phase wrap must stay in this group in both Main and RegisteredR1.
     {
-        auto storage = std::make_unique<ftlpu::MemArrayModel>(ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
-        auto& mem = *storage;
         constexpr auto layers = ftlpu::hw::kTileRows;
         constexpr auto base = (ftlpu::hw::kSramDepthRows / layers - 1) * layers;
         constexpr auto bank = ftlpu::hw::kMemBanksPerSlice - 1;
@@ -59,12 +60,9 @@ int main()
         }
     }
 
-
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kTile = ftlpu::hw::kTileRows - 1;
 
         for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
@@ -101,9 +99,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kWriteAddress = 128;
         constexpr std::size_t kWriteIssueCycle = 3; // source SR boundary is column 2
 
@@ -148,9 +144,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kWriteAddress = 160;
         constexpr std::size_t kWriteIssueCycle = 3;
         constexpr std::size_t kLastTile = ftlpu::hw::kTileRows - 1;
@@ -196,9 +190,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kReadAddress = 192;
         constexpr std::size_t kWriteAddress = 193;
         constexpr std::size_t kIssueCycle = 3;
@@ -265,9 +257,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kReadAddress = 224;
         constexpr std::size_t kWriteAddress = 225;
         constexpr std::size_t kIssueCycle = 3;
@@ -326,9 +316,10 @@ int main()
     {
         ftlpu::StreamRegisterFabric fabric(
             ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
+        auto zero_fill = std::make_unique<ftlpu::MemArrayModel>(
             ftlpu::MemStreamPortMap::BetweenBoundaries(),
             ftlpu::MemArrayModel::MissingStreamPolicy::ZeroFill, kReadTiming);
+        auto& mem = *zero_fill;
         constexpr std::size_t kAddress = 226;
         const auto stream = ftlpu::StreamId::West(3);
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile)

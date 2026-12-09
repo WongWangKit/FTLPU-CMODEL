@@ -33,8 +33,8 @@ LEGACY_TESTS = [
     ("mem_array_r1_test", "unit.mem.array_r1"),
     ("mem_read_mode_test", "unit.mem.read_mode"),
     ("vector_roundtrip_test", "unit.mem.vector_roundtrip"),
-    ("vxm_fp32_input_test", "vxm_fp32_input"),
-    ("vxm_fp16_16alu_test", "unit.vxm.fp16_16alu"),
+    ("native_vxm_system_test", "subsystem.vxm.native"),
+    ("native_mxm_system_test", "subsystem.mxm.native"),
 ]
 
 
@@ -94,7 +94,7 @@ def main():
             configure += ["-DCMAKE_CXX_COMPILER=" + a.compiler]
         if a.make_program:
             configure += ["-DCMAKE_MAKE_PROGRAM=" + a.make_program]
-        configure += a.cmake_arg + ["-DCMAKE_BUILD_TYPE=Debug", "-DFTLPU_HARDWARE_CONFIG=" + str(config)]
+        configure += a.cmake_arg + ["-DCMAKE_BUILD_TYPE=Debug", "-DFTLPU_BUILD_EXTENDED_TESTS=ON", "-DFTLPU_HARDWARE_CONFIG=" + str(config)]
         run(f"p{profile}_configure", configure)
         run(f"p{profile}_build", [a.cmake, "--build", str(build), "--config", "Debug", "--parallel", str(a.jobs),
                                "--target", *[target for target, _ in tests]])

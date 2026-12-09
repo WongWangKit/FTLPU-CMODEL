@@ -1,5 +1,4 @@
-> Retired on 2026-11-12. VXM launch-loop instructions are no longer supported.
-> Recompile with the [sequential VXM ISA](icu_vxm_sequential.md). The text below is historical.
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
 
 # VXM_STREAM_ND
 

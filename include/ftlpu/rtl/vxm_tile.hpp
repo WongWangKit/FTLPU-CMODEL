@@ -78,7 +78,7 @@ public:
       throw std::out_of_range("LUT coordinate");
     if (!idle())
       throw std::logic_error("LUT configuration while execution is active");
-    if ((bank == 0 && value > 0x3ffffff) || (bank == 3 && value >> 50))
+    if ((bank == 0 && value > 0x3ffffff) || ((bank == 1 || bank == 2) && value >> 32) || (bank == 3 && value >> 50))
       throw std::invalid_argument("LUT row width");
     for (auto &lane : luts_) {
       lane[bank].configured = true;
@@ -89,6 +89,18 @@ public:
   }
   const LaneLuts &lane_luts(unsigned lane) const { return luts_.at(lane); }
   const Output &output() const { return out_; }
+  std::array<bool, 32> required_streams() const {
+    std::array<bool, 32> required{};
+    for (unsigned s=0;s<16;++s) {
+      if (!configured_ || !configuration_.active[s%8] || !pending_[s]) continue;
+      const auto d=VxmLocal::decode(s,configuration_.global.chain,configuration_.words[s%8]);
+      if (!d.head) continue;
+      const unsigned b=s/2;
+      if(d.lhs==OperandSource::Stream && !lhs_[b][0].ready()) required[4*b]=required[4*b+1]=true;
+      if(d.rhs==OperandSource::Stream && !rhs_[b][0].ready()) required[4*b+2]=required[4*b+3]=true;
+    }
+    return required;
+  }
   const Output &tick(const Input &in) {
     Output o;
     o.fault = fault_;

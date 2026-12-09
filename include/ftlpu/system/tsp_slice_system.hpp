@@ -56,7 +56,7 @@ public:
 
     explicit TspSliceSystem(
         SystemHardwareConfiguration hardware = {},
-        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::Fifo)
+        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::MemBuffered)
         : hardware_configuration_(hardware)
         , stream_layout_(make_configured_stream_layout())
         , active_stream_routes_ {
@@ -76,6 +76,8 @@ public:
             SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
         }
     {
+        if (stream_layout_.vxm_input.column != stream_layout_.vxm_output.column)
+            throw std::invalid_argument("quantizer requires one shared VXM boundary SR column");
         if (stream_layout_.fabric_names.size() != hw::kHemispheres) {
             throw std::invalid_argument(
                 "stream layout fabric count does not match the CModel");
@@ -311,6 +313,12 @@ public:
         return vxm_;
     }
 
+    void initialize_native_vxm_lut(unsigned bank, unsigned row, std::uint64_t word,
+                                   std::uint16_t minimum=0, std::uint16_t width=0x3c00)
+    {
+        vxm_.configure_native_lut(bank,row,word,minimum,width);
+    }
+
     void initialize_vxm_lut(
         VxmSpecialAluOpcode opcode,
         VxmLutConfig config,
@@ -399,7 +407,7 @@ public:
         if (!vxm_.idle()) return false;
         for (const auto& mxm : mxms_) if (!mxm.idle()) return false;
         for (std::size_t h = 0; h < hw::kHemispheres; ++h)
-            if (!mems_[h].idle() || !sxms_[h].idle() || !streams_[h].empty()) return false;
+            if (!mems_[h].idle() || !sxms_[h].idle() || !quantizers_[h].idle() || !streams_[h].empty()) return false;
         return true;
     }
 
@@ -430,7 +438,7 @@ public:
         if (!vxm_.idle()) return false;
         for (const auto& mxm : mxms_) if (!mxm.idle()) return false;
         for (std::size_t h = 0; h < hw::kHemispheres; ++h)
-            if (!mems_[h].compute_idle(ignored_routing_owner) || !sxms_[h].idle()
+            if (!mems_[h].compute_idle(ignored_routing_owner) || !sxms_[h].idle() || !quantizers_[h].idle()
                 || !streams_[h].compute_empty()) return false;
         return true;
     }
@@ -470,6 +478,7 @@ public:
         for (auto& mem : mems_) mem.reset_execution_state();
         for (auto& streams : streams_) streams.reset();
         vxm_.reset();
+        for (auto& q : quantizers_) q.reset();
         for (auto& sxm : sxms_) sxm.reset();
         for (auto& mxm : mxms_) mxm.reset();
         icu_.reset();
@@ -643,7 +652,7 @@ private:
                     throw StaticScheduleError("unsafe common barrier: MXM has in-flight computation");
             for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
                 if (!(icu_.transport_overlap_enabled() ? mems_[hemisphere].compute_idle() : mems_[hemisphere].idle())
-                    || !sxms_[hemisphere].idle()
+                    || !sxms_[hemisphere].idle() || !quantizers_[hemisphere].idle()
                     || !(icu_.transport_overlap_enabled() ? streams_[hemisphere].compute_empty() : streams_[hemisphere].empty()))
                     throw StaticScheduleError("unsafe common barrier: MEM/SXM/SR has in-flight data; schedule a drain window before C");
             }
@@ -659,6 +668,8 @@ private:
                 ? &*c2cs_[hemisphere] : nullptr;
             c2c_dmas[hemisphere] = c2c_dmas_[hemisphere];
         }
+        for(std::size_t unit=0;unit<kMxmCount;++unit)
+            if(!icu_.native_mxm_iq(unit).done())require_active_mxm(unit);
         icu_.dispatch(
             mems_, vxm_, sxms_, mxms_, sinks.icu, c2c_endpoints, c2c_dmas);
         phase_ = CyclePhase::Dispatched;
@@ -667,7 +678,6 @@ private:
     void mxm_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::Dispatched, "evaluating MXM");
-        tick_mxm_controls(sinks);
         tick_mxm_datapaths(sinks);
         phase_ = CyclePhase::MxmEvaluated;
     }
@@ -678,7 +688,15 @@ private:
         vxm_.prepare_cycle();
         transfer_mem_edges_to_vxm(sinks);
         vxm_.tick(sinks.vxm, sinks.vxm_log_tile);
+        vxm_.consume_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
         transfer_vxm_to_mem_edges(sinks);
+        for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
+            auto& iq = icu_.quantize_iq(static_cast<Hemisphere>(h));
+            auto command = icu_.compute_enabled() ? iq.dispatch_next() : std::nullopt;
+            auto& scale_iq = icu_.quant_scale_iq(static_cast<Hemisphere>(h));
+            auto load = icu_.compute_enabled() ? scale_iq.dispatch_next() : std::nullopt;
+            quantizers_[h].tick(streams_[h], stream_layout_.vxm_input.column, command, load);
+        }
         transfer_unconsumed_streams_across_vxm(sinks);
         phase_ = CyclePhase::VxmEvaluated;
     }
@@ -850,215 +868,21 @@ private:
         return mxm % kMxmCountPerHemisphere;
     }
 
-    void tick_mxm_controls(LogSinks sinks)
-    {
-        for (std::size_t mxm = 0; mxm < kMxmCount; ++mxm) {
-            if (sinks.mxm != nullptr) {
-                *sinks.mxm << "mxm" << mxm << " cycle " << cycle_ << '\n';
-            }
-            auto provider = [this, mxm, sinks](std::size_t tile) {
-                if (sinks.mxm != nullptr && (!sinks.mxm_log_tile.has_value() || tile == *sinks.mxm_log_tile)) {
-                    *sinks.mxm << "  SXM.sreg"
-                               << stream_layout_.mxm_weight_input.column
-                               << " -> MXM" << mxm << " tile " << tile << '\n';
-                }
-                try {
-                    return collect_mxm_weight_input_from_streams(mxm, tile);
-                } catch (const std::exception& ex) {
-                    throw std::logic_error(
-                        "MXM" + std::to_string(mxm)
-                        + " IW tile " + std::to_string(tile) + ": " + ex.what());
-                }
-            };
-            auto scale_provider = [this,mxm](std::size_t tile,std::size_t stream) -> std::uint16_t {
-                StreamInputPort port(streams_[hemisphere_index(mxm_hemisphere(mxm))],
-                    stream_layout_.mxm_weight_input.column, stream_layout_.mxm_weight_input.direction,
-                    "MXM scale load");
-                const auto lo = port.consume_cell(tile,0,stream);
-                const auto hi = port.consume_cell(tile,0,stream+1);
-                if (!lo.valid || !hi.valid) throw std::logic_error("missing BF16 scale at MXM ingress");
-                return static_cast<std::uint16_t>(lo.data | (std::uint16_t(hi.data)<<8));
-            };
-            try {
-                if (sinks.mxm != nullptr) {
-                    mxms_[mxm].control().tick(*sinks.mxm, provider, false, sinks.mxm_log_tile,scale_provider);
-                } else {
-                    static NullStream null_stream;
-                    mxms_[mxm].control().tick(null_stream.stream(), provider, false, std::nullopt, scale_provider);
-                }
-            } catch (const std::exception& error) {
-                throw std::logic_error(
-                    "MXM" + std::to_string(mxm)
-                    + " control at system cycle " + std::to_string(cycle_)
-                    + ": " + error.what());
-            }
-        }
-    }
-
     void tick_mxm_datapaths(LogSinks sinks)
     {
         for (std::size_t mxm = 0; mxm < kMxmCount; ++mxm) {
-            const auto hemisphere = hemisphere_index(mxm_hemisphere(mxm));
-            auto input = StreamInputPort(
-                streams_[hemisphere],
-                stream_layout_.mxm_activation_input.column,
-                stream_layout_.mxm_activation_input.direction,
-                "MXM" + std::to_string(mxm) + " datapath");
-            auto output = StreamOutputPort(
-                streams_[hemisphere],
-                stream_layout_.mxm_result_output.column,
-                stream_layout_.mxm_result_output.direction,
-                "MXM" + std::to_string(mxm) + " datapath");
+            const auto h = hemisphere_index(mxm_hemisphere(mxm));
             try {
-                mxms_[mxm].tick_datapath(
-                    input, output, local_mxm_index(mxm), sinks.mxm,
-                    sinks.mxm_log_tile);
-            } catch (const std::exception& error) {
-                throw std::logic_error(
-                    "MXM" + std::to_string(mxm)
-                    + " datapath at system cycle " + std::to_string(cycle_)
-                    + ": " + error.what());
+                mxms_[mxm].tick(streams_[h], stream_layout_.mxm_activation_input.column,
+                    stream_layout_.mxm_weight_input.column, stream_layout_.mxm_weight_input.direction,
+                    stream_layout_.mxm_result_output.column);
+            } catch (const std::exception& e) {
+                throw std::logic_error("MXM" + std::to_string(mxm) + " at cycle " +
+                    std::to_string(cycle_) + ": " + e.what());
             }
+            if (sinks.mxm) *sinks.mxm << "native MXM" << mxm << " cycle " << cycle_ << '\n';
         }
     }
-
-    MxmControlSlice::WeightInput collect_mxm_weight_input_from_streams(std::size_t mxm, std::size_t tile)
-    {
-        auto input = MxmControlSlice::WeightInput {};
-        const auto hemisphere = hemisphere_index(mxm_hemisphere(mxm));
-        auto streams = StreamInputPort(
-            streams_[hemisphere],
-            stream_layout_.mxm_weight_input.column,
-            stream_layout_.mxm_weight_input.direction,
-            "MXM" + std::to_string(mxm) + " weight input");
-        const auto& instruction = mxms_[mxm].control().instruction_at(tile);
-        if (!instruction.has_value()
-            || instruction->opcode != MxmControlOpcode::IW) {
-            throw std::logic_error(
-                "MXM weight input requested without an active IW instruction");
-        }
-        if (instruction->weight_input_mode == MxmWeightInputMode::PackedFp4Ue8m0) {
-            const bool parameter = instruction->weight_load_mode == MxmWeightLoadMode::Block;
-            const auto count = parameter ? hw::kLanesPerTile : (hw::kLanesPerTile + 1) / 2;
-            for (std::size_t lane = 0; lane < count; ++lane) {
-                const auto cell = streams.consume_cell(tile, lane, instruction->weight_stream_base);
-                if (!cell.valid)
-                    throw std::logic_error("missing packed FP4 weight or UE8M0 parameter byte at MXM ingress");
-                input[lane][0] = MxmArray::Supercell::InputWord{cell.data, lane+1==count};
-            }
-            return input;
-        }
-        if (instruction->weight_input_mode
-            != MxmWeightInputMode::Direct16) {
-            const auto stream_base = instruction->weight_stream_base;
-            if (instruction->weight_load_mode
-                == MxmWeightLoadMode::Vector) {
-                const auto column = instruction->weight_inner_column;
-                for (std::size_t lane = 0;
-                     lane < hw::kLanesPerTile;
-                     ++lane) {
-                    const auto word = streams.consume_cell(
-                        tile, lane, stream_base);
-                    if (!word.valid) {
-                        throw std::logic_error(
-                            "MXM INT8 column IW reached tile before its weight stream arrived at the MXM boundary register"
-                            " buffer=" + std::to_string(instruction->weight_buffer)
-                            + " column=" + std::to_string(instruction->weight_column)
-                            + " inner=" + std::to_string(column)
-                            + " stream=" + std::to_string(stream_base));
-                    }
-                    input[lane][column] =
-                        MxmArray::Supercell::InputWord {
-                            word.data,
-                            lane + 1 == hw::kLanesPerTile,
-                        };
-                }
-                return input;
-            }
-
-            for (std::size_t lane = 0;
-                 lane < hw::kLanesPerTile;
-                 ++lane) {
-                for (std::size_t column = 0;
-                     column < hw::kMxmSupercellColumns;
-                     ++column) {
-                    const auto word = streams.consume_cell(
-                        tile, lane, stream_base + column);
-                    if (!word.valid) {
-                        throw std::logic_error(
-                            "MXM INT8 IW reached tile before all eight weight streams arrived at the MXM boundary register"
-                            " (tile=" + std::to_string(tile)
-                            + ", lane=" + std::to_string(lane)
-                            + ", stream="
-                            + std::to_string(stream_base + column) + ")");
-                    }
-                    input[lane][column] =
-                        MxmArray::Supercell::InputWord {
-                            word.data,
-                            column + 1
-                                == hw::kMxmSupercellColumns,
-                        };
-                }
-            }
-            return input;
-        }
-
-        const auto stream_base = instruction->weight_stream_base;
-        if (instruction->weight_input_mode
-            != MxmWeightInputMode::Direct16) {
-            throw std::invalid_argument("MXM weight input mode is invalid");
-        }
-        if (instruction->weight_load_mode == MxmWeightLoadMode::Vector) {
-            const auto low = stream_base;
-            const auto high =
-                stream_base + hw::kMxmColumnLoadStreamsPerCycle - 1;
-            const auto column = instruction->weight_inner_column;
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto low_word = streams.consume_cell(tile, lane, low);
-                const auto high_word = streams.consume_cell(tile, lane, high);
-                if (!low_word.valid || !high_word.valid) {
-                    throw std::logic_error(
-                        "MXM column IW reached tile before both 16-bit weight streams arrived at the MXM boundary register");
-                }
-                const auto bits = static_cast<std::uint16_t>(
-                    static_cast<std::uint16_t>(low_word.data)
-                    | (static_cast<std::uint16_t>(high_word.data) << 8));
-                input[lane][column] = MxmArray::Supercell::InputWord {
-                    bits,
-                    lane + 1 == hw::kLanesPerTile,
-                };
-            }
-            return input;
-        }
-
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            for (std::size_t column = 0; column < hw::kMxmSupercellColumns; ++column) {
-                const auto low_stream = stream_base + column * hw::kMxmWeightBytesPerValue;
-                const auto low = streams.consume_cell(
-                    tile, lane, low_stream);
-                const auto high = streams.consume_cell(
-                    tile, lane, low_stream + 1);
-                if (!low.valid || !high.valid) {
-                    throw std::logic_error(
-                        "MXM IW reached tile before both 16-bit weight streams arrived at the MXM boundary register"
-                        " lane=" + std::to_string(lane)
-                        + " column=" + std::to_string(column)
-                        + " low_stream=" + std::to_string(low_stream)
-                        + " low_valid=" + std::to_string(low.valid)
-                        + " high_valid=" + std::to_string(high.valid));
-                }
-                const auto bits = static_cast<std::uint16_t>(
-                    static_cast<std::uint16_t>(low.data)
-                    | (static_cast<std::uint16_t>(high.data) << 8));
-                input[lane][column] = MxmArray::Supercell::InputWord {
-                    bits,
-                    column + 1 == hw::kMxmSupercellColumns,
-                };
-            }
-        }
-        return input;
-    }
-
 
     bool has_complete_vxm_input(std::size_t tile) const
     {
@@ -1115,6 +939,10 @@ private:
 
     void transfer_mem_edges_to_vxm(LogSinks sinks)
     {
+        if (!vxm_.topk().active()) {
+            vxm_.read_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
+            return;
+        }
         for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
             if (!has_complete_vxm_input(tile)) {
                 const auto& required = vxm_.required_streams_at(tile);
@@ -1260,15 +1088,8 @@ private:
                         continue;
                     }
 
-                    auto complete = true;
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        complete = complete
-                            && source_fabric.cell(
-                                transfer.source.column,
-                                tile, lane, stream_id)
-                              .valid;
-                    }
-                    if (!complete) continue;
+                    if (!source_fabric.segment_available_for_forwarding(
+                            transfer.source.column, tile, stream_id)) continue;
 
                     for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
                         const auto& cell = source_fabric.cell(
@@ -1446,6 +1267,7 @@ private:
     std::array<MemArrayModel, hw::kHemispheres> mems_;
     std::array<StreamRegisterFabric, hw::kHemispheres> streams_;
     VxmSlice vxm_{};
+    std::array<rtl::ActivationQuantizer, hw::kHemispheres> quantizers_;
     std::array<SxmSlice, hw::kHemispheres> sxms_;
     std::array<Mxm, kMxmCount> mxms_{};
     InstructionControlUnit icu_{};

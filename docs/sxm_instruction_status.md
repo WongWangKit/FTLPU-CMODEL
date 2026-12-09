@@ -1,32 +1,47 @@
-# SXM 指令与历史矩阵实验
+# 当前默认 SXM：单份局部转置阵列与 MEM 中转（2026-12-03）
 
-整块 Transpose 使用 FIFO 通路。LPU32 按行接收 32×32 个双字节元素，相邻 SL 的输入错开一拍。SL 内两个 8×8 bank 交替采集和转置读出。移除输入和输出端各 3 拍公共延时后，首个输出在启动后第 32 拍出现，下一块也可在第 32 拍启动。使用旧 FIFO 时序的 raw-macro 需要重新编译。实现见 `include/ftlpu/sxm/fifo_transpose.hpp` 和 `include/ftlpu/sxm/fifo_timing.hpp`。
+默认采用 MemBuffered：LocalTranspose 使用每层一份固定阵列；VectorRotate 使用固定容量对齐寄存器。完整时序、存储规模及编译器约束见 [SXM 时序约定](sxm_scheduling_contract.md)。旧 LocalBlocks/WideStreaming 为显式历史兼容路径，不是默认硬件。
 
-## MEM 中转的局部转置与跨层循环移位
+以下保留历史接口记录。
 
-编译器也可以选择 MXM → SXM.LocalTranspose（可选）→ MEM 源区 → SXM.VectorRotate → MEM 目标区。MEM 指令管理 SRAM 地址。SXM 指令选择源和目的 SR、字节平面数（1 或 2）及旋转量。整层的 L 个 lane 一起移动。旧的任意映射 Permute 和转置 bank 读操作继续禁用。
-
-| 发射队列 | 指令 | 第 s 层的行为 |
-|---|---|---|
-| T | LocalTranspose(srcSR, dstSR, planes) | 在 t+s+r 采样第 r 行，t+s+L+c 输出原块的第 c 列。每 L 拍可开始一批。 |
-| MEM | DiagonalRead（原生操作码 5） | 从 SL0 给定的行地址开始，组内偏移每层加一，对 S 取模。沿用原有地址与 SR 位域。 |
-| P | VectorRotate(srcSR, dstSR, shift, planes) | 在 t+s 采样。目的层 d 在 t+S+d 得到源层 (d−shift) mod S。可每拍启动一个向量。 |
-| MEM | DiagonalWrite（原生操作码 6） | 与对角线读使用相同的变址规则，在目标区写回。普通读写继续逐层复制同一行地址。 |
-
-S 为 SL 数，L 为每层 lane 数。源和目标分配不重叠的完整 S 行组。对角线 h 的 SL0 初始读偏移为 (−h mod S)，初始写偏移为 h。SXM 右移量为 (−h mod S)，整条向量共用。编译器安排读写端口和 SR 可用周期。整块 FIFO Transpose 与 MEM 中转路径之间，在 SXM 排空后切换。
-
-本分支使用现有原生指令与 Macro v1 队列。SXM 原生队列字低两位为包类型，后接源 SR（6 位）、目的 SR（6 位）、平面数减一（1 位）及平移量（本配置的组跨度位宽）。T 的平移量为零。紧凑 SXM Macro 镜像用控制字 bit 28 标记，模板由同样的操作数和已有定时字段组成。原有 FIFO Macro 继续使用原格式。编译器可为每条对角线生成一条固定 shift 的重复描述符。MEM 可用原生指令或携带原生操作码的 extended Macro 模板。
-
-回归入口为 subsystem.sxm.mem_vector_rotate 和 unit.sxm.fifo_transpose。前者逐拍检查读写地址、SR 有效拍、落位及完整转置数据。4×8 的 East 侧从 BF16 单位矩阵乘起步，其他几何和 West 侧由 MEM 供数。
-
-旧 SmolLM2 prefill 手排用例所用的任意映射 Permute 已退出当前测试集，需按当前指令重新排程。
-
-## 历史记录（2026-11-10）
-
-以下是当时的独立参考实验，其头文件现位于 tests/reference/ftlpu/sxm/。
+# SXM 指令现状与矩阵参考路径改造
 
 更新：2026-11-10。范围：**一个矩阵功能＋一个启动命令＋MEM 正常行读出适配**。
 本文件说明本轮实际实现，不替换旧 ISA 说明，也不宣称全芯片已经切换到新路径。
+
+## MXM 经 MEM 中转的向量交换（2026-11-25）
+
+系统模型 `TspSliceSystem` 的 T、P 队列现在另支持两条 SR 操作。编译器在两步之间安排 MEM 写入和对角线读取，指定物理 slice、bank、首层地址和访问周期。
+
+| 队列 | 操作 | 接口与时序 |
+|---|---|---|
+| T | `SxmInstruction::LocalTranspose(src, dst, planes)` | 每个 Superlane 独立做 K×K 转置。指令在周期 t 发射，SL s 在 t+s+r 捕获输入行 r，在 t+s+K+c 向 SR 提交输出列 c。可每 K 拍启动一批。 |
+| P | `SxmInstruction::VectorRotate(src, dst, shift, planes)` | 每条消费一个向量。SL s 在 t+s 采样，t+S−1 时输入收齐，交换级寄存一拍。目的 SL d 在 t+S+d 向 SR 提交结果，来源为 (d−shift) mod S，lane 顺序保持。可每拍发射。 |
+
+S 是 Superlane 数，K 是每层 lane 数。输入按当前拍可读的 SR 采样，输出在所列周期的 fabric commit 后可见。`planes=1` 搬一条字节流，默认 2 搬相邻低、高两个字节流（BF16 位模式）；源、目的方向可分别指定。控制字段和输入按同一向量关联。编译器必须安排所有输入按时可读、输出端口无冲突，并在中间行写完后发起读回。普通 MEM Read 将行地址原样传给下一层。对角线读取使用独立的 MEM 操作。
+
+### 对角线读、旋转与直接写回
+
+编译器给源和目标分配不重叠的地址范围。S 是 Superlane 数，K 是每层 lane 数。一组包含 S 个连续 SRAM 行，组首按 S 行对齐。同一层所有 lane 共用一个行地址。h 表示选取的对角线相对主对角线向右的偏移。
+
+| 操作 | 编译器发往 SL0 | 在 SL s 执行 |
+|---|---|---|
+| MEM 对角线读 | 源组首 + (−h mod S) | 读偏移 (s−h) mod S |
+| SXM 旋转 | 右移量 shift=(−h mod S) | 源 SL s 的整段送到目标 (s−h) mod S |
+| MEM 对角线写 | 目标组首 + h | 写偏移 (s+h) mod S |
+
+20 层、h=1 时，从 SL0 的读偏移 19 取出的段写到 SL19 的偏移 0；从 SL1 的读偏移 0 取出的段写到 SL0 的偏移 1。MEM 指令在入口解出组内相位，跨层时相位加一，到 S−1 后回绕到 0。每条在途指令独立保持相位，组首、slice、bank、SR 号保持不变。编译器按各自端口的使用周期安排读写。
+
+局部转置结果存放在 B_src+c×S+b，b 为原矩阵块行，c 为块内原列，源 SL j 为原块列。对角线 h 的目的层 d=(j−h) mod S，将此段写在 B_dst+c×S+j。这样，结果块行 j、块内行 c 的所有段已在同一物理行。消费者按 j 为外层、c 为内层向 MEM 发普通 Read，即可按矩阵行顺序读出。
+
+### 指令和时序
+
+- MEM native 操作码 5、6 分别是 DiagonalRead 和 DiagonalWrite，沿用地址和 SR 字段。MEM ICU 长、短描述符使用本地操作码 3 和方向位，0 为读，1 为写。方向位在长包逻辑载荷 P[259]，在短包地址载荷的下一位。原有对角线读包该位为 0。Macro v1 可以通过 extended MEM 模板携带 native 操作码。普通读写继续传递相同的行地址。
+- VectorRotate 的原生指令携带一个右移量，每条处理一个向量。在现有 P 队列短 RUN 头中，本地操作 0 固定平移量，1 按外层索引生成平移量。设置 SxmIcuRun2DInstruction 的 rotate_next_diagonal 可选后者；第 i 次外层迭代使用 (初始 shift−i) mod S，内层共用此值。原生指令格式沿用。Macro v1 仍可使用固定模板。
+- S=20、K=16 时，二维 P RUN 的循环计数为 {16,20}，周期间隔为 {1,16}，编码占两个 96 位 i-MEM 字。每拍发一条已展开的指令，右移量依次为 0、19、18、…、1，各保持 16 次发射。对周期 t 的 P 发射，目的 SL d 在 t+S+d 向 SR 提交结果。MEM 读、写队列各自排程，与数据到达 SR 的周期对齐。
+- 大配置支持短向量旋转。旧式任意置换全映射的 RUN 包头最多寻址八个字，超出时编码器拒绝该旧格式。
+
+系统回归 subsystem.sxm.mem_vector_rotate 逐拍核对各层实际 SRAM 读写地址、旋转输出和普通 MEM 读出的矩阵转置。4×8 配置的 East 侧从 BF16 MXM 单位矩阵乘开始；20×16 配置由 MEM 提供输入，经过本地 Transpose、SR、对角线读、Permute 和目标 MEM。复现 20×16 时可复制 config/ftlpu-lpu32.json，将 topology.tiles_per_slice 设为 20，topology.lanes_per_tile 设为 16，mxm.is_columns 设为 2，通过 FTLPU_HARDWARE_CONFIG 选择这个测试配置。以下章节记录较早的矩阵参考接口。
 
 ## 1. 结论与基线
 

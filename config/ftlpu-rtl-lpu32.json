@@ -266,9 +266,7 @@
       "accumulator_depth": 1024,
       "banks_per_result_group": 2,
       "accumulator_read_to_write_cycles": 5,
-      "dequant_stages": 5,
-      "param_load_instruction_bits": 5,
-      "dequant_instruction_bits": 3
+      "dequant_stages": 3
     },
     "vxm": {
       "physical_stages": 16,
@@ -290,6 +288,6 @@
       "lut_private_per_lane": true,
       "fp32_input_beats": 2
     },
-    "scope": "Replacement block interfaces; legacy whole-chip TspSliceSystem remains a compatibility API."
+    "scope": "Native MXM/VXM interfaces integrated with local MEM/SXM in TspSliceSystem."
   }
 }

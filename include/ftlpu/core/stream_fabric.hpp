@@ -179,6 +179,16 @@ public:
         return true;
     }
 
+    bool segment_available_for_forwarding(
+        std::size_t column, std::size_t tile, StreamId stream) const
+    {
+        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+            if (!cell(column, tile, lane, stream).valid ||
+                is_consumed(column, tile, lane, stream))
+                return false;
+        return true;
+    }
+
     bool staged_segment_valid(
         std::size_t column, std::size_t tile, StreamId stream) const
     {

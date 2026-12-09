@@ -26,9 +26,9 @@ inline bool is_diagonal_mem_access(MemOpcode opcode)
     return opcode == MemOpcode::DiagonalRead || opcode == MemOpcode::DiagonalWrite;
 }
 
-inline void check_diagonal_row_group(std::size_t address, std::size_t rows = hw::kSramDepthRows)
+inline void check_diagonal_row_group(std::size_t address)
 {
-    if (address >= rows / hw::kTileRows * hw::kTileRows)
+    if (address >= hw::kSramDepthRows / hw::kTileRows * hw::kTileRows)
         throw std::out_of_range("MEM diagonal access requires a complete row group");
 }
 
@@ -49,12 +49,21 @@ struct MemInstruction {
     // Control sideband, attached after ISA decode; never encoded in a FU word.
     std::uint64_t transport_generation{0};
     std::uint32_t transport_launch{0};
+    // Local MEM pipeline state initialized at SL0, never encoded by the ICU.
+    std::size_t diagonal_phase{0};
     // Routing sideband, attached after decode; never encoded in a FU word.
     std::uint64_t routing_owner{0}, routing_transfer{0};
     std::uint64_t expert_task_generation{0},expert_task_id{0};
+    // Per-instruction vertical propagation: short=1 edge, long=3 edges.
+    // SRAM response timing and the horizontal SR routes are independent.
+    bool delay3{false};
 
-    // Phase local to this in-flight diagonal instruction.
-    std::size_t diagonal_phase{0};
+    MemInstruction with_delay3(bool enabled = true) const
+    {
+        auto result = *this;
+        result.delay3 = enabled;
+        return result;
+    }
 
     StreamId stream_id() const
     {

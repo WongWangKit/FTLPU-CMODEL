@@ -1,3 +1,5 @@
+> Historical interface: whole-chip VXM now uses native resident configuration and FP32 two-beat streams. See [the current integration guide](native_vxm_system.zh-CN.md).
+
 # VXM Lane and Superlane datapath tests
 
 > From FTLPU-VMODEL. See [VXM RTL verification](vxm_rtl_verification.md) for the broader suite.

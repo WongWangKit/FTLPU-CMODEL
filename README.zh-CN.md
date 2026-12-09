@@ -1,36 +1,55 @@
 # FTLPU-CMODEL
 
+整机 VXM 已切换到原生 tile 和驻留控制器，包含八拍特殊函数、FP32 两拍 SR 传输和 MoE 集成。
+接口、时序和迁移边界见 [新版 VXM 整机说明](docs/native_vxm_system.zh-CN.md)。
+
+投影、SwiGLU、RMSNorm、带 mask 的 Softmax、FFN 和量化 KV Attention 已有原生算子入口，
+当前集成回归默认参与构建。历史编码测试使用独立配置。
+具体范围见 [兼容与回归说明](docs/native_compatibility.zh-CN.md)。
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-## 与 RTL 对齐的 MXM、MEM 和 VXM 模块
+## 当前 RTL 模块模型
 
-独立的逐拍模型入口是 `ftlpu/cmodel.hpp` 和 `ftlpu::CModel`。
-配置选择、模块接口和 RTL 对拍见 [RTL 对齐说明](docs/rtl_alignment.md)。
-编译器时序约定和硬件参考见 [文档索引](docs/README.md)。
+当前 MEM、MXM、VXM 使用 `#include "ftlpu/cmodel.hpp"` 和 `ftlpu::CModel`。
+默认配置为 [ftlpu-rtl-lpu32.json](config/ftlpu-rtl-lpu32.json)：MXM 使用 BF16 输入、
+FP32 部分和，累加器深度为 1024；MEM 支持 1/3 拍指令传播；VXM 使用当前局部指令。
+基础 MXM/MEM 指令不包含 COUNT，重复数量在 macro 层展开。
+接口、位域、周期约定及对拍方法见 [RTL 对齐说明](docs/rtl_alignment.md)。
+MXM、MEM、VXM 的硬件说明和调度约定见 [文档索引](docs/README.md)。
 
-FTLPU-CMODEL 是一个面向 FTLPU/TSP 风格处理器的 C++20 cycle model。它建模
-stream-register 时序、逐队列 ICU 控制、两个镜像 MEM hemisphere、四个 MXM、
-中心 VXM，以及每个 hemisphere 各一个 SXM。
+```powershell
+cmake -S . -B build-rtl
+cmake --build build-rtl --config Release
+ctest --test-dir build-rtl -C Release --output-on-failure
+```
+
+`TspSliceSystem` 已接入同一个新版 MXM 核心：相邻 superlane 输入相差 3 拍，
+采用五条指令流，并接入 ICU、MEM/SXM、MoE 任务执行器和 DMA 程序加载。
+MEM 普通指令和宏指令均可携带 `delay3`。
+使用方法见 [整机与 MoE 的新版 MXM 接口](docs/native_mxm_system.zh-CN.md)。
+
+下方旧架构、旧 kernel 和性能数字作为历史资料保留。旧 MXM 执行目标已退出构建，
+IS/Direct16 等旧程序不能直接运行，需使用 `MxmProgram` 重新生成调度。
 
 项目参考公开的 Groq LPU/TSP 资料，但不追求与私有 Groq 硬件或 ISA
 bit-accurate。当前目标是提供一个可验证的数据流调度目标，并为后续编译器开发
 建立清晰的硬件行为边界。
 
-## 架构概览
+## Legacy 架构概览
 
 | 模块 | 当前模型 |
 | --- | --- |
 | 向量形态 | 4 个 tile/superlane x 8 lane = 32 个元素 |
 | Stream | 32 条 eastward + 32 条 westward，每个寄存器 1 byte |
 | MEM | 每个 hemisphere 52 个 slice，每 slice 两条 bank queue，全芯片 208 条 ICU queue |
-| SRAM | 每 slice 两个 256 KiB 单口 bank，每侧 26 MiB，全芯片 52 MiB |
-| Accumulator | 每个 MXM 的完整 32x32 FP32 block 数由 JSON 配置，默认 256 blocks / 1 MiB |
-| MXM | 四个 32 x 32 FP16 GEMM 阵列，每侧两个 |
-| MXM 权重 | 每个 supercell 两个对等 buffer，由 `IW`/`Compute` 选择 |
-| MXM decode | 可选择 `Linear1x16` 或 activation-stationary `Native4x4` |
-| VXM | 中心一个 slice；每 lane 16 个物理 ALU，两条八级链镜像执行、共享 8 条 ICU queue |
-| SXM | 每侧一个流式 FIFO 转置单元，SL 间执行固定交换 |
-| ICU | 208 MEM、12 MXM、8 条 VXM 紧凑控制、2 个 SXM 转置队列（另保留 2 个旧 Permute 编号）、6 C2C/DMA queue |
+| SRAM | 原生 LPU32 每 bank 2048 行，每 slice 两个单口 bank，共 128 KiB |
+| Accumulator | Legacy 配置：结果长度 32、深度 128（4 contexts）；native 配置：深度 1024 |
+| MXM | 原生 BF16/INT8 通路，superlane 输入间隔三拍 |
+| MXM 权重 | 两个 buffer；参数、加载、反量化、计算、后端五条指令流 |
+| VXM | 中心原生 slice；每 lane 16 个 ALU，驻留控制器，2/4/8 级镜像链 |
+| SXM | 每个 hemisphere 一个四-tile Transpose/Permute slice |
+| ICU | 208 MEM queue；原生 MXM/VXM 程序队列；SXM 和 C2C/DMA queue |
 
 固定的完整芯片拓扑为：
 
@@ -55,40 +74,32 @@ Stream 支持广播读取：同一拍内多个功能单元可以消费同一个�
 3. 启动时钟后只调用 `TspSliceSystem::tick()`。
 4. 结束后读取最终 MEM，并与软件 golden model 比较。
 
+`kernels::Native` 在已排空的程序边界分批准备下一块输入；每批运行期间仍按上述规则
+推进时钟。该宿主调度接口与预先装入完整模型的离线程序具有不同的性能统计边界。
+
 MEM、MXM、VXM 和 SXM 指令必须在正确周期与 stream operand 相遇。每条 queue
 通过 `NOP N` 表示延迟，通过 `Repeat n,d` 表示规则指令序列；MEM Repeat 还可以
 携带 signed address stride。
 
-## 已验证 Workload
+## 当前 Workload 验证
 
-| 测试 | Workload | 验证内容 |
-| --- | --- | --- |
-| `w8a16_projection_test` | `[128,576] x [576,1536]` W8A16 projection | 196,608 个 FP32 输出 |
-| `w8a16_swiglu_test` | gate/up projection + SwiGLU | 196,608 个 FP16 输出 |
-| `dual_hemisphere_w8a16_swiglu_test` | 完整 gate/up、SwiGLU、down FFN | `[128,576]` 最终 FP16 输出 |
-| `rmsnorm_test` | `[32,32]` FP16 RMSNorm | 全部存回的 FP16 输出 |
-| `sxm_fifo_transpose_test` | 逐拍验证 FIFO 转置与非法指令拒绝 | 数据、有效位、标签、错拍和连续矩阵 |
-| `mxm_decode_layout_comparison_test` | 用两种 decode layout 执行相同 `K=128, N=32` GEMV | BF16 逐 bit 一致并比较周期数 |
-| `smollm2_decode_ffn_test` | 原生 4 x 4 weight-streaming decode FFN | `[1,576]` 最终 BF16 输出 |
-| `sxm_mem_transpose_test` | 连续 MEM -> SXM -> MEM FP16 transpose | 最多 96 个连续的 32 x 32 矩阵 |
+| `native_kernel_test` 模式 | 尺寸与行为 |
+| --- | --- |
+| `projection` | `[3,35] x [35,37]`，尾块与跨 K 块累加 |
+| `swiglu` | 71 个 FP32 元素与残差加法 |
+| `rmsnorm` / `softmax` | `[5,35]` 归一化 / `[5,13]` 带 mask Softmax |
+| `ffn` / `attention` | hidden 35、intermediate 37 的 FFN / 量化 KV Attention |
+| `decode_attention` | 单 query、129 项 KV |
+| `layer` | 连续 RMSNorm、Q/Attention/O、残差、RMSNorm、FFN、残差 |
+| `ffn_full`（可选） | `[1,576] → [1,1536] → [1,576]` |
 
-完整 FFN 使用四个 MXM，当前调度为 90,817 拍。gate/up 的最终 reduction 会把
-accumulator 结果直接送入共享 VXM SwiGLU 流水线。standalone attention 可执行文件
-严格验证一个 `8-token x 4-head x 8-dimension` 物理 tile；layer-phase harness
-再把这一 tile 映射重复到 `[128,576]` API 外形。
+MEM/SXM、原生 MXM/VXM、DMA、程序加载和 MoE 另有独立集成回归，详见
+[兼容与验证边界](docs/native_compatibility.zh-CN.md)。旧 IS/Direct16 和 compact VXM
+调度保留为历史参考，其周期数及整模型性能数字不代表当前构建。
 
-MXM Decode 指令带有显式 layout bit。`Linear1x16` 从 8 条 stream 为每个 tile
-装入 4 个独立的 8 元素 activation vector，让一个 partial sum 依次走过全部
-16 个 supercell。`Native4x4` 从 2 条 BF16 stream 为每个 tile 装入一个 8 元素
-vector，并在同一物理行的 4 个 supercell 间广播；阵列并行形成 4 条纵向 reduction
-链。32 条 INT8 权重 stream 分成 4 个 8-stream 物理列，第 `c` 列比第 0 列晚
-`c` 拍到达 MXM，构成 7 拍对角波前。对比测试用同一个 golden GEMV 锁定两种
-实现的数值一致性。当前 SmolLM2 decode FFN 选择 `Native4x4`，decode attention
-的 resident layout 暂时明确保留 `Linear1x16`。
+## Legacy 构建
 
-## 构建
-
-硬件 target 统一定义在
+Legacy 硬件 target 定义在
 [`config/ftlpu-lpu32.json`](config/ftlpu-lpu32.json)。CMake 会严格校验该文件，
 并为需要固定数组尺寸的 CModel 结构生成编译期常量。可在配置阶段通过
 `-DFTLPU_HARDWARE_CONFIG=<target.json>` 选择其他兼容配置。FTLPU-SOFTWARE 使用
@@ -99,7 +110,7 @@ vector，并在同一物理行的 4 个 supercell 间广播；阵列并行形成
 ```powershell
 cmake -S . -B build-vs2026 `
   -G "Visual Studio 18 2026" `
-  -A x64
+  -A x64 -DFTLPU_HARDWARE_CONFIG=config/ftlpu-lpu32.json -DFTLPU_BUILD_LEGACY_TARGETS=ON
 cmake --build build-vs2026 --config Release
 ctest --test-dir build-vs2026 -C Release --output-on-failure
 ```
@@ -107,7 +118,7 @@ ctest --test-dir build-vs2026 -C Release --output-on-failure
 使用其他 CMake generator：
 
 ```powershell
-cmake -S . -B build
+cmake -S . -B build -DFTLPU_HARDWARE_CONFIG=config/ftlpu-lpu32.json -DFTLPU_BUILD_LEGACY_TARGETS=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
@@ -116,12 +127,12 @@ ctest --test-dir build --output-on-failure
 
 ```powershell
 build-vs2026\Release\dual_hemisphere_w8a16_swiglu_test.exe
-build-vs2026\Release\sxm_mem_transpose_test.exe 96
+build-vs2026\Release\smollm2_attention_test.exe
 ```
 
 整系统日志默认关闭，因为逐拍 trace 会显著拖慢模拟。小型测试和 demo 可以通过
 `TspSliceSystem::LogSinks` 分别输出 ICU、MEM、MXM、VXM、SXM 和 system 日志。
-SRAM 几何参数来自硬件 target JSON。默认配置的每个 bank 有 8192 个本地 row，
+SRAM 几何参数来自硬件 target JSON。显式选择 legacy 配置时，每个 bank 有 8192 个本地 row，
 每 row 32 byte，因此每个 bank 为 256 KiB、每个 MEM slice 为 512 KiB。
 后备存储按 4 KiB page 延迟分配。
 
@@ -145,7 +156,7 @@ python scripts\render_swiglu_schedule_trace.py `
   docs\figures\w8a16_swiglu_schedule_detail.svg
 ```
 
-历史版本生成旧 SmolLM2 手排流水图的命令（需使用旧 CModel）
+重新生成 attention 调度图：
 
 ```powershell
 $env:FTLPU_SCHEDULE_TRACE = "$PWD\logs\smollm2_attention\schedule.csv"
@@ -166,7 +177,7 @@ python scripts\render_schedule_trace.py `
 - `include/ftlpu/mxm/`：supercell、阵列、控制 slice、GEMM datapath 和 MXM 本地
   accumulator。
 - `include/ftlpu/vxm/`：ALU、lane、superlane 和中心 VXM slice。
-- `include/ftlpu/sxm/`：局部双 bank 转置、错拍 FIFO 和相邻 SL 固定交换 模型。
+- `include/ftlpu/sxm/`：Shift/Distribute/Transpose/Permute 模型。
 - `include/ftlpu/system/`：ICU、stream topology 和完整芯片集成。
 - `tests/`：单元测试和离线整系统数值回归。
 - `examples/`：用于观察 trace 的小型 demo。
@@ -178,9 +189,9 @@ python scripts\render_schedule_trace.py `
 - [JSON 硬件配置指南](docs/hardware_configuration.zh-CN.md)
 - [架构说明](docs/architecture.zh-CN.md)
 - [English architecture reference](docs/architecture.md)
-- [历史设计：MEM ICU N 维流描述符](docs/icu_mem_stream_nd.zh-CN.md)
-- [历史设计：MXM ICU N 维流描述符](docs/icu_mxm_stream_nd.zh-CN.md)
-- [VXM 96-bit 顺序配置流](docs/icu_vxm_sequential.md)
-- [历史设计：SXM TILE_PROGRAM](docs/icu_sxm_tile_program.zh-CN.md)
+- [MEM ICU N 维流描述符](docs/icu_mem_stream_nd.zh-CN.md)
+- [MXM ICU N 维流描述符](docs/icu_mxm_stream_nd.zh-CN.md)
+- [VXM_STREAM_ND 与 N 维启动描述符](docs/icu_vxm_stream_nd.zh-CN.md)
+- [SXM TILE_PROGRAM](docs/icu_sxm_tile_program.zh-CN.md)
 - [Attention pipeline 优化分析](docs/attention_pipeline_optimization.md)
 - [可编辑拓扑图](docs/FTLPU.drawio)

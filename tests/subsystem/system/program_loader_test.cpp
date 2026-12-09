@@ -61,6 +61,12 @@ void wait_ready(C2cDmaSystem& system)
 void compare(C2cDmaSystem& system, const ProgramImage& image,
     const std::vector<std::uint8_t>& bytes)
 {
+    if (image.storage==ProgramStorage::NativeMxm) {
+        require(system.chip().icu().read_program_image(image)==bytes,"native MXM image bytes");
+        require(system.chip().icu().native_mxm_iq(image.queue_index).program().runs.size()==1,
+            "native MXM schedule was not installed");
+        return;
+    }
     for (std::size_t b = 0; b < bytes.size(); ++b) {
         const auto lane = (b % image.word_bytes()) / 4;
         const auto shift = (b % 4) * 8;
@@ -160,9 +166,35 @@ void barrier_storage_and_activation() {
 
 }
 
+void native_vxm_load() {
+    auto system=std::make_unique<C2cDmaSystem>(ddr_config(),1);
+    VxmCommand command;
+    command.resident.config.active[0]=command.resident.config.active[1]=true;
+    command.resident.config.words[0]=(1u<<3)|(1u<<5);
+    command.immediate[0]=0x3c00;
+    VxmProgram program{{{0,command,false}}};
+    std::vector<std::uint8_t> bytes;
+    for(auto word:encode_vxm_program_image(program))for(unsigned b=0;b<4;++b)bytes.push_back(word>>(8*b));
+    ProgramImage image{0x12000,IcuMacroQueueKind::Vxm,0,bytes.size(),IcuQueueMode::Native,ProgramStorage::NativeVxm};
+    stage(*system,image.source_address,bytes);
+    auto &loader=system->program_loader();loader.submit({image},0);wait_ready(*system);
+    require(system->chip().vxm_unit().idle(),"VXM executed before program start");
+    require(system->chip().icu().read_program_image(image)==bytes,"native VXM loader bytes");
+    loader.start();loader.set_dependencies_ready(true);
+    unsigned outputs=0;
+    for(unsigned n=0;!loader.kernel_done();++n) {
+        require(n<300,"native VXM loaded kernel timeout");system->tick();
+        for(unsigned t=0;t<hw::kTileRows;++t)for(const auto &o:system->chip().vxm_unit().outputs_at(t)) {
+            ++outputs;for(unsigned l=0;l<8;++l)require((unsigned(o.byte_values[l][0])|(unsigned(o.byte_values[l][1])<<8))==0x3c00,"native VXM loaded numeric result");
+        }
+    }
+    require(outputs==2*hw::kTileRows && system->chip().vxm_unit().idle(),"native VXM loader completion/drain");
+}
+
 int main() try
 {
-    barrier_storage_and_activation();
+    native_vxm_load();
+    if constexpr (hw::kCommonBarrierCapacity > 0) barrier_storage_and_activation();
     ProgramLoadConfig config;
     config.bus_bytes_per_cycle = 32;
     config.route_latency_cycles = config.imem_write_ii_cycles
@@ -201,10 +233,18 @@ int main() try
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), 1,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
-    const auto mem = image_bytes(true, 9), mxm = image_bytes(false, 7);
+    const auto mem = image_bytes(true, 9);
+    MxmProgramImage nativeMxm;
+    nativeMxm.program.runs.push_back({MxmStream::Parameter,32,1,1,rtl::ParamLoadInstruction{}.encode()});
+    const auto words=encode_mxm_program_image(nativeMxm);
+    std::vector<std::uint8_t> mxm;
+    for(auto word:words) for(unsigned b=0;b<4;++b) mxm.push_back(word>>(8*b));
     stage(*system, 0x1000, mem); stage(*system, 0x2000, mxm);
     const ProgramImage a{0x1000, IcuMacroQueueKind::Mem, 0, mem.size()};
-    const ProgramImage b{0x2000, IcuMacroQueueKind::MxmLoad, 0, mxm.size()};
+    const ProgramImage b{0x2000, IcuMacroQueueKind::Mem, 0, mxm.size(),
+        IcuQueueMode::Native,ProgramStorage::NativeMxm};
+    rejects([&] { auto old=b; old.storage=ProgramStorage::Imem;
+        old.kind=IcuMacroQueueKind::MxmLoad; loader.submit({old},0); });
     rejects([&] { auto invalid = a; invalid.byte_count = 13; loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.mode = static_cast<IcuQueueMode>(3); loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.queue_index = InstructionControlUnit::kMemQueues;

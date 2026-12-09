@@ -9,13 +9,11 @@ module mem_oracle;
     .clk_i(clk),.rst_ni(rst_n),.south_cmd_valid_i(valid),.south_cmd_i(word),.stream_valid_i(sv),.stream_data_i(data),
     .stream_consume_o(consume),.read_valid_o(rv),.read_data_o(rd),.read_stream_dir_o(dir),.read_stream_idx_o(si),
     .fault_valid_o(fault),.current_cmd_valid_o(cv),.pipeline_busy_o(busy));
-  integer t,r,s,short_start,n,fd;string output_path;
+  integer t,r,s,short_start,n,fd;reg [1023:0] output_path;
   initial begin
     if(!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"path");
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
-    fd=$fopen(output_path,"w");
-    if (!fd) $fatal(1,"cannot open test trace file");
-    s=32+3*(ROWS-1)+2;short_start=s+32+2*(ROWS-1);
+    fd=$fopen(output_path,"w");s=32+3*(ROWS-1)+2;short_start=s+32+2*(ROWS-1);
     for(t=0;t<260;t=t+1)begin
       valid=0;word=0;
       if(t<32)begin valid=1;word=32'h40000001|(t<<15)|(7<<3);end

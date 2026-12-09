@@ -14,11 +14,11 @@ namespace ftlpu {
 class C2cDmaSystem {
 public:
     explicit C2cDmaSystem(
-        Ddr4Config ddr4_config = target_ddr4_config(),
+        Ddr4Config ddr4_config = {},
         std::size_t dma_fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
         SystemHardwareConfiguration hardware = {},
         ProgramLoadConfig program_load = {},
-        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::Fifo)
+        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::MemBuffered)
         : ddr4_(ddr4_config)
         , dmas_ {
             C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
@@ -30,7 +30,6 @@ public:
     {
         program_loader_.set_drain_checker([this]{return chip_.can_load_program();});
         program_loader_.set_program_reset([this]{chip_.reset_program();});
-        program_loader_.set_reload_drain_checker([this]{return chip_.program_resources_drained();});
         for (std::size_t index = 0; index < hw::kHemispheres; ++index) {
             const auto hemisphere = static_cast<Hemisphere>(index);
             chip_.attach_c2c_dma(hemisphere, dmas_[index]);

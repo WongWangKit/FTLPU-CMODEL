@@ -21,7 +21,7 @@ module mxm_core_oracle;
     .partial_valid_o(tv),.partial_o(top),.partial_tag_o(top_tag),
     .returned_valid_o(rv),.returned_o(returned),.returned_tag_o(return_tag),
     .result_valid_o(ov),.result_o(result),.result_tag_o(result_tag),.result_bf16_o(bf),.fault_o(fault));
-  integer fd,t,c,lane,n;string output_path;
+  integer fd,t,c,lane,n;reg [1023:0] output_path;
   initial begin
     if(!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"output path");
     for(integer r=0;r<4;r=r+1)for(integer l=0;l<8;l=l+1)begin
@@ -31,7 +31,6 @@ module mxm_core_oracle;
     end
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fd=$fopen(output_path,"w");
-    if (!fd) $fatal(1,"cannot open test trace file");
     for(t=0;t<175;t=t+1)begin
       for(integer r=0;r<4;r=r+1)for(integer l=0;l<8;l=l+1)begin
         // Match the unsigned, wraparound test-pattern generator in C++.

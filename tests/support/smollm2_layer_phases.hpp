@@ -19,22 +19,6 @@ struct PhaseResult {
     std::size_t cycles{0};
 };
 
-PhaseResult run_prefill_attention(
-    TspSliceSystem& system,
-    const std::vector<float>& input,
-    const std::filesystem::path& trace_path = {});
-
-PhaseResult run_decode_attention(
-    TspSliceSystem& system,
-    const std::vector<float>& input,
-    const std::filesystem::path& trace_path = {},
-    const std::filesystem::path& log_dir = {},
-    const std::vector<float>& prefill_keys = {},
-    const std::vector<float>& prefill_values = {});
-
-PhaseResult run_decode_ffn(
-    TspSliceSystem& system,
-    const std::vector<float>& input,
-    const std::filesystem::path& trace_path = {});
-
+// Old synthetic-weight phase functions are archived with their implementations.
+// New callers provide weights and quantized KV explicitly to kernels::Native.
 } // namespace ftlpu::test::smollm2_layer

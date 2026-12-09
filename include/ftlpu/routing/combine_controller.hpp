@@ -75,18 +75,22 @@ public:
     ++stats_.cycles;
     // Capture results concurrently with feeding later tiles; a current SR
     // segment advances at the end of this physical cycle and cannot be held.
-    if ((state_ == State::Feed || state_ == State::Compute) &&
-        slot_ + 1 == k_ && result_tile_ < hw::kTileRows) {
+    if ((state_ == State::Feed || state_ == State::Compute) && slot_ + 1 == k_) {
       StreamInputPort input(fabric[0], output_column, StreamDirection::East,
-                            "combine VXM result collector");
-      if (input.segment_valid(result_tile_, 0) &&
-          input.segment_valid(result_tile_, 1)) {
-        for (std::size_t p = 0; p < 2; ++p) {
-          const auto cells = input.consume_segment(result_tile_, p);
-          for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-            payload_[p][result_tile_][lane] = cells[lane].data;
+                            "combine native FP32 collector");
+      for (unsigned t=0;t<hw::kTileRows;++t) {
+        if (result_beats_[t]>=2 || !input.segment_valid(t,0) || !input.segment_valid(t,1)) continue;
+        const auto low=input.consume_segment(t,0), high=input.consume_segment(t,1);
+        for(unsigned lane=0;lane<8;++lane) {
+          const auto half=std::uint32_t(low[lane].data) | (std::uint32_t(high[lane].data)<<8);
+          result_bits_[t][lane] |= half << (16*result_beats_[t]);
+          if(result_beats_[t]==1) {
+            const auto f=descriptor_.destination.element==RoutingElement::BF16?rtl::Format::Bf16:rtl::Format::Fp16;
+            const auto value=rtl::vxmath::narrow(result_bits_[t][lane],f);
+            payload_[0][t][lane]=value; payload_[1][t][lane]=value>>8;
+          }
         }
-        ++result_tile_;
+        if(++result_beats_[t]==2)++result_tile_;
       }
     }
     switch (state_) {
@@ -218,40 +222,22 @@ public:
         ++stats_.stream_wait;
         break;
       }
-      VxmLaneAluInstruction mul;
-      mul.operation = VxmAluOpcode::Multiply;
-      mul.precision = VxmAluPrecision::Float32;
-      mul.lhs = descriptor_.source.element == RoutingElement::BF16
-                    ? VxmLaneOperand::StreamBFloat16()
-                    : VxmLaneOperand::StreamFloat16();
-      mul.rhs = VxmLaneOperand::Imm(std::bit_cast<float>(weight_));
-      mul.output_type = descriptor_.destination.element == RoutingElement::BF16
-                            ? VxmCastTarget::BFloat16
-                            : VxmCastTarget::Float16;
-      auto add = mul;
-      add.operation = VxmAluOpcode::Add;
-      add.lhs = VxmLaneOperand::Previous();
-      add.rhs = VxmLaneOperand::Acc();
-      add.accumulator_write = true;
-      add.accumulator_reset = slot_ == 0;
-      add.accumulator_emit = slot_ + 1 == k_;
-      if (slot_ + 1 == k_)
-        add.output_stream = 0;
-      vxm.issue_south(
-          0, VxmCompactInstructionCodec::encode(0, VxmChainDepth::Two, mul),
-          owner_);
-      vxm.issue_south(
-          1, VxmCompactInstructionCodec::encode(1, VxmChainDepth::Two, add),
-          owner_);
-      tile_ = result_tile_ = 0;
-      state_ = State::Feed;
-      // Config decode is one cycle. Present the first SR tile now; it is
-      // visible to the existing VXM input capture on the following cycle.
-      feed(fabric[0], input_column);
+      VxmCommand command;
+      auto &r=command.resident;
+      r.config.global.compute=rtl::Format::Fp32;
+      r.config.global.lhs=descriptor_.source.element==RoutingElement::BF16?rtl::Format::Bf16:rtl::Format::Fp16;
+      r.config.active[0]=r.config.active[1]=true;
+      r.config.words[0]=3u | (1u<<5); // Stream * scalar FP32 weight.
+      r.config.words[1]=1u | (3u<<3); // Previous + FP32 accumulator.
+      command.immediate[0]=weight_;
+      command.phase=rtl::VxmTile::Phase{slot_==0,slot_+1==k_,true,true};
+      vxm.issue_native(command,owner_);
+      tile_=result_tile_=0; result_beats_={}; result_bits_={};
+      state_=State::Feed;
       break;
     }
     case State::Feed:
-      feed(fabric[0], input_column);
+      if (vxm.expects_input(tile_)) feed(fabric[0], input_column);
       break;
     case State::Compute:
       if (slot_ + 1 != k_) {
@@ -433,6 +419,8 @@ private:
   std::vector<std::tuple<std::size_t, std::size_t, std::size_t>>
       banks_; // at most four
   std::array<Hemisphere, 2> saved_input_{}, saved_output_{};
+  std::array<unsigned,hw::kTileRows> result_beats_{};
+  std::array<std::array<std::uint32_t,8>,hw::kTileRows> result_bits_{};
   std::array<std::array<StreamPayloadTileSegment, hw::kTileRows>, 2>
       payload_{}; // 64 bytes
 };

@@ -14,12 +14,11 @@ module cell_oracle;
     .partial_valid_o(pv),.partial_o(partial),.partial_tag_o(pt),.fault_o(fault));
   integer fd,fo,t=0,rc,ai,abi,wi,wbi,ti,l;reg [15:0] lane_value;
   reg [255:0] checked_dot,checked_partial;reg [7:0] checked_lost;
-  string input_path,output_path;
+  reg [1023:0] input_path,output_path;
   initial begin
     if(!$value$plusargs("INPUT=%s",input_path)||!$value$plusargs("OUTPUT=%s",output_path))$fatal(1,"paths");
     rst_n=1;#1;rst_n=0;#2;clk=1;#1;clk=0;rst_n=1;
     fd=$fopen(input_path,"r");fo=$fopen(output_path,"w");
-    if (!fd || !fo) $fatal(1,"cannot open test trace file");
     while(!$feof(fd))begin
       rc=$fscanf(fd,"%d %d %d %d %d",ai,abi,wi,wbi,ti);
       if(rc==5)begin

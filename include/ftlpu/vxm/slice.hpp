@@ -1,650 +1,300 @@
 #pragma once
-
 #include "ftlpu/core/hemisphere.hpp"
-#include "ftlpu/core/hardware_params.hpp"
+#include "ftlpu/core/stream_port.hpp"
+#include "ftlpu/vxm/compact_instruction.hpp"
 #include "ftlpu/vxm/input_buffer.hpp"
+#include "ftlpu/vxm/program.hpp"
+#include "ftlpu/vxm/route_lane.hpp"
 #include "ftlpu/vxm/route_topk.hpp"
 #include "ftlpu/vxm/route_weights.hpp"
-#include "ftlpu/vxm/superlane.hpp"
-
-#include <array>
-#include <cstddef>
-#include <deque>
-#include <optional>
 #include <ostream>
-#include <stdexcept>
-#include <vector>
 
 namespace ftlpu {
-
+// Whole-chip adapter: one native RTL tile and resident controller per SL.
+// Configuration travels north one SL per edge. SR bytes retain their fixed
+// positions. FP32 uses two beats on the SAME stream pair.
 class VxmSlice {
 public:
-    static constexpr std::size_t kTileCount = hw::kTileRows;
-    static constexpr std::size_t kRows = hw::kTileRows * hw::kLanesPerTile;
-    // Eight Slice instruction channels feed eight shared control queues.
-    // Superlane-local decode mirrors logical Ci onto physical C(i+8).
-    static constexpr std::size_t kAluQueues =
-        VxmSuperlaneInstructionControl::kStageCount;
-
-    using Superlane = VxmSuperlane;
-    using CompactInstruction = VxmCompactInstruction;
-    using StreamMatrix = Superlane::StreamMatrix;
-    using InstructionSlot = std::optional<CompactInstruction>;
-    using OutputSlot = std::optional<Superlane::Output>;
-    using RequiredStreams = std::array<bool, hw::kStreams>;
-    using InputBuffer = VxmInputBuffer;
-
-    void reset()
-    {
-        control_owner_=0;
-        topk_ = {};
-        route_weights_ = {};
-        for (auto& queue : instruction_queues_) {
-            queue.clear();
+  static constexpr std::size_t kTileCount = hw::kTileRows,
+                               kRows = hw::kPhysicalVectorBytes, kAluQueues = 8;
+  static_assert(hw::kLanesPerTile == 8,
+                "native VXM requires eight lanes per SL");
+  using InputBuffer = VxmInputBuffer;
+  using StreamMatrix = InputBuffer::StreamMatrix;
+  using RequiredStreams = std::array<bool, hw::kStreams>;
+  struct Output {
+    std::size_t stream{}, byte_count{};
+    std::array<std::array<std::uint8_t, 4>, 8> byte_values{};
+  };
+  VxmSlice() { reset(); }
+  void reset() {
+    for (auto &t : tiles_)
+      t.reset();
+    for (auto &c : controllers_)
+      c.reset();
+    controls_ = {};
+    launched_ = {};
+    finished_.fill(true);
+    input_ = {};
+    outputs_ = {};
+    required_ = {};
+    buffers_ = {};
+    route_lanes_ = {};
+    input_sources_.fill(Hemisphere::East);
+    output_destinations_.fill(Hemisphere::East);
+    owner_ = cycle_ = command_cycle_ = 0;
+    active_ = false;
+    topk_ = {};
+    weights_ = {};
+  }
+  bool idle() const {
+    if (active_ || topk_.active() || !weights_.idle())
+      return false;
+    for (unsigned t = 0; t < kTileCount; ++t)
+      if (!tiles_[t].idle() || !buffers_[t].empty())
+        return false;
+    return true;
+  }
+  bool command_ready() const { return !owner_ && idle(); }
+  void issue_native(const VxmCommand &c, std::uint64_t owner = 0) {
+    if (owner_ != owner || !idle())
+      throw std::logic_error("native VXM command port busy/owned");
+    validate_vxm_command(c);
+    command_ = c;
+    active_ = true;
+    command_cycle_ = cycle_;
+    finished_.fill(false);
+    launched_ = {};
+  }
+  void issue_south(std::size_t, VxmCompactInstruction, std::uint64_t = 0) {
+    throw std::invalid_argument("legacy VXM compact execution retired; use "
+                                "VxmProgram/native configuration");
+  }
+  void configure_native_lut(unsigned bank, unsigned row, std::uint64_t word,
+                            std::uint16_t minimum = 0,
+                            std::uint16_t width = 0x3c00) {
+    if (!idle() || owner_)
+      throw std::logic_error("VXM LUT write while owned/active");
+    for (auto &t : tiles_)
+      t.configure_lut(bank, row, word, minimum, width);
+  }
+  void configure_special_lut(VxmSpecialAluOpcode, VxmLutConfig,
+                             const std::vector<VxmLutEntry> &) {
+    throw std::invalid_argument(
+        "legacy FP16 k/b LUT retired; load native 64-row packed LUTs");
+  }
+  const rtl::VxmTile &native_tile(std::size_t t) const { return tiles_.at(t); }
+  bool acquire_control(std::uint64_t owner) {
+    if (!owner || owner_ || !idle())
+      return false;
+    owner_ = owner;
+    return true;
+  }
+  void release_control(std::uint64_t owner) {
+    if (owner != owner_ || !idle())
+      throw std::logic_error("release active VXM");
+    owner_ = 0;
+  }
+  VxmRouteWeightArithmetic &route_weights(std::uint64_t owner) {
+    if (!owner || owner != owner_)
+      throw std::logic_error("route weight ownership");
+    return weights_;
+  }
+  bool topk_available() const { return !owner_ && idle(); }
+  void begin_topk(const RoutingDescriptor &d, std::uint64_t generation,
+                  std::uint32_t completion) {
+    if (!topk_available())
+      throw std::logic_error("VXM Top-K busy");
+    topk_.begin(d, generation, completion);
+  }
+  void begin_topk(VxmTopKInstruction i) {
+    if (!topk_available())
+      throw std::logic_error("VXM Top-K busy");
+    topk_.begin(i);
+  }
+  VxmRouteTopK &topk() { return topk_; }
+  const VxmRouteTopK &topk() const { return topk_; }
+  void configure_input_group_source(std::size_t g, Hemisphere h) {
+    input_sources_.at(g) = h;
+  }
+  Hemisphere input_group_source(std::size_t g) const {
+    return topk_.active() ? topk_.group_source(g) : input_sources_.at(g);
+  }
+  void configure_output_block_destination(std::size_t b, Hemisphere h) {
+    output_destinations_.at(b) = h;
+  }
+  Hemisphere output_block_destination(std::size_t b) const {
+    return output_destinations_.at(b);
+  }
+  Hemisphere output_stream_destination(std::size_t s) const {
+    return output_block_destination(s / 2);
+  }
+  InputBuffer &input_buffer(std::size_t t) { return buffers_.at(t); }
+  const InputBuffer &input_buffer(std::size_t t) const {
+    return buffers_.at(t);
+  }
+  void configure_input_buffer(std::size_t t, std::size_t n) {
+    buffers_.at(t).configure(n);
+  }
+  void capture_stream_group(std::size_t t, std::size_t g,
+                            const InputBuffer::GroupVector &v) {
+    buffers_.at(t).capture_group(g, v);
+  }
+  void set_stream_inputs(std::size_t t, const StreamMatrix &s) {
+    buffers_.at(t).load_complete(s);
+  }
+  const auto &outputs_at(std::size_t t) const { return outputs_.at(t); }
+  const auto &required_streams_at(std::size_t t) const {
+    return required_.at(t);
+  }
+  std::size_t cycle() const { return cycle_; }
+  bool expects_input(std::size_t t) const {
+    const auto r = tiles_.at(t).required_streams();
+    return std::ranges::any_of(r, [](bool b) { return b; });
+  }
+  void prepare_cycle() {
+    for (unsigned t = 0; t < kTileCount; ++t) {
+      required_[t].reset();
+      if (topk_.active()) {
+        if (topk_.wants_input(t)) {
+          required_[t].emplace();
+          for (unsigned s = 0; s < 32; ++s)
+            (*required_[t])[s] = true;
         }
-        for (auto& alu_rows : instruction_rows_) {
-            for (auto& slot : alu_rows) {
-                slot.reset();
+      } else {
+        const auto r = tiles_[t].required_streams();
+        if (std::ranges::any_of(r, [](bool b) { return b; })) {
+          required_[t].emplace();
+          std::copy(r.begin(), r.end(), required_[t]->begin());
+        }
+      }
+    }
+  }
+  void read_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
+                    std::size_t column, StreamDirection direction) {
+    for (unsigned t = 0; t < kTileCount; ++t)
+      for (unsigned s = 0; s < 32; ++s) {
+        StreamInputPort port(
+            fabric[hemisphere_index(input_group_source(s / 2))], column,
+            direction, "native VXM input");
+        if (!port.segment_valid(t, s))
+          continue;
+        const auto cells = port.peek_segment(t, s);
+        for (unsigned l = 0; l < 8; ++l)
+          input_[t].stream[s][l] = cells[l].data;
+      }
+  }
+  void
+  consume_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
+                  std::size_t column, StreamDirection direction) {
+    if (topk_was_active_)
+      return;
+    for (unsigned t = 0; t < kTileCount; ++t)
+      for (unsigned s = 0; s < 32; ++s)
+        if (tiles_[t].output().consume[s]) {
+          StreamInputPort port(
+              fabric[hemisphere_index(input_group_source(s / 2))], column,
+              direction, "native VXM input");
+          port.consume_segment(t, s);
+        }
+  }
+  void tick(std::ostream *os = nullptr,
+            std::optional<std::size_t> log_tile = {}) {
+    for (auto &v : outputs_)
+      v.clear();
+    topk_was_active_ = topk_.active();
+    if (topk_was_active_) {
+      for (unsigned t = 0; t < kTileCount; ++t)
+        topk_.tick_tile(t, buffers_[t], [&](unsigned l) -> VxmRouteLane & {
+          return route_lanes_[t][l];
+        });
+      for (unsigned t = 0; t < kTileCount; ++t)
+        if (auto rank = topk_.stream_rank(t)) {
+          Output indices{VxmTopKInstruction::index_stream, 4},
+              values{VxmTopKInstruction::value_stream, 4};
+          for (unsigned l = 0; l < 8; ++l) {
+            auto r = topk_.result(t * 8 + l, *rank);
+            for (unsigned b = 0; b < 4; ++b) {
+              indices.byte_values[l][b] = r.expert >> (8 * b);
+              values.byte_values[l][b] = r.bits >> (8 * b);
             }
+          }
+          outputs_[t] = {indices, values};
         }
-        for (auto& superlane : superlanes_) {
-            superlane.reset();
+      topk_.tick_stream_output();
+      ++cycle_;
+      return;
+    }
+    if (!weights_.idle())
+      weights_.tick(tiles_[0].lane_luts(0));
+    for (unsigned t = 0; t < kTileCount; ++t) {
+      auto in = std::move(input_[t]);
+      input_[t] = {};
+      const auto pre = tiles_[t].output();
+      const bool load_ready = tiles_[t].idle();
+      if (buffers_[t].ready()) {
+        const auto &b = buffers_[t].bundle();
+        for (unsigned s = 0; s < 32; ++s)
+          for (unsigned l = 0; l < 8; ++l)
+            in.stream[s][l] = b[l][s];
+        buffers_[t].release_after_issue();
+      }
+      in.configure = load_ready ? controls_[t].load : std::nullopt;
+      in.execute = controls_[t].execute && pre.execute_ready;
+      in.phase = command_.phase.value_or(controls_[t].phase);
+      in.immediate = command_.immediate;
+      const bool phase_done =
+          command_.phase && !command_.phase->last && launched_[t] && load_ready;
+      const auto next = controllers_[t].tick(
+          active_ && cycle_ == command_cycle_ + t
+              ? std::optional(command_.resident)
+              : std::nullopt,
+          load_ready, pre.execute_ready, pre.done || phase_done);
+      if (in.execute)
+        launched_[t] = true;
+      const auto &out = tiles_[t].tick(in);
+      controls_[t] = next;
+      if (next.fault || out.fault)
+        throw std::logic_error("native VXM tile/controller fault");
+      if (next.done)
+        finished_[t] = true;
+      for (unsigned s = 0; s < 16; s += 2)
+        if (out.valid[s] && out.valid[s + 1]) {
+          Output o{s, 2};
+          for (unsigned l = 0; l < 8; ++l) {
+            o.byte_values[l][0] = out.bytes[s][l];
+            o.byte_values[l][1] = out.bytes[s + 1][l];
+          }
+          outputs_[t].push_back(o);
         }
-        for (auto& buffer : input_buffers_) {
-            buffer.reset();
-        }
-        for (auto& output : output_slots_) {
-            output.reset();
-        }
-        for (auto& outputs : output_slots_multi_) {
-            outputs.clear();
-        }
-        for (auto& required : required_streams_) {
-            required.reset();
-        }
-        input_group_sources_.fill(Hemisphere::East);
-        output_block_destinations_.fill(Hemisphere::East);
-        cycle_ = 0;
-        prepared_ = false;
+      if (os && (!log_tile || *log_tile == t) &&
+          (in.configure || in.execute || out.done))
+        *os << "native VXM cycle=" << cycle_ << " SL=" << t
+            << " load=" << bool(in.configure) << " execute=" << in.execute
+            << " done=" << out.done << '\n';
     }
-
-    // Epoch release must wait for queued configs, lane pipelines, and any
-    // captured input bundle, including data that has not launched yet.
-    bool idle() const
-    {
-        if (topk_.active() || !route_weights_.idle()) return false;
-        for (const auto& queue : instruction_queues_)
-            if (!queue.empty()) return false;
-        for (const auto& rows : instruction_rows_)
-            for (const auto& slot : rows)
-                if (slot) return false;
-        for (std::size_t tile = 0; tile < kTileCount; ++tile)
-            if (!input_buffers_[tile].empty() || !superlanes_[tile].idle())
-                return false;
-        return true;
-    }
-
-    void issue_south(
-        std::size_t alu, CompactInstruction instruction, std::uint64_t owner=0)
-    {
-        if(topk_.active() || control_owner_!=owner)throw std::logic_error("VXM command port owned by another producer");
-        check_alu(alu);
-        instruction_queues_[alu].push_back(instruction);
-    }
-    bool acquire_control(std::uint64_t owner) {
-        if(!owner || control_owner_ || !idle())return false;
-        control_owner_=owner;return true;
-    }
-    void release_control(std::uint64_t owner) {
-        if(owner!=control_owner_ || !idle())throw std::logic_error("release active VXM command port");
-        control_owner_=0;
-    }
-
-    VxmRouteWeightArithmetic& route_weights(std::uint64_t owner)
-    {
-        if (!owner || owner != control_owner_)
-            throw std::logic_error("VXM route weights require control ownership");
-        return route_weights_;
-    }
-
-    bool topk_available() const { return !control_owner_ && idle(); }
-
-    void begin_topk(const RoutingDescriptor& descriptor, std::uint64_t generation,
-                    std::uint32_t completion)
-    {
-        require_topk_available();
-        topk_.begin(descriptor, generation, completion);
-    }
-
-    void begin_topk(VxmTopKInstruction instruction)
-    {
-        require_topk_available();
-        topk_.begin(instruction);
-    }
-
-    VxmRouteTopK& topk() { return topk_; }
-    const VxmRouteTopK& topk() const { return topk_; }
-
-    void set_chain_depth(VxmChainDepth depth)
-    {
-        for (auto& superlane : superlanes_) {
-            superlane.set_chain_depth(depth);
-        }
-    }
-
-    void set_chain_depth(std::size_t tile, VxmChainDepth depth)
-    {
-        check_tile(tile);
-        superlanes_[tile].set_chain_depth(depth);
-    }
-
-    void request_chain_depth_transition(
-        std::size_t tile, VxmChainDepth depth,
-        bool feedback_required = true)
-    {
-        check_tile(tile);
-        superlanes_[tile].request_chain_depth_transition(
-            depth, feedback_required);
-    }
-
-    void configure_special_lut(VxmSpecialAluOpcode opcode, VxmLutConfig config,
-                               const std::vector<VxmLutEntry>& entries)
-    {
-        for (auto& superlane : superlanes_) {
-            superlane.configure_special_lut(opcode, config, entries);
-        }
-    }
-
-    void set_stream_inputs(std::size_t tile, const StreamMatrix& streams)
-    {
-        check_tile(tile);
-        input_buffers_[tile].load_complete(streams);
-    }
-
-    void configure_input_buffer(
-        std::size_t tile,
-        std::size_t expected_group_count)
-    {
-        check_tile(tile);
-        input_buffers_[tile].configure(
-            expected_group_count);
-    }
-
-    void capture_stream_group(
-        std::size_t tile,
-        std::size_t group,
-        const InputBuffer::GroupVector& values)
-    {
-        check_tile(tile);
-        input_buffers_[tile].capture_group(group, values);
-    }
-
-    // Compiler-visible fixed mux configuration. The logical group position
-    // inside every lane remains fixed; this bit selects which hemisphere's
-    // same-numbered SR group drives that position.
-    void configure_input_group_source(
-        std::size_t group,
-        Hemisphere source)
-    {
-        if (group >= VxmLane::kStreamGroupCount) {
-            throw std::out_of_range(
-                "VXM input group source is outside the fixed group set");
-        }
-        input_group_sources_[group] = source;
-    }
-
-    Hemisphere input_group_source(std::size_t group) const
-    {
-        if (group >= VxmLane::kStreamGroupCount) {
-            throw std::out_of_range(
-                "VXM input group source is outside the fixed group set");
-        }
-        return topk_.active() ? topk_.group_source(group) : input_group_sources_[group];
-    }
-
-    void configure_output_block_destination(
-        std::size_t block,
-        Hemisphere destination)
-    {
-        if (block >= VxmLane::kBlockCount) {
-            throw std::out_of_range(
-                "VXM output block destination is outside the fixed block set");
-        }
-        output_block_destinations_[block] = destination;
-    }
-
-    Hemisphere output_block_destination(std::size_t block) const
-    {
-        if (block >= VxmLane::kBlockCount) {
-            throw std::out_of_range(
-                "VXM output block destination is outside the fixed block set");
-        }
-        return output_block_destinations_[block];
-    }
-
-    Hemisphere output_stream_destination(std::size_t stream) const
-    {
-        return output_block_destination(
-            stream / VxmLane::kStreamGroupBytes);
-    }
-
-    InputBuffer& input_buffer(std::size_t tile)
-    {
-        check_tile(tile);
-        return input_buffers_[tile];
-    }
-
-    const InputBuffer& input_buffer(std::size_t tile) const
-    {
-        check_tile(tile);
-        return input_buffers_[tile];
-    }
-
-    void tick(std::ostream* os = nullptr, std::optional<std::size_t> log_tile = std::nullopt)
-    {
-        if (log_tile.has_value()) {
-            check_tile(*log_tile);
-        }
-        prepare_cycle();
-        if (os != nullptr) {
-            *os << "vxm_slice cycle " << cycle_ << '\n';
-            log_status(*os, log_tile);
-        }
-
-        if (topk_.active()) {
-            clear_outputs();
-            for (std::size_t tile = 0; tile < kTileCount; ++tile)
-                topk_.tick_tile(tile, input_buffers_[tile], [&](std::size_t lane) -> VxmLane& {
-                    return superlanes_[tile].lane(lane);
-                });
-            emit_topk_outputs();
-            prepared_ = false;
-            ++cycle_;
-            return;
-        }
-        if (!route_weights_.idle())
-            route_weights_.tick(superlanes_[0].special_alu());
-        execute_instructions(os, log_tile);
-        tick_superlanes(os, log_tile);
-        advance_instructions();
-        prepared_ = false;
-        ++cycle_;
-    }
-
-    void prepare_cycle()
-    {
-        if (prepared_) {
-            return;
-        }
-        if (topk_.active()) {
-            for (std::size_t tile = 0; tile < kTileCount; ++tile) {
-                required_streams_[tile].reset();
-                if (topk_.wants_input(tile)) {
-                    required_streams_[tile].emplace();
-                    for (std::size_t stream = 0; stream < RouteVxmSelectSchedule::streams; ++stream)
-                        (*required_streams_[tile])[stream] = true;
-                }
-            }
-        } else {
-            dispatch_instruction_queues();
-            refresh_required_streams();
-        }
-        prepared_ = true;
-    }
-
-    std::size_t cycle() const
-    {
-        return cycle_;
-    }
-
-    const InstructionSlot& instruction_at(std::size_t alu, std::size_t tile) const
-    {
-        check_alu(alu);
-        check_tile(tile);
-        return instruction_rows_[alu][tile];
-    }
-
-    const OutputSlot& output_at(std::size_t tile) const
-    {
-        check_tile(tile);
-        return output_slots_[tile];
-    }
-
-    const std::vector<Superlane::Output>& outputs_at(std::size_t tile) const
-    {
-        check_tile(tile);
-        return output_slots_multi_[tile];
-    }
-
-    const std::optional<RequiredStreams>& required_streams_at(std::size_t tile) const
-    {
-        check_tile(tile);
-        return required_streams_[tile];
-    }
-
-    const Superlane& superlane(std::size_t tile) const
-    {
-        check_tile(tile);
-        return superlanes_[tile];
-    }
-
-    Superlane& superlane(std::size_t tile)
-    {
-        check_tile(tile);
-        return superlanes_[tile];
-    }
+    if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
+        std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
+      active_ = false;
+    ++cycle_;
+  }
 
 private:
-    void clear_outputs()
-    {
-        for (auto& slot : output_slots_) slot.reset();
-        for (auto& outputs : output_slots_multi_) outputs.clear();
-    }
-
-    void require_topk_available()
-    {
-        if (!topk_available())
-            throw std::logic_error("VXM Top-K requires drained VXM resources");
-        clear_outputs();
-    }
-
-    void emit_topk_outputs()
-    {
-        for (std::size_t tile = 0; tile < kTileCount; ++tile) {
-            const auto rank = topk_.stream_rank(tile);
-            if (!rank) continue;
-            Superlane::Output indices{}, values{};
-            indices.stream = VxmTopKInstruction::index_stream;
-            values.stream = VxmTopKInstruction::value_stream;
-            indices.byte_count = values.byte_count = 4;
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto result = topk_.result(tile * hw::kLanesPerTile + lane, *rank);
-                for (std::size_t byte = 0; byte < 4; ++byte) {
-                    indices.byte_values[lane][byte] = static_cast<std::uint8_t>(result.expert >> (8 * byte));
-                    values.byte_values[lane][byte] = static_cast<std::uint8_t>(result.bits >> (8 * byte));
-                }
-            }
-            output_slots_[tile] = indices;
-            output_slots_multi_[tile].push_back(indices);
-            output_slots_multi_[tile].push_back(values);
-        }
-        topk_.tick_stream_output();
-    }
-
-    static void check_tile(std::size_t tile)
-    {
-        if (tile >= kTileCount) {
-            throw std::out_of_range("VXM slice tile is outside the 20-row slice");
-        }
-    }
-
-    static void check_alu(std::size_t alu)
-    {
-        if (alu >= kAluQueues) {
-            throw std::out_of_range(
-                "VXM shared ALU control queue is outside 0..7");
-        }
-    }
-
-    void dispatch_instruction_queues()
-    {
-        for (std::size_t alu = 0; alu < kAluQueues; ++alu) {
-            if (instruction_rows_[alu][0].has_value() || instruction_queues_[alu].empty()) {
-                continue;
-            }
-            instruction_rows_[alu][0] = instruction_queues_[alu].front();
-            instruction_queues_[alu].pop_front();
-        }
-    }
-
-    void log_status(std::ostream& os, std::optional<std::size_t> log_tile) const
-    {
-        std::size_t queued = 0;
-        for (const auto& queue : instruction_queues_) {
-            queued += queue.size();
-        }
-
-        std::size_t active = 0;
-        for (const auto& alu_rows : instruction_rows_) {
-            for (const auto& slot : alu_rows) {
-                if (slot.has_value()) {
-                    ++active;
-                }
-            }
-        }
-
-        std::size_t inputs = 0;
-        for (const auto& buffer : input_buffers_) {
-            if (!buffer.empty()) {
-                ++inputs;
-            }
-        }
-
-        os << "  status:";
-        if (log_tile.has_value()) {
-            os << " log_tile=" << *log_tile;
-        }
-        os
-           << " queued=" << queued
-           << " active_instr=" << active
-           << " input_tiles=" << inputs << '\n';
-    }
-
-    void execute_instructions(std::ostream* os, std::optional<std::size_t> log_tile)
-    {
-        bool any = false;
-        bool any_logged = false;
-        for (std::size_t tile = 0; tile < kTileCount; ++tile) {
-            for (std::size_t alu = 0; alu < kAluQueues; ++alu) {
-                const auto& instruction = instruction_rows_[alu][tile];
-                if (!instruction.has_value()) {
-                    continue;
-                }
-
-                any = true;
-                superlanes_[tile].enqueue_compact_instruction(
-                    alu, *instruction);
-                if (os != nullptr && (!log_tile.has_value() || tile == *log_tile)) {
-                    any_logged = true;
-                    const auto decoded =
-                        VxmCompactInstructionCodec::decode(
-                            alu, *instruction);
-                    *os << "  tile " << tile
-                        << " alu" << alu
-                        << " " << VxmLane::operation_name(
-                            decoded.instruction.operation)
-                        << '\n';
-                }
-            }
-        }
-
-        if ((!any || (log_tile.has_value() && !any_logged)) && os != nullptr) {
-            *os << "  control idle\n";
-        }
-    }
-
-    void tick_superlanes(std::ostream* os, std::optional<std::size_t> log_tile)
-    {
-        for (std::size_t tile = 0; tile < kTileCount; ++tile) {
-            output_slots_[tile].reset();
-            output_slots_multi_[tile].clear();
-
-            auto stream_consumers =
-                std::array<bool, kAluQueues>{};
-            bool will_consume_bundle = false;
-            for (std::size_t alu = 0; alu < kAluQueues; ++alu) {
-                if (!superlanes_[tile]
-                         .configuration_will_issue(alu)) {
-                    continue;
-                }
-                const auto instruction =
-                    superlanes_[tile].next_instruction(alu);
-                if (!instruction
-                    || !instruction_uses_stream(*instruction)) {
-                    continue;
-                }
-                stream_consumers[alu] = true;
-                will_consume_bundle = true;
-            }
-
-            auto supplied_bundle = false;
-            if (will_consume_bundle
-                && !input_buffers_[tile].ready()) {
-                throw std::logic_error(
-                    "VXM compiler/static-schedule error: input Bundle is not ready on its scheduled issue cycle at tile "
-                    + std::to_string(tile));
-            }
-            if (will_consume_bundle) {
-                superlanes_[tile].set_stream_inputs(
-                    input_buffers_[tile].bundle());
-                supplied_bundle = true;
-                if (os != nullptr && (!log_tile.has_value() || tile == *log_tile)) {
-                    *os << "  tile " << tile
-                        << " input Bundle groups="
-                        << input_buffers_[tile].fill_count()
-                        << '\n';
-                }
-            }
-
-            const auto executed = superlanes_[tile].tick();
-            if (supplied_bundle) {
-                for (std::size_t alu = 0;
-                     alu < kAluQueues;
-                     ++alu) {
-                    if (!stream_consumers[alu]) {
-                        continue;
-                    }
-                    const auto consumed =
-                        executed[alu]
-                        || executed[
-                            alu
-                            + VxmSuperlaneInstructionControl::
-                                kMirroredStageOffset];
-                    if (!consumed) {
-                        throw std::logic_error(
-                            "VXM compiler/static-schedule error: a scheduled stream consumer did not execute");
-                    }
-                }
-                // The execution mask is an assertion of the compiler's
-                // schedule, not a ready/valid handshake or backpressure path.
-                input_buffers_[tile].release_after_issue();
-            }
-            output_slots_multi_[tile] = superlanes_[tile].outputs();
-            if (!output_slots_multi_[tile].empty()) {
-                output_slots_[tile] = output_slots_multi_[tile].front();
-                if (os != nullptr && (!log_tile.has_value() || tile == *log_tile)) {
-                    for (const auto& output : output_slots_multi_[tile]) {
-                        *os << "  tile " << tile << " output s" << output.stream;
-                        for (const auto value : output.values) {
-                            *os << ' ' << static_cast<int>(value);
-                        }
-                        *os << '\n';
-                    }
-                }
-            }
-        }
-    }
-
-    void advance_instructions()
-    {
-        for (auto& alu_rows : instruction_rows_) {
-            for (std::size_t tile = kTileCount - 1; tile > 0; --tile) {
-                alu_rows[tile] = alu_rows[tile - 1];
-            }
-            alu_rows[0].reset();
-        }
-    }
-
-    void mark_operand_streams(RequiredStreams& required,
-                              const VxmLaneOperand& operand,
-                              std::size_t alu, bool rhs_port) const
-    {
-        if (operand.kind != VxmLaneOperandKind::StreamFloat16
-            && operand.kind != VxmLaneOperandKind::StreamBFloat16
-            && operand.kind != VxmLaneOperandKind::StreamFloat32) {
-            return;
-        }
-
-        // RequiredStreams describes the fixed logical 32-byte VXM input
-        // bundle.  The separately configured group source selects which MEM
-        // hemisphere supplies that same-numbered westbound SR group.
-        const auto base = VxmLane::fixed_input_base_for_stage(alu, rhs_port, operand.kind);
-        for (std::size_t byte = 0; byte < VxmLane::stream_operand_bytes(operand.kind); ++byte) {
-            required[base + byte] = true;
-        }
-    }
-
-    static bool operand_uses_stream(const VxmLaneOperand& operand)
-    {
-        return operand.kind == VxmLaneOperandKind::StreamFloat16
-            || operand.kind == VxmLaneOperandKind::StreamBFloat16
-            || operand.kind == VxmLaneOperandKind::StreamFloat32;
-    }
-
-    static bool instruction_uses_stream(
-        const VxmLaneAluInstruction& instruction)
-    {
-        return operand_uses_stream(instruction.lhs) || operand_uses_stream(instruction.rhs);
-    }
-
-    void refresh_required_streams()
-    {
-        for (auto& required : required_streams_) {
-            required.reset();
-        }
-
-        for (std::size_t tile = 0; tile < kTileCount; ++tile) {
-            auto required = RequiredStreams {};
-            bool any = false;
-            for (std::size_t alu = 0; alu < kAluQueues; ++alu) {
-                // A held Current Config takes precedence over a new packet
-                // merely passing this tile toward the shared Superlane queue.
-                auto instruction = superlanes_[tile].next_instruction(alu);
-                if (!instruction && instruction_rows_[alu][tile]) {
-                    instruction =
-                        VxmCompactInstructionCodec::decode(
-                            alu, *instruction_rows_[alu][tile])
-                            .instruction;
-                }
-                if (!instruction.has_value() || !instruction_uses_stream(*instruction)) {
-                    continue;
-                }
-                mark_operand_streams(required, instruction->lhs, alu, false);
-                mark_operand_streams(required, instruction->rhs, alu, true);
-                const auto mirrored =
-                    alu + VxmSuperlaneInstructionControl::kMirroredStageOffset;
-                mark_operand_streams(
-                    required, instruction->lhs, mirrored, false);
-                mark_operand_streams(
-                    required, instruction->rhs, mirrored, true);
-                any = true;
-            }
-            if (any) {
-                required_streams_[tile] = required;
-            }
-        }
-    }
-
-    std::array<std::deque<CompactInstruction>, kAluQueues>
-        instruction_queues_{};
-    std::array<std::array<InstructionSlot, kTileCount>, kAluQueues> instruction_rows_{};
-    // A complete Slice contains kTileCount configured Superlanes and every Lane owns real
-    // internal ALU pipeline state. Keep the fixed architectural count while
-    // placing the large C-model objects on the host heap instead of its stack.
-    std::vector<Superlane> superlanes_{kTileCount};
-    std::array<InputBuffer, kTileCount> input_buffers_{};
-    std::array<OutputSlot, kTileCount> output_slots_{};
-    std::array<std::vector<Superlane::Output>, kTileCount> output_slots_multi_{};
-    VxmRouteTopK topk_{};
-    VxmRouteWeightArithmetic route_weights_{};
-    std::array<std::optional<RequiredStreams>, kTileCount> required_streams_{};
-    std::array<Hemisphere, VxmLane::kStreamGroupCount>
-        input_group_sources_{};
-    std::array<Hemisphere, VxmLane::kBlockCount>
-        output_block_destinations_{};
-    std::size_t cycle_{0};
-    bool prepared_{false};
-    std::uint64_t control_owner_{};
+  std::array<rtl::VxmTile, kTileCount> tiles_;
+  std::array<rtl::VxmController, kTileCount> controllers_;
+  std::array<rtl::VxmController::Output, kTileCount> controls_{};
+  std::array<rtl::VxmTile::Input, kTileCount> input_{};
+  std::array<std::vector<Output>, kTileCount> outputs_{};
+  std::array<std::optional<RequiredStreams>, kTileCount> required_{};
+  std::array<InputBuffer, kTileCount> buffers_{};
+  std::array<std::array<VxmRouteLane, 8>, kTileCount> route_lanes_{};
+  std::array<bool, kTileCount> launched_{}, finished_{};
+  std::array<Hemisphere, 16> input_sources_{};
+  std::array<Hemisphere, 8> output_destinations_{};
+  VxmRouteTopK topk_;
+  VxmRouteWeightArithmetic weights_;
+  VxmCommand command_;
+  std::uint64_t owner_{}, cycle_{}, command_cycle_{};
+  bool active_{}, topk_was_active_{};
 };
-
 } // namespace ftlpu
