@@ -1,5 +1,7 @@
 # Documentation layout
 
+- [FU 指令前端与编译器迁移](fu_instruction_frontends.zh-CN.md) covers MXM/MEM macro issue, SXM/VXM native issue and retired binary formats.
+
 - [CModel integration and compiler migration report](main-integration.zh-CN.md) covers the upstream file inventory, module header paths, downstream ABI changes and local regression results.
 - [Team merge-audit commands](github-merge-audit-commands.md): check current implementation
   ownership and real integration, then inspect recent commits for unintended restoration of older behavior.

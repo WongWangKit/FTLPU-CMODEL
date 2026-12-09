@@ -503,9 +503,10 @@ encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
   if (ds.size() > RoutingConfig::descriptor_depth)
     throw std::invalid_argument("routing descriptor capacity");
   const bool native_vxm = std::ranges::any_of(ds, [](const auto &d) { return d.opcode==RoutingOpcode::ExpertTemplate && d.expert_template.vxm_program.has_value(); });
-  const bool native_mxm = native_vxm || std::ranges::any_of(ds, [](const auto &d) {
+  const bool packed_mxm = std::ranges::any_of(ds, [](const auto &d) {
     return d.opcode == RoutingOpcode::ExpertTemplate && !d.expert_template.mxm_programs.empty();
   });
+  const bool native_mxm = packed_mxm || native_vxm;
   const bool retimed = native_mxm || std::ranges::any_of(ds, [](const auto &d) {
     return d.opcode == RoutingOpcode::ExpertTemplate &&
            d.expert_template.gate_hit_cycle_advance;
@@ -515,7 +516,7 @@ encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
            (d.opcode == RoutingOpcode::ExpertTemplate &&
             d.expert_template.vxm_output_east_mask);
   });
-  std::vector<std::uint32_t> w{native_vxm ? 0x35554352u : native_mxm ? 0x34554352u : retimed ? 0x33554352u : extended ? 0x32554352u : 0x31554352u,
+  std::vector<std::uint32_t> w{packed_mxm ? 0x36554352u : native_vxm ? 0x35554352u : native_mxm ? 0x34554352u : retimed ? 0x33554352u : extended ? 0x32554352u : 0x31554352u,
                                static_cast<std::uint32_t>(ds.size())};
   for (const auto &d : ds) {
     w.push_back(static_cast<std::uint32_t>(d.opcode));
@@ -587,17 +588,12 @@ encode_routing_descriptors(const std::vector<RoutingDescriptor> &ds) {
       if (native_mxm) {
         w.push_back(static_cast<std::uint32_t>(t.mxm_programs.size()));
         for (const auto &p : t.mxm_programs) {
-          validate_mxm_program(p);
-          w.insert(w.end(), {p.unit, p.result_stream, p.weight_q_stream});
-          w.insert(w.end(), p.parameter_streams.begin(), p.parameter_streams.end());
-          w.push_back(static_cast<std::uint32_t>(p.runs.size()));
-          for (const auto &r : p.runs)
-            w.insert(w.end(), {static_cast<std::uint32_t>(r.stream), r.start, r.count,
-              r.interval, r.word, static_cast<std::uint32_t>(r.address_step),
-              (r.per_token ? 1u : 0u) | (r.task_weight_buffer ? 2u : 0u)});
+          const auto words=encode_mxm_program_image({p,1,false});
+          w.push_back(static_cast<std::uint32_t>(words.size()));
+          w.insert(w.end(),words.begin(),words.end());
         }
       }
-      if (native_vxm) {
+      if (native_vxm || packed_mxm) {
         const auto words=t.vxm_program ? encode_vxm_program_image(*t.vxm_program) : std::vector<std::uint32_t>{};
         w.push_back(std::uint32_t(words.size()));w.insert(w.end(),words.begin(),words.end());
       }
@@ -620,7 +616,8 @@ decode_routing_descriptors(const std::vector<std::uint32_t> &w) {
     return w[at++];
   };
   const auto magic = get();
-  const bool native_vxm = magic == 0x35554352u;
+  const bool packed_mxm = magic == 0x36554352u;
+  const bool native_vxm = packed_mxm || magic == 0x35554352u;
   const bool native_mxm = native_vxm || magic == 0x34554352u;
   const bool retimed = native_mxm || magic == 0x33554352u;
   const bool extended = retimed || magic == 0x32554352u;
@@ -748,6 +745,18 @@ decode_routing_descriptors(const std::vector<std::uint32_t> &w) {
         const auto count = get();
         if (count > hw::kMxmCount) throw std::invalid_argument("native MXM program count");
         for (std::uint32_t i = 0; i < count; ++i) {
+          if (packed_mxm) {
+            const auto length=get();
+            if (length>12+5*4096 || length>w.size()-at)
+              throw std::invalid_argument("invalid expert MXM macro image size");
+            std::vector<std::uint32_t> words(w.begin()+at,w.begin()+at+length);
+            at+=length;
+            auto image=decode_mxm_program_image(words);
+            if(image.rows!=1 || image.weight_buffer) throw std::invalid_argument("expert MXM must bind at task launch");
+            t.mxm_programs.push_back(std::move(image.program));
+            continue;
+          }
+          // Older routing containers describe the same logical runs.
           MxmProgram p;
           p.unit = get(); p.result_stream = get(); p.weight_q_stream = get();
           for (auto &s : p.parameter_streams) s = get();

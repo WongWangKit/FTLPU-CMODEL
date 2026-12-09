@@ -211,12 +211,9 @@ public:
                           unsigned at, unsigned count) {
             const auto q =
                 InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
-            icu.enqueue_mem_nop(q, at - distance - 1 +
-                                       slice / hw::kMemSlicesPerGroup);
-            icu.enqueue_mem(q, MemInstruction::Read(row, StreamId::East(stream))
-                                   .with_delay3());
-            if (count > 1)
-              icu.enqueue_mem_repeat(q, count - 1, 1, 1);
+            const auto first=at-distance-1+slice/hw::kMemSlicesPerGroup;
+            icu.enqueue_mem_macro(q,{first,count,1,1,1,1,0,IcuInductionTarget::MemAddress},
+                MemInstruction::Read(row,StreamId::East(stream)).with_delay3());
           };
           read(9, 0, 1, parameter + 1, 1);
           read(10, 0, 2, parameter + 1, 1);
@@ -243,13 +240,11 @@ public:
               const unsigned slice = 2 + b;
               const auto q =
                   InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
-              icu.enqueue_mem_nop(q, result + distance + 1 -
-                                         slice / hw::kMemSlicesPerGroup);
-              icu.enqueue_mem(
-                  q, MemInstruction::Write(200, StreamId::West(16 + b)));
-              if (batch > 1)
-                icu.enqueue_mem_repeat(q, batch - 1, 1, 1);
+              const auto first=result+distance+1-slice/hw::kMemSlicesPerGroup;
+              icu.enqueue_mem_macro(q,{first,batch,1,1,1,1,0,IcuInductionTarget::MemAddress},
+                  MemInstruction::Write(200,StreamId::West(16+b)));
             }
+          icu.prime_raw_macro_frontends();
           icu.install_mxm_program(p);
           icu.launch_mxm_program(0);
           drain(result + batch + 2 * distance + 50);

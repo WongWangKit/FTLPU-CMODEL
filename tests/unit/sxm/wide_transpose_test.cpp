@@ -11,8 +11,7 @@ void run(bool reverse,std::size_t gap){
     const auto direction=reverse?StreamDirection::West:StreamDirection::East;
     const std::size_t offset=reverse?hw::kStreamsPerDirection:0,in=reverse?1:0,out=reverse?0:1;
     const auto original=SxmInstruction::Transpose({{offset},{offset+1}},{{offset+2},{offset+3}});
-    const auto packet=isa::encode_sxm_transpose_icu_run_2d_instruction(SxmIcuRun2DInstruction::Run2D(0,{1,1},{1,1},original));
-    const auto instruction=isa::decode_sxm_transpose_icu_run_2d_instruction(packet).instruction;
+    const auto instruction=isa::decode_sxm_packet(isa::encode_sxm_packet(original));
     check(SxmWideTranspose::accepts(instruction));
     const std::size_t starts[]={0,N+gap,2*(N+gap)};
     auto value=[](std::size_t tile,std::size_t r,std::size_t c){return static_cast<unsigned>((tile*1723+r*43+c*7)&65535);};

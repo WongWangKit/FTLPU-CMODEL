@@ -1,5 +1,7 @@
 # SXM/MEM transpose：cycle 23 buffer full 修复说明
 
+> 本文保留原版本的实现或测试记录。当前 FU 的程序格式、发射路径和迁移要求见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
+
 更新：2026-11-10。CModel 基线 `76a0b2e5`，保留工作区已有的 MEM Main/R1 修改；
 对照本地 VModel `9bd20a29` 的 `rtl/sxm_native/sxm_compat_engine.sv`。
 

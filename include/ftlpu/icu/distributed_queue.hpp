@@ -1,19 +1,16 @@
 #pragma once
 
 #include "ftlpu/c2c/icu_instruction.hpp"
-#include "ftlpu/icu/fu_3d_codec.hpp"
 #include "ftlpu/icu/instruction.hpp"
-#include "ftlpu/icu/legacy_fu_3d_adapter.hpp"
-#include "ftlpu/icu/sxm_run_2d.hpp"
-#include "ftlpu/icu/vxm_run_2d.hpp"
 #include "ftlpu/icu/vxm_instruction.hpp"
 #include "ftlpu/routing/instruction.hpp"
-#include "ftlpu/icu/active_macro_context.hpp"
+#include "ftlpu/icu/mem_macro_image.hpp"
+#include "ftlpu/icu/mem_write_read.hpp"
 #include "ftlpu/icu/macro_bitstream_decoder.hpp"
 #include "ftlpu/icu/queue_control.hpp"
 #include "ftlpu/mem/slice.hpp"
 #include "ftlpu/mxm/control_slice.hpp"
-#include "ftlpu/sxm/instruction.hpp"
+#include "ftlpu/sxm/native_packet.hpp"
 #include "ftlpu/vxm/compact_instruction.hpp"
 #include "ftlpu/vxm/topk_instruction.hpp"
 
@@ -85,10 +82,6 @@ struct IcuSynchronizedInstruction {
     FuncInstruction instruction{};
 };
 
-// The native instruction type alone cannot distinguish the two MXM control
-// endpoints: LOAD_3D and COMPUTE_3D both expand to MxmControlInstruction.
-// Keep that physical queue identity in the queue type so an i-MEM word cannot
-// contain a coarse instruction owned by another functional unit.
 enum class IcuQueueRole : std::uint8_t {
     // Software-only compatibility executor for historical absolute schedules.
     Legacy,
@@ -105,16 +98,6 @@ enum class IcuQueueRole : std::uint8_t {
     Routing,
 };
 
-constexpr bool is_fu_loop_queue_role(IcuQueueRole role) noexcept
-{
-    return role == IcuQueueRole::Mem
-        || role == IcuQueueRole::MxmLoad
-        || role == IcuQueueRole::MxmDequant
-        || role == IcuQueueRole::MxmCompute
-        || role == IcuQueueRole::Vxm
-        || role == IcuQueueRole::SxmTranspose
-        || role == IcuQueueRole::SxmPermute;
-}
 
 constexpr bool is_sxm_queue_role(IcuQueueRole role) noexcept
 {
@@ -122,50 +105,49 @@ constexpr bool is_sxm_queue_role(IcuQueueRole role) noexcept
         || role == IcuQueueRole::SxmPermute;
 }
 
-template <typename FuncInstruction, typename... ThreeDInstructions>
-using IqEntryWith3D = std::variant<IcuControlInstruction, FuncInstruction,
+template <typename FuncInstruction>
+using LegacyIqEntry = std::variant<IcuControlInstruction, FuncInstruction,
     IcuMacroInstruction<FuncInstruction>,
     IcuStreamNdInstruction<FuncInstruction>,
     IcuStreamProgramInstruction<FuncInstruction>,
-    IcuSynchronizedInstruction<FuncInstruction>,
-    ThreeDInstructions...>;
+    IcuSynchronizedInstruction<FuncInstruction>>;
 
 template <typename FuncInstruction, IcuQueueRole Role>
 struct IqEntryForRole;
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::Legacy> {
-    using Type = IqEntryWith3D<FuncInstruction>;
+    using Type = LegacyIqEntry<FuncInstruction>;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::Mem> {
-    using Type = isa::EncodedMemIcu3DWord;
+    using Type = IcuRawImemWord96;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::MxmLoad> {
-    using Type = isa::EncodedMxmLoadIcu3DWord;
+    using Type = IcuRawImemWord128;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::MxmDequant> {
-    using Type = isa::EncodedMxmDequantIcu3DWord;
+    using Type = IcuRawImemWord128;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::MxmCompute> {
-    using Type = isa::EncodedMxmComputeIcu3DWord;
+    using Type = IcuRawImemWord128;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::Vxm> {
-    using Type = isa::EncodedVxmIcuRun2DWord;
+    using Type = isa::EncodedVxmIcuWord;
 };
 
 template <typename FuncInstruction>
 struct IqEntryForRole<FuncInstruction, IcuQueueRole::SxmTranspose> {
-    using Type = isa::EncodedSxmIcuRun2DWord;
+    using Type = isa::SxmImemWord;
 };
 
 template <typename FuncInstruction>
@@ -193,249 +175,21 @@ template <typename FuncInstruction,
     IcuQueueRole Role = IcuQueueRole::Legacy>
 using IqEntry = typename IqEntryForRole<FuncInstruction, Role>::Type;
 
-template <IcuQueueRole Role>
-struct Icu3DInstructionForRole;
-
-struct NoIcu3DInstruction {};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::Legacy> {
-    using Type = NoIcu3DInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::Mem> {
-    using Type = MemIcuInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::MxmLoad> {
-    using Type = MxmLoadIcuInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::MxmDequant> {
-    using Type = MxmDequantIcuInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::MxmCompute> {
-    using Type = MxmComputeIcuInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::Vxm> {
-    using Type = VxmIcuRun2DInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::SxmTranspose> {
-    using Type = SxmIcuRun2DInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::SxmPermute>
-    : Icu3DInstructionForRole<IcuQueueRole::SxmTranspose> {};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::C2cTx> {
-    using Type = NoIcu3DInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::C2cRx> {
-    using Type = NoIcu3DInstruction;
-};
-
-template <>
-struct Icu3DInstructionForRole<IcuQueueRole::C2cDma> {
-    using Type = NoIcu3DInstruction;
-};
-
-struct NoEncodedIcu3DWord {};
-
-struct NoEncodedIcu3DPacket {
-    static constexpr std::size_t kWordBits = 0;
-    static constexpr std::size_t kWordCount = 0;
-};
-
-struct EncodedC2cEndpointIcuPacket {
-    static constexpr std::size_t kWordBits = 96;
-    static constexpr std::size_t kWordCount = 1;
-    std::array<C2cEndpointIcuPacket, kWordCount> words{};
-};
-
 // A synchronized MEM transfer is a physical pair of 96-bit i-MEM words: the
 // synchronization header followed by one native MEM instruction word.
 struct EncodedMemIcuSynchronizedPacket {
     static constexpr std::size_t kWordBits = 96;
     static constexpr std::size_t kWordCount = 2;
-    std::array<isa::EncodedMemIcu3DWord, kWordCount> words{};
+    std::array<IcuRawImemWord96, kWordCount> words{};
 };
 
 static_assert(sizeof(EncodedMemIcuSynchronizedPacket) == 24,
     "a synchronized MEM packet must occupy exactly two 96-bit words");
 
-template <IcuQueueRole Role>
-struct Icu3DEncodingForRole;
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::Legacy> {
-    using Word = NoEncodedIcu3DWord;
-    using Packet = NoEncodedIcu3DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::Mem> {
-    using Word = isa::EncodedMemIcu3DWord;
-    using Packet = isa::EncodedMemIcu3DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::MxmLoad> {
-    using Word = isa::EncodedMxmLoadIcu3DWord;
-    using Packet = isa::EncodedMxmLoadIcu3DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::MxmDequant> {
-    using Word = isa::EncodedMxmDequantIcu3DWord;
-    using Packet = isa::EncodedMxmDequantIcu3DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::MxmCompute> {
-    using Word = isa::EncodedMxmComputeIcu3DWord;
-    using Packet = isa::EncodedMxmComputeIcu3DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::Vxm> {
-    using Word = isa::EncodedVxmIcuRun2DWord;
-    using Packet = isa::EncodedVxmIcuRun2DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::SxmTranspose> {
-    using Word = isa::EncodedSxmIcuRun2DWord;
-    using Packet = isa::EncodedSxmTransposeIcuRun2DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::SxmPermute> {
-    using Word = isa::EncodedSxmIcuRun2DWord;
-    using Packet = isa::EncodedSxmPermuteIcuRun2DPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::C2cTx> {
-    using Word = C2cEndpointIcuPacket;
-    using Packet = EncodedC2cEndpointIcuPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::C2cRx> {
-    using Word = C2cEndpointIcuPacket;
-    using Packet = EncodedC2cEndpointIcuPacket;
-};
-
-template <>
-struct Icu3DEncodingForRole<IcuQueueRole::C2cDma> {
-    using Word = C2cEndpointIcuPacket;
-    using Packet = C2cDmaIcuPacket;
-};
-
-template <IcuQueueRole Role>
-struct Icu3DContextForRole;
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::Legacy> {
-    static constexpr std::size_t depth = 0;
-    static constexpr std::size_t bits = 0;
-    static constexpr std::size_t minimum_bits = 0;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::Mem> {
-    static constexpr std::size_t depth = hw::kIcuMem3DContextDepth;
-    static constexpr std::size_t bits = hw::kIcuMem3DContextBits;
-    // WRITE_READ_2D worst case: 247 static bits, four 16-bit counters,
-    // two completion flags, a 24-bit relative cycle, and a 16-bit i-MEM PC.
-    static constexpr std::size_t minimum_bits = 353;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::MxmLoad> {
-    static constexpr std::size_t depth = hw::kIcuMxmLoad3DContextDepth;
-    static constexpr std::size_t bits = hw::kIcuMxmLoad3DContextBits;
-    static constexpr std::size_t minimum_bits = 268;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::MxmDequant> {
-    static constexpr std::size_t depth = hw::kIcuMxmDequant3DContextDepth;
-    static constexpr std::size_t bits = hw::kIcuMxmDequant3DContextBits;
-    static constexpr std::size_t minimum_bits = 224;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::MxmCompute> {
-    static constexpr std::size_t depth = hw::kIcuMxmCompute3DContextDepth;
-    static constexpr std::size_t bits = hw::kIcuMxmCompute3DContextBits;
-    static constexpr std::size_t minimum_bits = 303;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::Vxm> {
-    static constexpr std::size_t depth = hw::kIcuVxmRun2DContextDepth;
-    static constexpr std::size_t bits = hw::kIcuVxmRun2DContextBits;
-    static constexpr std::size_t minimum_bits = 243;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::SxmTranspose> {
-    static constexpr std::size_t depth = hw::kIcuSxmRun2DContextDepth;
-    static constexpr std::size_t bits =
-        hw::kIcuSxmTransposeRun2DContextBits;
-    static constexpr std::size_t minimum_bits = 200;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::SxmPermute> {
-    static constexpr std::size_t depth = hw::kIcuSxmRun2DContextDepth;
-    static constexpr std::size_t bits =
-        hw::kIcuSxmPermuteRun2DContextBits;
-    // The lane map and selectors grow/shrink with the physical SXM geometry.
-    // 365 is the 32-lane requirement, including its 160-bit permutation map.
-    static constexpr std::size_t minimum_bits = 365
-        + hw::kPhysicalVectorBytes * hw::kSxmLaneIndexBits - 160
-        + hw::kSxmTileSelectorBits - 3 + hw::kSxmGroupStrideBits - 2;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::C2cTx> {
-    static constexpr std::size_t depth = 1;
-    static constexpr std::size_t bits = 0;
-    static constexpr std::size_t minimum_bits = 0;
-};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::C2cRx>
-    : Icu3DContextForRole<IcuQueueRole::C2cTx> {};
-
-template <>
-struct Icu3DContextForRole<IcuQueueRole::C2cDma>
-    : Icu3DContextForRole<IcuQueueRole::C2cTx> {};
-
-template <> struct Icu3DInstructionForRole<IcuQueueRole::Routing> : Icu3DInstructionForRole<IcuQueueRole::Legacy> {};
-struct EncodedRoutingPacket { static constexpr std::size_t kWordBits=96, kWordCount=1; std::array<RoutingWord,1> words{}; };
-template <> struct Icu3DEncodingForRole<IcuQueueRole::Routing> { using Word=RoutingWord; using Packet=EncodedRoutingPacket; };
-template <> struct Icu3DContextForRole<IcuQueueRole::Routing> : Icu3DContextForRole<IcuQueueRole::Legacy> {};
 
 struct IcuProgramDescriptor {
     std::size_t base_pc{0};
-    // Counts physical local-iMEM words. A FU 3-D launch occupies a fixed
-    // multiword packet even though it is one logical coarse instruction.
+    // Physical instruction-memory extent in words.
     std::size_t instruction_count{0};
 };
 
@@ -460,24 +214,9 @@ enum class IcuQueueAction : std::uint8_t {
     MxmStreamNdWait,
     VxmStreamNdIssue,
     VxmStreamNdWait,
-    VxmRun2DIssue,
-    VxmRun2DWait,
-    SxmRun2DIssue,
-    SxmRun2DWait,
     SxmTileProgramIssue,
     SxmTileProgramWait,
-    Mem3DIssue,
-    Mem3DWait,
-    MemWriteRead2DIssue,
-    MemWriteRead2DWait,
-    MxmLoad3DIssue,
-    MxmLoad3DWait,
-    MxmDequant3DIssue,
-    MxmDequant3DWait,
-    MxmCompute3DIssue,
-    MxmCompute3DWait,
-    ThreeDDecodeWait,
-    ThreeDContextFullWait,
+    PacketDecodeWait,
     ProgramPaused,
     SynchronizedWait,
     SynchronizedDelay,
@@ -495,8 +234,8 @@ struct IcuQueueCycleTrace {
     std::optional<std::size_t> fetch_started_pc{};
     std::optional<std::size_t> fetch_completed_pc{};
     std::optional<std::size_t> issue_pc{};
-    std::optional<std::size_t> three_d_decode_header_pc{};
-    std::size_t three_d_decode_word_count{0};
+    std::optional<std::size_t> packet_decode_header_pc{};
+    std::size_t packet_decode_word_count{0};
     std::size_t iq_before{0};
     std::size_t iq_after{0};
     IcuQueueAction action{IcuQueueAction::Idle};
@@ -734,10 +473,6 @@ class DistributedIcuQueue {
 public:
     using FunctionalInstruction = FuncInstruction;
     using Entry = IqEntry<FuncInstruction, QueueRole>;
-    using Encoded3DWord =
-        typename Icu3DEncodingForRole<QueueRole>::Word;
-    using Encoded3DPacket =
-        typename Icu3DEncodingForRole<QueueRole>::Packet;
     using RawImemWord = IcuRawImemWord<InstructionBits>;
     using MacroDecoder = IcuMacroV1Decoder<
         FuncInstruction, InstructionBits, FetchLatency,
@@ -752,19 +487,6 @@ public:
     static_assert(IqDepth > 0);
     static_assert(FetchLatency > 0);
     static_assert(MacroContextDepth > 0);
-    static_assert(QueueRole == IcuQueueRole::Legacy
-            || InstructionBits == Encoded3DPacket::kWordBits,
-        "a raw packet word must exactly match its local i-MEM width");
-    static_assert(QueueRole == IcuQueueRole::Legacy
-            || IqDepth >= Encoded3DPacket::kWordCount,
-        "the IQ must hold one complete raw packet");
-    static_assert(!is_fu_loop_queue_role(QueueRole)
-            || Icu3DContextForRole<QueueRole>::depth > 0,
-        "a FU 3-D queue must provide at least one decoded context");
-    static_assert(!is_fu_loop_queue_role(QueueRole)
-            || Icu3DContextForRole<QueueRole>::bits
-                >= Icu3DContextForRole<QueueRole>::minimum_bits,
-        "the FU 3-D context bit budget cannot hold its decoded state");
     static_assert(QueueRole == IcuQueueRole::Legacy
             || (QueueRole == IcuQueueRole::Routing && std::is_same_v<FuncInstruction,RoutingInstruction>)
             || (QueueRole == IcuQueueRole::Mem
@@ -802,13 +524,7 @@ public:
     static constexpr std::size_t iq_depth = IqDepth;
     static constexpr std::size_t fetch_latency = FetchLatency;
     static constexpr std::size_t macro_context_depth = MacroContextDepth;
-    static constexpr std::size_t three_d_context_depth =
-        Icu3DContextForRole<QueueRole>::depth;
-    static constexpr std::size_t three_d_context_bits =
-        Icu3DContextForRole<QueueRole>::bits;
     static constexpr IcuQueueRole queue_role = QueueRole;
-    static constexpr std::size_t three_d_packet_word_count =
-        Encoded3DPacket::kWordCount;
     static constexpr std::size_t macro_reservoir_words =
         MacroReservoirWords;
     static constexpr std::size_t macro_decode_window_bits =
@@ -834,6 +550,8 @@ public:
     void reset()
     {
         task_owned_=false;task_running_=false;task_preparing_=false;task_output_queue_=false;task_bindings_.clear();task_parameters_={};
+        pending_mem_macros_.clear();
+        host_last_native_.reset();
         imem_.clear();
         short_nop_slots_ = 0;
         raw_imem_.clear();
@@ -873,11 +591,6 @@ public:
         peak_active_macros_ = 0;
         active_stream_nd_ = {};
         stream_nd_remaining_points_ = 0;
-        active_3d_.reset();
-        active_write_read_2d_.reset();
-        three_d_remaining_points_ = 0;
-        write_read_2d_remaining_points_ = 0;
-        peak_active_3d_contexts_ = 0;
         synchronized_instruction_.reset();
         synchronized_remaining_ = 0;
         synchronized_index_ = 0;
@@ -906,6 +619,7 @@ public:
 
     void write_imem(std::size_t address, Entry entry)
     {
+        if (!pending_mem_macros_.empty()) throw StaticScheduleError("cannot mix native and macro MEM");
         if (launched_) {
             throw StaticScheduleError(
                 "ICU local i-MEM cannot be modified after program launch");
@@ -948,11 +662,8 @@ public:
     void configure_raw_macro(
         IcuMacroQueueKind kind, std::size_t word_count)
     {
-        if constexpr (is_sxm_queue_role(QueueRole)) {
-            constexpr auto expected = QueueRole == IcuQueueRole::SxmTranspose
-                ? IcuMacroQueueKind::SxmTranspose : IcuMacroQueueKind::SxmPermute;
-            if (kind != expected) throw StaticScheduleError("SXM Macro image targets the wrong queue");
-        }
+        if constexpr (is_sxm_queue_role(QueueRole) || QueueRole == IcuQueueRole::Vxm)
+            throw StaticScheduleError("SXM and VXM require native instructions");
         if (word_count == 0 || word_count > ImemDepth
             || word_count > raw_imem_.size())
             throw StaticScheduleError(
@@ -988,7 +699,7 @@ public:
         configure_raw_macro(kind, image.size());
     }
 
-    bool raw_macro_mode() const noexcept { return raw_macro_mode_; }
+    bool raw_macro_mode() const noexcept { return raw_macro_mode_ || !pending_mem_macros_.empty(); }
     void reserve_task_queue(bool output=false) {
         if(cycle_ || issued_count_)throw StaticScheduleError("reserving a queue after execution");
         if (short_nop_slots_)
@@ -1124,6 +835,7 @@ public:
 
     void prefetch_raw_macro()
     {
+        materialize_mem_macros();
         if (!raw_macro_mode_ || !static_cast<bool>(macro_decoder_))
             throw StaticScheduleError(
                 "ICU queue is not configured for a raw Macro image");
@@ -1199,6 +911,14 @@ public:
             || QueueRole == IcuQueueRole::C2cDma) {
             throw std::logic_error(
                 "C2C raw ICU queues require a packed hardware packet");
+        } else if constexpr (is_sxm_queue_role(QueueRole)) {
+            const auto packet = isa::encode_sxm_packet(instruction);
+            if (packet.size() > ImemDepth - imem_.size())
+                throw StaticScheduleError("SXM i-MEM overflow");
+            auto next = raw_compatibility_cycle_after(1, "native SXM");
+            for (const auto& word : packet)
+                append_program(word);
+            commit_raw_compatibility_cycle(next);
         } else {
             const auto word = encode_native_word(instruction);
             const auto nextCompatibilityCycle =
@@ -1210,6 +930,12 @@ public:
 
     void append_control(IcuControlInstruction instruction)
     {
+        if constexpr (QueueRole == IcuQueueRole::Mem || is_sxm_queue_role(QueueRole) || QueueRole == IcuQueueRole::Vxm) {
+            if (instruction.opcode == IcuControlOpcode::Repeat || instruction.opcode == IcuControlOpcode::Repeat2D) {
+                append_native_copies(instruction);
+                return;
+            }
+        }
         if constexpr (QueueRole == IcuQueueRole::Legacy) {
             append_program(Entry {std::in_place_type<IcuControlInstruction>,
                 instruction});
@@ -1264,7 +990,8 @@ public:
     // by the modeled fetch frontend.
     void push_instruction(FuncInstruction instruction)
     {
-        append_program(std::move(instruction));
+        append_program(instruction);
+        host_last_native_=std::move(instruction);
     }
 
     void push_nop(std::size_t cycles)
@@ -1288,45 +1015,11 @@ public:
     void push_macro(
         IcuMacroSchedule schedule, FuncInstruction instruction)
     {
-        [[maybe_unused]] const auto absoluteStartCycle = schedule.start_cycle;
-        if constexpr (QueueRole != IcuQueueRole::Legacy)
-            schedule.start_cycle = 0;
         if constexpr (QueueRole == IcuQueueRole::Mem) {
-            validate_macro_schedule(schedule);
-            auto lowered = detail::lower_legacy_mem_to_3d(
-                detail::legacy_macro_loop_3d(schedule),
-                detail::legacy_macro_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MEM macro");
-            push_mem_3d(std::move(lowered));
-        } else if constexpr (QueueRole == IcuQueueRole::MxmLoad) {
-            validate_macro_schedule(schedule);
-            auto lowered = detail::lower_legacy_mxm_load_to_3d(
-                detail::legacy_macro_loop_3d(schedule),
-                detail::legacy_macro_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM load macro");
-            push_mxm_load_3d(std::move(lowered));
-        } else if constexpr (QueueRole == IcuQueueRole::MxmDequant) {
-            validate_macro_schedule(schedule);
-            auto lowered = detail::lower_legacy_mxm_dequant_to_3d(
-                detail::legacy_macro_loop_3d(schedule),
-                detail::legacy_macro_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM dequant macro");
-            push_mxm_dequant_3d(std::move(lowered));
-        } else if constexpr (QueueRole == IcuQueueRole::MxmCompute) {
-            validate_macro_schedule(schedule);
-            auto lowered = detail::lower_legacy_mxm_compute_to_3d(
-                detail::legacy_macro_loop_3d(schedule),
-                detail::legacy_macro_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM compute macro");
-            push_mxm_compute_3d(std::move(lowered));
+            if (launched_ || !imem_.empty() || !raw_imem_.empty())
+                throw StaticScheduleError("cannot mix MEM macro and another program");
+            (void)IcuActiveMacroContextCodec256<MemInstruction>::pack_initial(schedule,instruction);
+            pending_mem_macros_.push_back({schedule,std::move(instruction)});
         } else if constexpr (QueueRole != IcuQueueRole::Legacy) {
             throw std::invalid_argument(
                 "legacy ICU macro entries are not encoded on FU raw-word queues");
@@ -1342,24 +1035,7 @@ public:
     void push_mem_stream_nd(IcuMemStreamNdSchedule schedule,
         FuncInstruction instruction)
     {
-        if constexpr (QueueRole == IcuQueueRole::Mem) {
-            if (schedule.induction_target != IcuInductionTarget::None
-                && schedule.induction_target
-                    != IcuInductionTarget::MemAddress)
-                throw std::invalid_argument(
-                    "MEM_STREAM_ND requires MEM-address induction");
-            schedule.induction_target = IcuInductionTarget::MemAddress;
-            validate_stream_nd_schedule(schedule);
-            const auto absoluteStartCycle = schedule.start_cycle;
-            schedule.start_cycle = 0;
-            auto lowered = detail::lower_legacy_mem_to_3d(
-                detail::legacy_stream_nd_loop_3d(schedule),
-                detail::legacy_stream_nd_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MEM_STREAM_ND");
-            push_mem_3d(std::move(lowered));
-        } else if constexpr (QueueRole != IcuQueueRole::Legacy) {
+        if constexpr (QueueRole != IcuQueueRole::Legacy) {
             throw std::invalid_argument(
                 "legacy MEM_STREAM_ND is not encoded on FU raw-word queues");
         } else if constexpr (!std::is_same_v<FuncInstruction, MemInstruction>) {
@@ -1399,40 +1075,7 @@ public:
     void push_mxm_stream_nd(IcuMxmStreamNdSchedule schedule,
         FuncInstruction instruction)
     {
-        if constexpr (QueueRole == IcuQueueRole::MxmLoad) {
-            validate_stream_nd_schedule(schedule);
-            const auto absoluteStartCycle = schedule.start_cycle;
-            schedule.start_cycle = 0;
-            auto lowered = detail::lower_legacy_mxm_load_to_3d(
-                detail::legacy_stream_nd_loop_3d(schedule),
-                detail::legacy_stream_nd_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM load STREAM_ND");
-            push_mxm_load_3d(std::move(lowered));
-        } else if constexpr (QueueRole == IcuQueueRole::MxmDequant) {
-            validate_stream_nd_schedule(schedule);
-            const auto absoluteStartCycle = schedule.start_cycle;
-            schedule.start_cycle = 0;
-            auto lowered = detail::lower_legacy_mxm_dequant_to_3d(
-                detail::legacy_stream_nd_loop_3d(schedule),
-                detail::legacy_stream_nd_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM dequant STREAM_ND");
-            push_mxm_dequant_3d(std::move(lowered));
-        } else if constexpr (QueueRole == IcuQueueRole::MxmCompute) {
-            validate_stream_nd_schedule(schedule);
-            const auto absoluteStartCycle = schedule.start_cycle;
-            schedule.start_cycle = 0;
-            auto lowered = detail::lower_legacy_mxm_compute_to_3d(
-                detail::legacy_stream_nd_loop_3d(schedule),
-                detail::legacy_stream_nd_strides(schedule),
-                schedule.induction_target, instruction);
-            append_raw_compatibility_start_nop(
-                absoluteStartCycle, "legacy MXM compute STREAM_ND");
-            push_mxm_compute_3d(std::move(lowered));
-        } else if constexpr (QueueRole != IcuQueueRole::Legacy) {
+        if constexpr (QueueRole != IcuQueueRole::Legacy) {
             throw std::invalid_argument(
                 "legacy MXM_STREAM_ND is not encoded on FU raw-word queues");
         } else if constexpr (!std::is_same_v<FuncInstruction,
@@ -1478,101 +1121,33 @@ public:
         }
     }
 
-    void push_mem_3d(MemIcuInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, MemInstruction>
-            && QueueRole == IcuQueueRole::Mem)
+    void push_mem_write_read_2d(MemIcuWriteRead2DInstruction instruction)
+        requires(
+            std::is_same_v<FuncInstruction, MemInstruction> && QueueRole == IcuQueueRole::Mem)
     {
-        append_3d_packet(
-            isa::encode_mem_icu_3d_instruction(instruction));
-    }
-
-    void push_mem_write_read_2d(
-        MemIcuWriteRead2DInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, MemInstruction>
-            && QueueRole == IcuQueueRole::Mem)
-    {
-        push_encoded_mem_write_read_2d_packet(
-            isa::encode_mem_icu_write_read_2d_instruction(instruction));
-    }
-
-    void push_encoded_mem_write_read_2d_packet(
-        isa::EncodedMemIcuWriteRead2DPacket packet)
-        requires (std::is_same_v<FuncInstruction, MemInstruction>
-            && QueueRole == IcuQueueRole::Mem)
-    {
-        const auto instruction =
-            isa::decode_mem_icu_write_read_2d_instruction(packet);
-        const auto nextCompatibilityCycle = raw_compatibility_cycle_after(
-            detail::mem_icu_write_read_2d_last_issue_cycle(instruction) + 1,
-            "MEM WRITE_READ_2D compatibility cursor");
-        if (launched_)
-            throw StaticScheduleError(
-                "ICU local i-MEM cannot be modified after program launch");
-        constexpr auto wordCount =
-            isa::EncodedMemIcuWriteRead2DPacket::kWordCount;
-        if (imem_.size() > ImemDepth
-            || wordCount > ImemDepth - imem_.size())
-            throw StaticScheduleError(
-                "MEM WRITE_READ_2D packet exceeds local i-MEM depth");
-        const auto base = imem_.size();
-        imem_.resize(base + wordCount);
-        for (std::size_t word = 0; word < wordCount; ++word)
-            imem_[base + word] = packet.words[word];
-        configured_ = false;
-        commit_raw_compatibility_cycle(nextCompatibilityCycle);
-    }
-
-    void push_mxm_load_3d(MxmLoadIcuInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, MxmControlInstruction>
-            && QueueRole == IcuQueueRole::MxmLoad)
-    {
-        append_3d_packet(
-            isa::encode_mxm_load_icu_3d_instruction(instruction));
-    }
-
-    void push_mxm_dequant_3d(MxmDequantIcuInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, MxmDequantInstruction>
-            && QueueRole == IcuQueueRole::MxmDequant)
-    {
-        append_3d_packet(
-            isa::encode_mxm_dequant_icu_3d_instruction(instruction));
-    }
-
-    void push_mxm_compute_3d(MxmComputeIcuInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, MxmControlInstruction>
-            && QueueRole == IcuQueueRole::MxmCompute)
-    {
-        append_3d_packet(
-            isa::encode_mxm_compute_icu_3d_instruction(instruction));
-    }
-
-    void push_vxm_run_2d(VxmIcuRun2DInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, VxmCompactInstruction>
-            && QueueRole == IcuQueueRole::Vxm)
-    {
-        append_3d_packet(
-            isa::encode_vxm_icu_run_2d_instruction(instruction));
-    }
-
-    void push_sxm_run_2d(SxmIcuRun2DInstruction instruction)
-        requires (std::is_same_v<FuncInstruction, SxmInstruction>
-            && is_sxm_queue_role(QueueRole))
-    {
-        if constexpr (QueueRole == IcuQueueRole::SxmTranspose)
-            append_3d_packet(
-                isa::encode_sxm_transpose_icu_run_2d_instruction(instruction));
-        else
-            append_3d_packet(
-                isa::encode_sxm_permute_icu_run_2d_instruction(instruction));
-    }
-
-    // Binary loaders already own hardware-formatted FU packets. Preserve
-    // those bits and append the whole packet atomically so an i-MEM capacity
-    // failure can never leave a truncated descriptor behind.
-    void push_encoded_3d_packet(Encoded3DPacket packet)
-        requires (is_fu_loop_queue_role(QueueRole))
-    {
-        append_3d_packet(packet);
+        detail::validate_mem_icu_write_read_2d_instruction(instruction);
+        const auto& d = instruction;
+        const auto next_cycle = raw_compatibility_cycle_after(
+            detail::mem_icu_write_read_2d_last_issue_cycle(d) + 1, "MEM read/write sweep");
+        if (!next_cycle)
+            throw StaticScheduleError("MEM sweep needs a known start cycle");
+        std::vector<MemMacro> commands;
+        for (std::size_t outer = 0; outer < d.counts[1]; ++outer) {
+            for (bool read : { false, true }) {
+                const auto& strides = read ? d.read_cycle_strides : d.write_cycle_strides;
+                auto op = detail::expand_mem_icu_write_read_2d_instruction(d, 0, outer, read);
+                const auto start = raw_compatibility_cycle_ + d.start_wait + outer * strides[1]
+                    + (read ? d.read_start_offset : 0);
+                commands.push_back({ { start, d.counts[0], strides[0], d.address_strides[0], 1,
+                                         1, 0, IcuInductionTarget::MemAddress },
+                    op });
+            }
+        }
+        std::stable_sort(commands.begin(), commands.end(),
+            [](auto& a, auto& b) { return a.schedule.start_cycle < b.schedule.start_cycle; });
+        for (const auto& macro : commands)
+            push_macro(macro.schedule, macro.instruction);
+        commit_raw_compatibility_cycle(next_cycle);
     }
 
     void push_encoded_c2c_endpoint_packet(
@@ -1631,7 +1206,7 @@ public:
                     "VXM_STREAM_ND cannot induce a compact-config operand");
             if (schedule.rank > 2)
                 throw std::invalid_argument(
-                    "VXM RUN_2D cannot encode a rank-3 launch domain");
+                    "VXM host schedule supports up to two dimensions");
             const auto absoluteStartCycle = schedule.start_cycle;
             schedule.start_cycle = 0;
             const auto secondCount = schedule.rank == 2
@@ -1640,11 +1215,15 @@ public:
                 ? schedule.cycle_strides[1] : std::size_t {1};
             append_raw_compatibility_start_nop(
                 absoluteStartCycle, "legacy VXM_STREAM_ND");
-            push_vxm_run_2d(VxmIcuRun2DInstruction::Run2D(
-                0,
-                {schedule.counts[0], secondCount},
-                {schedule.cycle_strides[0], secondStride},
-                std::move(instruction)));
+            std::size_t next = 0;
+            for (std::size_t outer=0; outer<secondCount; ++outer)
+                for (std::size_t inner=0; inner<schedule.counts[0]; ++inner) {
+                    const auto at=outer*secondStride+inner*schedule.cycle_strides[0];
+                    if (at<next) throw StaticScheduleError("overlapping native issues");
+                    push_nop(at-next);
+                    push_instruction(instruction);
+                    next=at+1;
+                }
         } else if constexpr (QueueRole != IcuQueueRole::Legacy) {
             throw std::invalid_argument(
                 "legacy VXM_STREAM_ND is not encoded on FU raw-word queues");
@@ -1684,7 +1263,7 @@ public:
                     "SXM_TILE_PROGRAM cannot induce an instruction field");
             if (schedule.rank > 2)
                 throw std::invalid_argument(
-                    "SXM RUN_2D cannot encode a rank-3 launch domain");
+                    "SXM host schedule supports up to two dimensions");
             const auto absoluteStartCycle = schedule.start_cycle;
             schedule.start_cycle = 0;
             const auto secondCount = schedule.rank == 2
@@ -1693,11 +1272,15 @@ public:
                 ? schedule.cycle_strides[1] : std::size_t {1};
             append_raw_compatibility_start_nop(
                 absoluteStartCycle, "legacy SXM_TILE_PROGRAM");
-            push_sxm_run_2d(SxmIcuRun2DInstruction::Run2D(
-                0,
-                {schedule.counts[0], secondCount},
-                {schedule.cycle_strides[0], secondStride},
-                std::move(instruction)));
+            std::size_t next = 0;
+            for (std::size_t outer=0; outer<secondCount; ++outer)
+                for (std::size_t inner=0; inner<schedule.counts[0]; ++inner) {
+                    const auto at=outer*secondStride+inner*schedule.cycle_strides[0];
+                    if (at<next) throw StaticScheduleError("overlapping native issues");
+                    push_nop(at-next);
+                    push_instruction(instruction);
+                    next=at+1;
+                }
         } else if constexpr (QueueRole != IcuQueueRole::Legacy) {
             throw std::invalid_argument(
                 "legacy SXM_TILE_PROGRAM is not encoded on FU raw-word queues");
@@ -1964,8 +1547,8 @@ public:
                     == synchronization_tag;
             if (nop_remaining_ != 0 || repeat_remaining_ != 0
                 || repeat_2d_active_ || (active_macro_count_ != 0)
-                || !active_stream_nd_.empty() || active_3d_.has_value()
-                || active_write_read_2d_.has_value() || iq_.empty())
+                || !active_stream_nd_.empty()
+                || iq_.empty())
                 return false;
             if (detail::raw_icu_opcode(iq_.front())
                 != isa::IcuCommandOpcode::Extended)
@@ -1990,9 +1573,7 @@ public:
         if (nop_remaining_ != 0 || repeat_remaining_ != 0
             || repeat_2d_active_
             || active_macro_count_ != 0
-            || !active_stream_nd_.empty()
-            || active_3d_.has_value()
-            || active_write_read_2d_.has_value()) {
+            || !active_stream_nd_.empty()) {
             return false;
         }
         auto lacksTaggedNotification = [&](std::size_t tag) {
@@ -2056,8 +1637,8 @@ public:
         if (synchronized_instruction_.has_value()
             || nop_remaining_ != 0 || repeat_remaining_ != 0
             || repeat_2d_active_ || (active_macro_count_ != 0)
-            || !active_stream_nd_.empty() || active_3d_.has_value()
-            || active_write_read_2d_.has_value() || iq_.empty())
+            || !active_stream_nd_.empty()
+            || iq_.empty())
             return false;
         const auto lacksNotification = [&]() {
             return std::none_of(synchronized_notifications_.begin(),
@@ -2182,6 +1763,7 @@ public:
 
     bool done() const
     {
+        if (!pending_mem_macros_.empty()) return false;
         if(task_owned_ && !task_running_)return true;
         if (!configured_) {
             return imem_.empty() && raw_imem_.empty();
@@ -2197,8 +1779,6 @@ public:
             && repeat_remaining_ == 0
             && !repeat_2d_active_ && active_macro_count_ == 0
             && active_stream_nd_.empty()
-            && !active_3d_.has_value()
-            && !active_write_read_2d_.has_value()
             && !synchronized_instruction_.has_value();
     }
 
@@ -2233,15 +1813,6 @@ public:
     std::size_t peak_active_macros() const noexcept
     {
         return peak_active_macros_;
-    }
-    std::size_t active_3d_context_count() const noexcept
-    {
-        return (active_3d_.has_value() || active_write_read_2d_.has_value())
-            ? 1 : 0;
-    }
-    std::size_t peak_active_3d_contexts() const noexcept
-    {
-        return peak_active_3d_contexts_;
     }
     const IcuQueueCycleTrace& last_trace() const noexcept
     {
@@ -2283,15 +1854,75 @@ public:
             + repeat_2d_remaining_points()
             + macro_remaining_points()
             + stream_nd_remaining_points()
-            + three_d_remaining_points()
-            + write_read_2d_remaining_points()
             + synchronized_remaining_;
     }
 
 private:
+    // Legacy host-side convenience for uncompressed native queues. Only the
+    // resulting native words and timing NOPs are visible to the device.
+    void append_native_copies(const IcuControlInstruction& command)
+    {
+        if (!host_last_native_)
+            throw StaticScheduleError("repeat builder needs a native instruction");
+        const auto base = *host_last_native_;
+        IcuRepeat2D d = command.repeat_2d;
+        if (command.opcode == IcuControlOpcode::Repeat) {
+            if (command.count >= ImemDepth)
+                throw StaticScheduleError("native copies exceed i-MEM");
+            d = { command.count + 1, command.interval, command.address_stride, 1, 1, 0,
+                QueueRole == IcuQueueRole::Mem ? IcuInductionTarget::MemAddress
+                                               : IcuInductionTarget::None };
+        }
+        if (!d.inner_count || !d.outer_count || !d.inner_interval || !d.outer_interval
+            || d.inner_count > ImemDepth / d.outer_count)
+            throw StaticScheduleError("invalid native copy dimensions");
+        // A nonzero address step must fit the physical SRAM range on its first use.
+        if constexpr (QueueRole == IcuQueueRole::Mem) {
+            auto valid_step = [](std::size_t n, std::int64_t step) {
+                const auto limit = static_cast<std::int64_t>(hw::kSramDepthRows);
+                return n <= 1 || (step > -limit && step < limit);
+            };
+            if (!valid_step(d.inner_count, d.inner_stride)
+                || !valid_step(d.outer_count, d.outer_stride))
+                throw StaticScheduleError("MEM native copy address stride exceeds SRAM");
+        } else if ((d.inner_count > 1 && d.inner_stride)
+            || (d.outer_count > 1 && d.outer_stride)) {
+            throw StaticScheduleError("native FU has no address induction");
+        }
+        auto end = repeat_2d_final_offset(d);
+        auto next_cycle = raw_compatibility_cycle_after(end, "native copies");
+        std::vector<Entry> image;
+        std::size_t previous = 0;
+        auto last = base;
+        for (std::size_t outer = 0; outer < d.outer_count; ++outer) {
+            for (std::size_t inner = 0; inner < d.inner_count; ++inner) {
+                if (!inner && !outer)
+                    continue;
+                const auto at = outer * d.outer_interval + inner * d.inner_interval;
+                if (at <= previous)
+                    throw StaticScheduleError("overlapping native copies");
+                if (at > previous + 1)
+                    image.push_back(
+                        encode_control_word(IcuControlInstruction::Nop(at - previous - 1)));
+                auto delta = static_cast<std::int64_t>(outer) * d.outer_stride
+                    + static_cast<std::int64_t>(inner) * d.inner_stride;
+                last = detail::apply_icu_repeat_2d_stride(base, d.induction_target, delta);
+                if constexpr (is_sxm_queue_role(QueueRole)) {
+                    auto packet = isa::encode_sxm_packet(last);
+                    image.insert(image.end(), packet.begin(), packet.end());
+                } else
+                    image.push_back(encode_native_word(last));
+                if (image.size() > ImemDepth - imem_.size())
+                    throw StaticScheduleError("native copies exceed i-MEM");
+                previous = at;
+            }
+        }
+        for (const auto& word : image)
+            append_program(word);
+        host_last_native_ = last;
+        commit_raw_compatibility_cycle(next_cycle);
+    }
     static constexpr std::uint8_t kRepeat2DExtendedSubtype = 1;
-    static constexpr std::uint8_t kFu3DExtendedSubtype = 2;
-    static constexpr std::uint8_t kMemWriteRead2DExtendedSubtype = 7;
     std::function<bool(std::size_t)> external_event_probe_{};
     static constexpr std::uint8_t kSyncExtendedSubtype = 3;
     static constexpr std::uint8_t kNotifyExtendedSubtype = 4;
@@ -2436,6 +2067,11 @@ private:
             validate_native_instruction_role(instruction);
             if constexpr (QueueRole == IcuQueueRole::Routing) return encode_routing_instruction(instruction);
             if constexpr (QueueRole == IcuQueueRole::Vxm) return isa::encode_vxm_icu_instruction(instruction);
+            if constexpr (is_sxm_queue_role(QueueRole)) {
+                auto packet=isa::encode_sxm_packet(instruction);
+                if (packet.size()!=1) throw std::invalid_argument("multiword SXM requires the packet writer");
+                return packet.front();
+            }
             Entry word{};
             std::uint64_t encoded = 0;
             if constexpr (QueueRole == IcuQueueRole::Mem) {
@@ -2448,7 +2084,7 @@ private:
             } else if constexpr (QueueRole == IcuQueueRole::Vxm
                 || is_sxm_queue_role(QueueRole)) {
                 throw std::invalid_argument(
-                    "VXM/SXM raw queues accept RUN_2D packets, not standalone words");
+                    "unsupported native ICU word");
             } else if constexpr (QueueRole == IcuQueueRole::C2cTx
                 || QueueRole == IcuQueueRole::C2cRx
                 || QueueRole == IcuQueueRole::C2cDma) {
@@ -2498,6 +2134,8 @@ private:
             const auto packet = isa::decode_vxm_icu_instruction(word);
             if (is_vxm_topk(packet)) (void)decode_vxm_topk(packet);
             return packet;
+        } else if constexpr (is_sxm_queue_role(QueueRole)) {
+            return isa::decode_sxm_packet(std::span(&word,1));
         } else if constexpr (QueueRole == IcuQueueRole::C2cTx) {
             return C2cIcuPacketCodec::decode_tx(word).to_legacy();
         } else if constexpr (QueueRole == IcuQueueRole::C2cRx) {
@@ -2509,7 +2147,7 @@ private:
         } else {
             static_cast<void>(word);
             throw std::invalid_argument(
-                "VXM/SXM raw queues accept RUN_2D packets, not standalone words");
+                "unsupported native ICU word");
         }
     }
 
@@ -2575,6 +2213,11 @@ private:
                         "encoded ICU NOP has non-zero reserved bits");
                 return IcuControlInstruction::Nop(
                     isa::decode_icu_nop_cycles(word.lanes[0]));
+            }
+            if constexpr (QueueRole == IcuQueueRole::Mem || is_sxm_queue_role(QueueRole) || QueueRole==IcuQueueRole::Vxm) {
+                if (opcode==isa::IcuCommandOpcode::Repeat || (opcode==isa::IcuCommandOpcode::Extended &&
+                    detail::raw_icu_extended_subtype(word)==kRepeat2DExtendedSubtype))
+                    throw StaticScheduleError("repeat descriptors retired on this FU queue");
             }
             if (opcode == isa::IcuCommandOpcode::Repeat) {
                 if (!detail::raw_icu_bits_are_zero(
@@ -2682,22 +2325,6 @@ private:
             "ICU Repeat2D compatibility cursor");
     }
 
-    static std::size_t loop_duration(const IcuLoop3D& loop)
-    {
-        detail::validate_icu_loop_3d(loop);
-        auto finalOffset = loop.wait_cycle;
-        for (std::size_t dimension = 0;
-             dimension < IcuLoop3D::kDimensions; ++dimension) {
-            finalOffset = checked_compatibility_add(finalOffset,
-                checked_compatibility_multiply(loop.counts[dimension] - 1,
-                    loop.cycle_strides[dimension],
-                    "FU loop compatibility cursor"),
-                "FU loop compatibility cursor");
-        }
-        return checked_compatibility_add(finalOffset, 1,
-            "FU loop compatibility cursor");
-    }
-
     std::optional<std::size_t> raw_compatibility_cycle_after(
         std::size_t delta, const char* command) const
     {
@@ -2744,35 +2371,6 @@ private:
             throw StaticScheduleError(message.str());
         }
         push_nop(absoluteStartCycle - raw_compatibility_cycle_);
-    }
-
-    template <typename Packet>
-    void append_3d_packet(const Packet& packet)
-    {
-        static_assert(QueueRole != IcuQueueRole::Legacy);
-        static_assert(std::is_same_v<Packet, Encoded3DPacket>);
-        const auto instruction = decode_3d_packet(packet);
-        const auto nextCompatibilityCycle =
-            raw_compatibility_cycle_after(loop_duration(instruction.loop),
-                "FU loop compatibility cursor");
-        if (launched_) {
-            throw StaticScheduleError(
-                "ICU local i-MEM cannot be modified after program launch");
-        }
-        const auto wordCount = isa::fu_loop_packet_word_count(packet);
-        if (imem_.size() > ImemDepth
-            || wordCount > ImemDepth - imem_.size()) {
-            throw StaticScheduleError(
-                "FU 3-D packet exceeds configured local i-MEM depth");
-        }
-
-        const auto base = imem_.size();
-        imem_.resize(base + wordCount);
-        for (std::size_t word = 0; word < wordCount; ++word) {
-            imem_[base + word] = packet.words[word];
-        }
-        configured_ = false;
-        commit_raw_compatibility_cycle(nextCompatibilityCycle);
     }
 
     void rebuild_macro_decoder()
@@ -2904,8 +2502,19 @@ private:
         last_trace_.iq_after = iq_.size();
     }
 
+    void materialize_mem_macros()
+    {
+        if constexpr (QueueRole == IcuQueueRole::Mem) {
+            if (!pending_mem_macros_.empty()) {
+                const auto words = encode_mem_macro_image(pending_mem_macros_);
+                load_raw_macro(IcuMacroQueueKind::Mem, words);
+                pending_mem_macros_.clear();
+            }
+        }
+    }
     void ensure_configured()
     {
+        materialize_mem_macros();
         if (!configured_) {
             if (!raw_imem_.empty())
                 throw StaticScheduleError("ICU raw i-MEM image must be configured before launch");
@@ -3017,9 +2626,6 @@ private:
         if constexpr (QueueRole != IcuQueueRole::Legacy) {
             return dispatch_ready_raw_entry();
         } else {
-        if (active_3d_.has_value()
-            || (!iq_.empty() && is_3d_entry(iq_.front())))
-            return tick_3d();
         if (!active_stream_nd_.empty()
             || (!iq_.empty() && std::holds_alternative<
                 IcuStreamNdInstruction<FuncInstruction>>(iq_.front()))
@@ -3069,23 +2675,11 @@ private:
         static_assert(QueueRole != IcuQueueRole::Legacy);
         // An active decoded command owns the single issue port. A following
         // raw packet stays at the IQ head until that command retires.
-        if constexpr (is_fu_loop_queue_role(QueueRole)) {
-            if (active_3d_.has_value())
-                return tick_3d();
-        }
         if constexpr (QueueRole == IcuQueueRole::Mem) {
-            if (active_write_read_2d_.has_value())
-                return tick_mem_write_read_2d();
             if (synchronized_instruction_.has_value())
                 return tick_synchronized();
         }
-        if constexpr (is_fu_loop_queue_role(QueueRole)) {
-            if (!iq_.empty() && is_3d_entry(iq_.front()))
-                return tick_3d();
-        }
         if constexpr (QueueRole == IcuQueueRole::Mem) {
-            if (!iq_.empty() && is_write_read_2d_entry(iq_.front()))
-                return tick_mem_write_read_2d();
             if (!iq_.empty() && is_synchronized_entry(iq_.front()))
                 return tick_synchronized();
         }
@@ -3105,6 +2699,35 @@ private:
         if (opcode == isa::IcuCommandOpcode::Instruction) {
             if constexpr (QueueRole == IcuQueueRole::C2cDma)
                 return dispatch_c2c_dma_packet();
+            if constexpr (is_sxm_queue_role(QueueRole)) {
+                auto length = isa::sxm_packet_length(iq_.front());
+                auto pc = iq_pcs_.front();
+                if (length > program_end_pc_ - pc)
+                    throw StaticScheduleError("truncated native SXM");
+                if (length > iq_.size()) {
+                    last_trace_.action = IcuQueueAction::PacketDecodeWait;
+                    return {};
+                }
+                std::vector<isa::SxmImemWord> packet(iq_.begin(), iq_.begin() + length);
+                auto op = isa::decode_sxm_packet(packet);
+                bool transpose = op.opcode == SxmOpcode::Transpose
+                    || op.opcode == SxmOpcode::LocalTransposeToStream;
+                const bool permute
+                    = op.opcode == SxmOpcode::Permute || op.opcode == SxmOpcode::VectorRotate;
+                if ((!transpose && !permute)
+                    || transpose != (QueueRole == IcuQueueRole::SxmTranspose))
+                    throw StaticScheduleError("SXM queue mismatch");
+                for (std::size_t i = 0; i < length; ++i) {
+                    iq_.pop_front();
+                    iq_pcs_.pop_front();
+                }
+                last_trace_.issue_pc = pc;
+                last_dispatched_pc_ = pc;
+                last_dispatched_ = op;
+                last_trace_.action = IcuQueueAction::FunctionalIssue;
+                ++issued_count_;
+                return op;
+            }
             FuncInstruction result{};
             try {
                 result = decode_native_word(iq_.front());
@@ -3150,7 +2773,7 @@ private:
         }
         if (iq_.size() < wordCount) {
             last_trace_.issue_pc = headerPc;
-            last_trace_.action = IcuQueueAction::ThreeDDecodeWait;
+            last_trace_.action = IcuQueueAction::PacketDecodeWait;
             return std::nullopt;
         }
         if (iq_pcs_.size() < wordCount || iq_pcs_[1] != headerPc + 1)
@@ -3174,8 +2797,8 @@ private:
             iq_pcs_.pop_front();
         }
         last_trace_.issue_pc = headerPc;
-        last_trace_.three_d_decode_header_pc = headerPc;
-        last_trace_.three_d_decode_word_count = wordCount;
+        last_trace_.packet_decode_header_pc = headerPc;
+        last_trace_.packet_decode_word_count = wordCount;
         last_trace_.action = IcuQueueAction::FunctionalIssue;
         last_dispatched_pc_ = headerPc;
         last_dispatched_ = result;
@@ -3546,170 +3169,6 @@ private:
             + repeat_2d_.inner_count - repeat_2d_inner_;
     }
 
-    using Icu3DInstruction =
-        typename Icu3DInstructionForRole<QueueRole>::Type;
-
-    struct Active3D {
-        Icu3DInstruction instruction{};
-        std::size_t pc{0};
-        IcuCoordinate3D coordinate{};
-        std::size_t elapsed_cycle{0};
-
-        std::size_t issue_offset() const
-        {
-            if constexpr (QueueRole != IcuQueueRole::Legacy) {
-                return detail::icu_loop_3d_issue_cycle(
-                    instruction.loop, coordinate);
-            } else {
-                return std::numeric_limits<std::size_t>::max();
-            }
-        }
-
-        bool advance() noexcept
-        {
-            if constexpr (QueueRole != IcuQueueRole::Legacy) {
-                return detail::advance_icu_coordinate_3d(
-                    instruction.loop, coordinate);
-            } else {
-                return false;
-            }
-        }
-    };
-
-    struct ActiveMemWriteRead2D {
-        MemIcuWriteRead2DInstruction instruction{};
-        std::size_t pc{0};
-        std::array<std::size_t, 2> inner{0, 0};
-        std::array<std::size_t, 2> outer{0, 0};
-        std::array<bool, 2> complete{false, false};
-        std::size_t elapsed_cycle{0};
-
-        std::size_t issue_offset(bool read) const noexcept
-        {
-            const auto index = read ? 1U : 0U;
-            const auto& strides = read
-                ? instruction.read_cycle_strides
-                : instruction.write_cycle_strides;
-            return instruction.start_wait
-                + (read ? instruction.read_start_offset : 0)
-                + inner[index] * strides[0]
-                + outer[index] * strides[1];
-        }
-
-        void advance(bool read) noexcept
-        {
-            const auto index = read ? 1U : 0U;
-            if (++inner[index] < instruction.counts[0]) return;
-            inner[index] = 0;
-            if (++outer[index] < instruction.counts[1]) return;
-            complete[index] = true;
-        }
-    };
-
-    bool try_activate_front_mem_write_read_2d()
-    {
-        if constexpr (QueueRole != IcuQueueRole::Mem) {
-            throw std::logic_error(
-                "WRITE_READ_2D is valid only on a MEM ICU");
-        } else {
-            constexpr auto wordCount =
-                isa::EncodedMemIcuWriteRead2DPacket::kWordCount;
-            const auto headerPc = iq_pcs_.front();
-            if (headerPc >= program_end_pc_
-                || wordCount > program_end_pc_ - headerPc)
-                throw StaticScheduleError(
-                    "truncated MEM WRITE_READ_2D packet");
-            if (iq_.size() < wordCount) {
-                last_trace_.action = IcuQueueAction::ThreeDDecodeWait;
-                return false;
-            }
-            isa::EncodedMemIcuWriteRead2DPacket packet{};
-            for (std::size_t word = 0; word < wordCount; ++word) {
-                if (iq_pcs_[word] != headerPc + word)
-                    throw StaticScheduleError(
-                        "MEM WRITE_READ_2D packet has a non-consecutive word PC");
-                packet.words[word] = iq_[word];
-            }
-            MemIcuWriteRead2DInstruction instruction{};
-            try {
-                instruction =
-                    isa::decode_mem_icu_write_read_2d_instruction(packet);
-            } catch (const std::exception& error) {
-                throw StaticScheduleError(std::string(
-                    "failed to decode MEM WRITE_READ_2D packet: ")
-                    + error.what());
-            }
-            if (active_3d_.has_value()
-                || active_write_read_2d_.has_value())
-                throw std::logic_error(
-                    "MEM ICU activated overlapping coarse instructions");
-            const auto points = instruction.counts[0]
-                * instruction.counts[1];
-            if (points > std::numeric_limits<std::size_t>::max() / 2)
-                throw std::overflow_error(
-                    "MEM WRITE_READ_2D point count overflows");
-            write_read_2d_remaining_points_ = points * 2;
-            active_write_read_2d_.emplace(ActiveMemWriteRead2D {
-                std::move(instruction), headerPc});
-            peak_active_3d_contexts_ = 1;
-            for (std::size_t word = 0; word < wordCount; ++word) {
-                iq_.pop_front();
-                iq_pcs_.pop_front();
-            }
-            last_trace_.three_d_decode_header_pc = headerPc;
-            last_trace_.three_d_decode_word_count = wordCount;
-            return true;
-        }
-    }
-
-    std::optional<FuncInstruction> tick_mem_write_read_2d()
-    {
-        if constexpr (QueueRole != IcuQueueRole::Mem) {
-            throw std::logic_error(
-                "WRITE_READ_2D is valid only on a MEM ICU");
-        } else {
-            if (!active_write_read_2d_.has_value()) {
-                if (!try_activate_front_mem_write_read_2d())
-                    return std::nullopt;
-            }
-            auto& active = *active_write_read_2d_;
-            const auto writeCycle = active.complete[0]
-                ? std::numeric_limits<std::size_t>::max()
-                : active.issue_offset(false);
-            const auto readCycle = active.complete[1]
-                ? std::numeric_limits<std::size_t>::max()
-                : active.issue_offset(true);
-            if (writeCycle == readCycle)
-                throw StaticScheduleError(
-                    "MEM WRITE_READ_2D violates the single-port bank contract");
-            const auto due = std::min(writeCycle, readCycle);
-            if (due < active.elapsed_cycle)
-                throw StaticScheduleError(
-                    "MEM WRITE_READ_2D missed a relative issue cycle");
-            if (due > active.elapsed_cycle) {
-                last_trace_.action = IcuQueueAction::MemWriteRead2DWait;
-                ++active.elapsed_cycle;
-                return std::nullopt;
-            }
-            const auto read = readCycle < writeCycle;
-            auto result = detail::expand_mem_icu_write_read_2d_instruction(
-                active.instruction, active.inner[read ? 1 : 0],
-                active.outer[read ? 1 : 0], read);
-            last_dispatched_ = result;
-            last_dispatched_pc_ = active.pc;
-            last_trace_.issue_pc = active.pc;
-            last_trace_.action = IcuQueueAction::MemWriteRead2DIssue;
-            ++issued_count_;
-            --write_read_2d_remaining_points_;
-            active.advance(read);
-            ++active.elapsed_cycle;
-            if (active.complete[0] && active.complete[1])
-                active_write_read_2d_.reset();
-            return result;
-        }
-    }
-
-
     void validate_imem_packet_boundary(std::size_t address) const
     {
         std::size_t pc = 0;
@@ -3719,13 +3178,8 @@ private:
                     "ICU synchronized insertion crosses an uninitialized i-MEM word");
             const auto& word = *imem_[pc];
             std::size_t packetWords = 1;
-            if (is_3d_entry(word)) {
-                packetWords = isa::fu_loop_packet_word_count<Encoded3DPacket>(word);
-            } else if constexpr (QueueRole == IcuQueueRole::Mem) {
-                if (is_write_read_2d_entry(word))
-                    packetWords =
-                        isa::EncodedMemIcuWriteRead2DPacket::kWordCount;
-                else if (is_synchronized_entry(word))
+            if constexpr (QueueRole == IcuQueueRole::Mem) {
+                if (is_synchronized_entry(word))
                     packetWords = kSynchronizedPacketWordCount;
             }
             if (packetWords > imem_.size() - pc)
@@ -3745,35 +3199,6 @@ private:
                 "ICU synchronized insertion address is not an i-MEM packet boundary");
     }
 
-    static bool is_3d_entry(const Entry& entry) noexcept
-    {
-        if constexpr (QueueRole != IcuQueueRole::Legacy) {
-            return detail::raw_icu_opcode(entry)
-                    == isa::IcuCommandOpcode::Extended
-                && (detail::raw_icu_extended_subtype(entry) == kFu3DExtendedSubtype
-                    || (QueueRole == IcuQueueRole::Mem && detail::raw_icu_extended_subtype(entry) == 11)
-                    || (isa::supports_short_icu_packet<Encoded3DPacket>
-                        && detail::raw_icu_extended_subtype(entry) >= 8
-                        && detail::raw_icu_extended_subtype(entry) <= 10));
-        } else {
-            static_cast<void>(entry);
-            return false;
-        }
-    }
-
-    static bool is_write_read_2d_entry(const Entry& entry) noexcept
-    {
-        if constexpr (QueueRole == IcuQueueRole::Mem) {
-            return detail::raw_icu_opcode(entry)
-                    == isa::IcuCommandOpcode::Extended
-                && detail::raw_icu_extended_subtype(entry)
-                    == kMemWriteRead2DExtendedSubtype;
-        } else {
-            static_cast<void>(entry);
-            return false;
-        }
-    }
-
     static bool is_synchronized_entry(const Entry& entry) noexcept
     {
         if constexpr (QueueRole != IcuQueueRole::Legacy) {
@@ -3787,264 +3212,6 @@ private:
         }
     }
 
-    template <typename IcuInstruction>
-    static IcuQueueAction three_d_action_for(bool issue)
-    {
-        if constexpr (std::is_same_v<IcuInstruction, MemIcuInstruction>)
-            return issue ? IcuQueueAction::Mem3DIssue
-                         : IcuQueueAction::Mem3DWait;
-        else if constexpr (std::is_same_v<IcuInstruction,
-                               MxmLoadIcuInstruction>)
-            return issue ? IcuQueueAction::MxmLoad3DIssue
-                         : IcuQueueAction::MxmLoad3DWait;
-        else if constexpr (std::is_same_v<IcuInstruction,
-                               MxmDequantIcuInstruction>)
-            return issue ? IcuQueueAction::MxmDequant3DIssue
-                         : IcuQueueAction::MxmDequant3DWait;
-        else if constexpr (std::is_same_v<IcuInstruction,
-                               MxmComputeIcuInstruction>)
-            return issue ? IcuQueueAction::MxmCompute3DIssue
-                         : IcuQueueAction::MxmCompute3DWait;
-        else if constexpr (std::is_same_v<IcuInstruction,
-                               VxmIcuRun2DInstruction>)
-            return issue ? IcuQueueAction::VxmRun2DIssue
-                         : IcuQueueAction::VxmRun2DWait;
-        else if constexpr (std::is_same_v<IcuInstruction,
-                               SxmIcuRun2DInstruction>)
-            return issue ? IcuQueueAction::SxmRun2DIssue
-                         : IcuQueueAction::SxmRun2DWait;
-        else
-            throw std::logic_error(
-                "ICU active 3-D instruction is invalid");
-    }
-
-    static IcuQueueAction three_d_action(
-        const Icu3DInstruction& instruction, bool issue)
-    {
-        if constexpr (QueueRole != IcuQueueRole::Legacy) {
-            return three_d_action_for<Icu3DInstruction>(issue);
-        } else {
-            static_cast<void>(instruction);
-            throw std::logic_error(
-                "a legacy ICU queue has no 3-D descriptor context");
-        }
-    }
-
-    static Icu3DInstruction decode_3d_packet(
-        const Encoded3DPacket& packet)
-    {
-        if constexpr (QueueRole == IcuQueueRole::Mem) {
-            return isa::decode_mem_icu_3d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmLoad) {
-            return isa::decode_mxm_load_icu_3d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmDequant) {
-            return isa::decode_mxm_dequant_icu_3d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmCompute) {
-            return isa::decode_mxm_compute_icu_3d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::Vxm) {
-            return isa::decode_vxm_icu_run_2d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::SxmTranspose) {
-            return isa::decode_sxm_transpose_icu_run_2d_instruction(packet);
-        } else if constexpr (QueueRole == IcuQueueRole::SxmPermute) {
-            return isa::decode_sxm_permute_icu_run_2d_instruction(packet);
-        } else {
-            static_cast<void>(packet);
-            throw std::logic_error(
-                "a legacy ICU queue cannot decode a 3-D packet");
-        }
-    }
-
-    void activate_3d(Icu3DInstruction instruction, std::size_t headerPc)
-    {
-        if constexpr (QueueRole == IcuQueueRole::Mem) {
-            detail::validate_mem_icu_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmLoad) {
-            detail::validate_mxm_load_icu_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmDequant) {
-            detail::validate_mxm_dequant_icu_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmCompute) {
-            detail::validate_mxm_compute_icu_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::Vxm) {
-            detail::validate_vxm_icu_run_2d_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::SxmTranspose) {
-            detail::validate_sxm_transpose_icu_run_2d_instruction(instruction);
-        } else if constexpr (QueueRole == IcuQueueRole::SxmPermute) {
-            detail::validate_sxm_permute_icu_run_2d_instruction(instruction);
-        } else {
-            static_cast<void>(instruction);
-            static_cast<void>(headerPc);
-            throw std::logic_error(
-                "a legacy ICU queue cannot activate a 3-D instruction");
-        }
-
-        const auto loop = instruction.loop;
-        static_assert(three_d_context_depth == 1,
-            "physical ICU queues have one active coarse-instruction context");
-        if (active_3d_.has_value())
-            throw std::logic_error(
-                "ICU activated a coarse instruction before the current instruction retired");
-        const auto points = detail::icu_loop_3d_point_count(loop);
-        if (points > std::numeric_limits<std::size_t>::max()
-                - three_d_remaining_points_)
-            throw std::overflow_error(
-                "ICU active 3-D point count overflows");
-        three_d_remaining_points_ += points;
-        active_3d_.emplace(Active3D {
-            std::move(instruction), headerPc, {}, 0});
-        peak_active_3d_contexts_ = 1;
-    }
-
-    bool try_activate_front_3d()
-    {
-        if constexpr (QueueRole != IcuQueueRole::Legacy) {
-            const auto wordCount = isa::fu_loop_packet_word_count<Encoded3DPacket>(iq_.front());
-            const auto headerPc = iq_pcs_.front();
-            if (headerPc >= program_end_pc_
-                || wordCount > program_end_pc_ - headerPc) {
-                std::ostringstream os;
-                os << "truncated FU 3-D packet at header PC " << headerPc
-                   << "; expected " << wordCount
-                   << " consecutive local i-MEM words";
-                throw StaticScheduleError(os.str());
-            }
-            if (iq_.size() < wordCount) {
-                last_trace_.action = IcuQueueAction::ThreeDDecodeWait;
-                return false;
-            }
-            if (iq_pcs_.size() < wordCount)
-                throw std::logic_error(
-                    "ICU IQ entry/PC bookkeeping diverged");
-
-            Encoded3DPacket packet{};
-            for (std::size_t word = 0; word < wordCount; ++word) {
-                if (iq_pcs_[word] != headerPc + word) {
-                    std::ostringstream os;
-                    os << "FU 3-D packet at header PC " << headerPc
-                       << " has a non-consecutive word PC";
-                    throw StaticScheduleError(os.str());
-                }
-                packet.words[word] = iq_[word];
-            }
-
-            Icu3DInstruction instruction{};
-            try {
-                instruction = decode_3d_packet(packet);
-            } catch (const std::exception& error) {
-                std::ostringstream os;
-                os << "failed to decode FU 3-D packet at header PC "
-                   << headerPc << ": " << error.what();
-                throw StaticScheduleError(os.str());
-            }
-
-            activate_3d(std::move(instruction), headerPc);
-            for (std::size_t word = 0; word < wordCount; ++word) {
-                iq_.pop_front();
-                iq_pcs_.pop_front();
-            }
-            last_trace_.three_d_decode_header_pc = headerPc;
-            last_trace_.three_d_decode_word_count = wordCount;
-            return true;
-        } else {
-            throw std::logic_error(
-                "a legacy ICU queue has no 3-D packet entry");
-        }
-    }
-
-    FuncInstruction expand_3d(const Active3D& active) const
-    {
-        if constexpr (QueueRole == IcuQueueRole::Mem) {
-            return detail::expand_mem_icu_instruction(
-                active.instruction, active.coordinate);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmLoad) {
-            return detail::expand_mxm_load_icu_instruction(
-                active.instruction, active.coordinate);
-        } else if constexpr (QueueRole == IcuQueueRole::MxmDequant) {
-            return active.instruction.instruction;
-        } else if constexpr (QueueRole == IcuQueueRole::MxmCompute) {
-            return detail::expand_mxm_compute_icu_instruction(
-                active.instruction, active.coordinate);
-        } else if constexpr (QueueRole == IcuQueueRole::Vxm) {
-            return active.instruction.instruction;
-        } else if constexpr (is_sxm_queue_role(QueueRole)) {
-            auto result = active.instruction.instruction;
-            if (result.opcode == SxmOpcode::VectorRotate)
-                result.shift_distance = active.instruction.rotation_at(active.coordinate.index[1]);
-            if (result.opcode == SxmOpcode::Permute
-                && active.instruction.permute_map_stride != 0) {
-                const auto linearIndex = active.coordinate.index[0]
-                    + active.instruction.loop.counts[0]
-                        * active.coordinate.index[1];
-                const auto delta = linearIndex
-                    * active.instruction.permute_map_stride;
-                for (auto& lane : result.permute_map)
-                    if (lane != SxmInstruction::kZeroFill)
-                        lane = (lane + delta)
-                            % SxmInstruction::kTotalLanes;
-            }
-            return result;
-        } else {
-            static_cast<void>(active);
-            throw std::logic_error(
-                "a legacy ICU queue cannot expand a 3-D descriptor");
-        }
-    }
-
-    std::optional<FuncInstruction> tick_3d()
-    {
-        if (!active_stream_nd_.empty() || (active_macro_count_ != 0)
-            || synchronized_instruction_.has_value())
-            throw StaticScheduleError(
-                "ICU queue mixes an in-flight 3-D instruction with legacy commands");
-
-        bool decodeWait = false;
-        if (!active_3d_.has_value() && !iq_.empty()) {
-            if (is_3d_entry(iq_.front())) {
-                decodeWait = !try_activate_front_3d();
-            }
-        }
-
-        if (!active_3d_.has_value()) {
-            if (decodeWait)
-                last_trace_.action = IcuQueueAction::ThreeDDecodeWait;
-            return std::nullopt;
-        }
-        if (active_3d_->issue_offset() > active_3d_->elapsed_cycle) {
-            last_trace_.action =
-                three_d_action(active_3d_->instruction, false);
-            ++active_3d_->elapsed_cycle;
-            return std::nullopt;
-        }
-        if (active_3d_->issue_offset() < active_3d_->elapsed_cycle)
-            throw StaticScheduleError(
-                "ICU 3-D expansion missed a relative issue offset");
-
-        auto due = std::move(*active_3d_);
-        active_3d_.reset();
-
-        auto result = expand_3d(due);
-        last_dispatched_ = result;
-        last_dispatched_pc_ = due.pc;
-        last_trace_.issue_pc = due.pc;
-        last_trace_.action = three_d_action(due.instruction, true);
-        ++issued_count_;
-        --three_d_remaining_points_;
-        if (due.advance()) {
-            ++due.elapsed_cycle;
-            active_3d_.emplace(std::move(due));
-        }
-        return result;
-    }
-
-
-    std::size_t three_d_remaining_points() const noexcept
-    {
-        return three_d_remaining_points_;
-    }
-
-    std::size_t write_read_2d_remaining_points() const noexcept
-    {
-        return write_read_2d_remaining_points_;
-    }
 
     static void validate_stream_nd_schedule(
         const IcuStreamNdSchedule& schedule)
@@ -4518,6 +3685,8 @@ private:
     std::size_t queue_control_wait_cycles_{0};
     std::size_t queue_control_physical_cycles_{0};
     std::size_t raw_macro_word_count_{0};
+    std::optional<FuncInstruction> host_last_native_{};
+    std::vector<MemMacro> pending_mem_macros_{};
     bool raw_macro_mode_{false};
     std::unique_ptr<MacroDecoder> macro_decoder_{};
     std::deque<Entry> iq_{};
@@ -4539,11 +3708,6 @@ private:
         std::vector<ActiveStreamNd>, LaterStreamNdIssue>
         active_stream_nd_{};
     std::size_t stream_nd_remaining_points_{0};
-    std::optional<Active3D> active_3d_{};
-    std::optional<ActiveMemWriteRead2D> active_write_read_2d_{};
-    std::size_t three_d_remaining_points_{0};
-    std::size_t write_read_2d_remaining_points_{0};
-    std::size_t peak_active_3d_contexts_{0};
     std::optional<IcuSynchronizedInstruction<FuncInstruction>>
         synchronized_instruction_{};
     std::optional<std::size_t> synchronized_descriptor_pc_{};

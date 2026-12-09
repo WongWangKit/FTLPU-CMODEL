@@ -37,8 +37,8 @@ three-bit operand selectors respectively. Selectors 9-15 are rejected.
 Bits 0-51 and the 32-bit immediate retain their old meanings, including
 local scalar write at bit 51. Existing packets remain bit-identical.
 New packets require the updated decoder; an old decoder is not compatible
-with the extension. The ICU RUN_2D packet transports the complete control
-word without a new instruction type or an increased instruction length.
+with the extension. The current executable path uses native VXM commands. See the
+[FU frontend specification](fu_instruction_frontends.zh-CN.md) for packaging.
 
 ## Software and validation
 

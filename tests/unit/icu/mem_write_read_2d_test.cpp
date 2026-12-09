@@ -28,25 +28,17 @@ struct Issue {
     ftlpu::MemInstruction instruction;
 };
 
-std::vector<Issue> run(ftlpu::MemIcuWriteRead2DInstruction descriptor,
-    bool encoded = false)
+std::vector<Issue> run(ftlpu::MemIcuWriteRead2DInstruction descriptor, unsigned copies = 1)
 {
     using namespace ftlpu;
     InstructionControlUnit icu;
     const auto index = InstructionControlUnit::mem_queue(
         Hemisphere::East, 0, 0);
-    if (encoded)
-        icu.mem_iq(index).push_encoded_mem_write_read_2d_packet(
-            ftlpu::isa::encode_mem_icu_write_read_2d_instruction(
-                descriptor));
-    else
+    for (unsigned i = 0; i < copies; ++i)
         icu.enqueue_mem_write_read_2d(index, descriptor);
+    icu.prime_raw_macro_frontends();
     auto& queue = icu.mem_iq(index);
-    require(queue.imem_occupancy() == 3,
-        "WRITE_READ_2D must occupy exactly three 96-bit i-MEM words");
-    require(queue.iq_depth == 16,
-        "WRITE_READ_2D must fit the physical 16-word IQ");
-
+    require(queue.raw_macro_mode(), "MEM schedule did not install macro image");
     std::vector<Issue> issues;
     for (std::size_t step = 0; step < 256 && !queue.done(); ++step) {
         const auto cycle = queue.cycle();
@@ -54,7 +46,7 @@ std::vector<Issue> run(ftlpu::MemIcuWriteRead2DInstruction descriptor,
             issues.push_back({cycle, *instruction});
     }
     require(queue.done(), "WRITE_READ_2D did not retire");
-    require(issues.size() == 2 * descriptor.counts[0]
+    require(issues.size() == copies * 2 * descriptor.counts[0]
             * descriptor.counts[1],
         "WRITE_READ_2D issued the wrong number of FU instructions");
     return issues;
@@ -65,7 +57,6 @@ std::vector<Issue> run(ftlpu::MemIcuWriteRead2DInstruction descriptor,
 int main() try
 {
     using namespace ftlpu;
-    using namespace ftlpu::isa;
 
     // One Q-projection staging group: 4 rows x 2 lanes first receive MXM
     // results; each row is then read toward a RoPE input stream selected by
@@ -74,14 +65,6 @@ int main() try
         2, {4, 2}, {1, 4}, {1, 4}, 12,
         100, {1, 4}, StreamId::West(0).packed(),
         StreamId::East(0).packed(), 1};
-    const auto packet = encode_mem_icu_write_read_2d_instruction(qGroup);
-    const auto decoded = decode_mem_icu_write_read_2d_instruction(packet);
-    require(decoded.counts == qGroup.counts
-            && decoded.read_start_offset == qGroup.read_start_offset
-            && decoded.address_strides == qGroup.address_strides
-            && decoded.read_stream_outer_stride
-                == qGroup.read_stream_outer_stride,
-        "WRITE_READ_2D codec roundtrip failed");
     const auto serial = run(qGroup);
     for (std::size_t index = 0; index < 8; ++index) {
         require(serial[index].instruction.opcode == MemOpcode::Write
@@ -97,6 +80,9 @@ int main() try
     }
     require(serial[8].cycle - serial[0].cycle == 12,
         "WRITE_READ_2D did not honor read_start_offset");
+    const auto twoGroups = run(qGroup, 2);
+    require(twoGroups[serial.size()].cycle == serial.back().cycle + 1 + qGroup.start_wait,
+        "second MEM sweep lost its queue-relative start");
     auto noWait = qGroup;
     noWait.start_wait = 0;
     require(serial[0].cycle - run(noWait)[0].cycle == 2,
@@ -107,7 +93,7 @@ int main() try
     interleaved.write_cycle_strides = {2, 8};
     interleaved.read_cycle_strides = {2, 8};
     interleaved.read_start_offset = 1;
-    const auto alternating = run(interleaved, true);
+    const auto alternating = run(interleaved);
     for (std::size_t index = 0; index < alternating.size(); ++index) {
         require(alternating[index].instruction.opcode
                 == (index % 2 == 0 ? MemOpcode::Write : MemOpcode::Read),
@@ -121,23 +107,16 @@ int main() try
     auto conflict = interleaved;
     conflict.read_start_offset = 2;
     require_throws([&] {
-        static_cast<void>(encode_mem_icu_write_read_2d_instruction(conflict));
+        detail::validate_mem_icu_write_read_2d_instruction(conflict);
     }, "same-cycle single-port conflict was accepted");
 
     auto reused = qGroup;
     reused.address_strides[1] = 0;
     require_throws([&] {
-        static_cast<void>(encode_mem_icu_write_read_2d_instruction(reused));
+        detail::validate_mem_icu_write_read_2d_instruction(reused);
     }, "unproved row overwrite was accepted");
 
-    auto badPacket = packet;
-    badPacket.words[2].lanes[2] |= std::uint32_t {1} << 31;
-    require_throws([&] {
-        static_cast<void>(decode_mem_icu_write_read_2d_instruction(
-            badPacket));
-    }, "nonzero reserved bit was accepted");
-
-    std::cout << "MEM WRITE_READ_2D codec and raw queue test passed\n";
+    std::cout << "MEM WRITE_READ_2D macro issue test passed\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "MEM WRITE_READ_2D test failed: " << error.what() << '\n';

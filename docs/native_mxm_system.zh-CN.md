@@ -70,10 +70,7 @@ MXM 的第 c 个结果列映射到第 c 个 SL，每个 lane 保存一个输出�
 参数、权重与 Dequant 的采样同样按 3 拍逐 SL 错开。Backend 和结果返回按 1 拍逐列错开。
 上表是本模型时钟沿约定；下游 FU 读取输出 SR 还需要下一拍及实际布线路径延迟。
 
-MEM 用 `MemInstruction::Read(...).with_delay3()`，或
-`MemIcuInstruction::Read3D(...).with_delay3()` 对齐输入。原始编码 bit 30 是 `delay3`；
-packed Macro 的完整原始指令保留此位。FU 3D 使用扩展 subtype 11 表示 3 拍传播，
-其余字段不变；普通 subtype 2 和短包 8/9/10 仍是 1 拍。
+MEM macro 的原生模板可用 `MemInstruction::Read(...).with_delay3()` 对齐输入。bit 30 保存在完整模板中，同一读指令在相邻 SL 间错开三拍。
 MXM 输出写回通常使用 1 拍 MEM 指令，因为输出相邻 SL 相差 1 拍。
 最后一条 3 拍指令在 L 发射后，同一队列切回 1 拍最早是 `L + 1 + 2*(S-1)`。
 
@@ -92,9 +89,9 @@ MEM 的输入/输出基址、token 数仍由现有任务绑定器更新。任务
 原来的四拍 Gate 权重绑定及 `gate_hit_cycle_advance` 属于旧格式，会明确拒绝；
 新模板必须显式安排新版 Matrix Load/Dequant。
 
-Routing descriptor 使用 `RCU4` 容器，原生 MXM expert 程序要求 routing capability 10。
-独立整机程序可通过 `encode_mxm_program_image` 产生 `NMX1` 镜像，使用
-`ProgramStorage::NativeMxm`、`IcuQueueMode::Native` 经原有 DDR/DMA ProgramLoader 加载。
+含新版 MXM 的 expert 使用 `RCU6`，内含 `NMX2`。VXM 专用模板可使用 `RCU5`。
+独立整机程序通过 `encode_mxm_program_image` 产生 `NMX2`，使用
+`ProgramStorage::NativeMxm`、`IcuQueueMode::Macro` 经 DDR/DMA ProgramLoader 加载。
 镜像中的 unit 必须与 `ProgramImage::queue_index` 一致，字宽为 4 byte。
 旧 MXM iMEM 镜像会被拒绝。旧 kernel 的性能数字不适用于新接口。
 

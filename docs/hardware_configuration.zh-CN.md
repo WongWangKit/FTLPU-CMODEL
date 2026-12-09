@@ -75,7 +75,7 @@ ICU 参数也由同一 JSON 生成，CModel 的实际队列模板与 SOFTWARE �
 
 修改物理配置后，两工程须使用同一文件重新配置和构建（CMake 参数 `-DFTLPU_HARDWARE_CONFIG=<JSON绝对路径>`），再以该文件作为 SOFTWARE 的 `--target-config` 重新编译程序。配置文件变化会触发 CMake 重新生成头文件；不必再修改 `hardware_params.hpp` 或队列模板。
 
-校验包括正整数及范围、IQ 不大于 i-MEM、reservoir 至少 2 字、解码窗口至多 64 bit；C++ 还按实际 codec 检查 IQ 能容纳完整包。指令字宽与 256-bit Context 是当前编码约束，虽列在配置中，但不允许任意改值。Native FU3D/Run2D 的单 Context 执行语义、包字段布局和固定单发射能力仍是实现约束，增加 JSON 数字不会增加这些能力。同类队列共用深度，尚无逐队列编号覆盖。
+校验包括正整数及范围、IQ 不大于 i-MEM、reservoir 至少 2 字、解码窗口至多 64 bit；C++ 还按实际 codec 检查 IQ 能容纳完整包。指令字宽与 256-bit Context 是当前编码约束，虽列在配置中，但不允许任意改值。MXM 和 MEM 使用各自的 macro context 容量，SXM、VXM 走 native 发射。同类队列共用深度，尚无逐队列编号覆盖。
 
 现有容器已保存的 i-MEM 和 MEM/MXM Context 几何继续参与原 ABI/容量校验。本次不改变 v39 布局；IQ、C2C 存储、Macro 前端及相关时序仍是构建期参数，未新增容器字段。编译器会拒绝 `--target-config` 中与当前构建不一致的这些参数，并提示重建，避免无效覆盖被忽略。跨前端配置搬运旧二进制不能作为已验证用法，应配套重建并重新编译、验证程序。
 

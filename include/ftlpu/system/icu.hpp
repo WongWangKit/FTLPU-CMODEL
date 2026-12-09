@@ -11,7 +11,7 @@
 #include "ftlpu/icu/distributed_queue.hpp"
 #include "ftlpu/icu/common_barrier.hpp"
 #include "ftlpu/icu/queue_completion.hpp"
-#include "ftlpu/icu/fu_3d_instruction.hpp"
+#include "ftlpu/icu/mem_write_read.hpp"
 #include "ftlpu/icu/location.hpp"
 #include "ftlpu/mem/mem_array.hpp"
 #include "ftlpu/mxm/mxm.hpp"
@@ -394,8 +394,8 @@ public:
                 throw std::invalid_argument("native VXM image geometry");
             break;
         case ProgramStorage::NativeMxm:
-            if (image.word_bytes()!=4 || image.word_count()<12 || image.word_count()>12+7*4096
-                || image.queue_index>=kMxmQueues || image.mode!=IcuQueueMode::Native)
+            if (image.word_bytes()!=4 || image.word_count()<12 || image.word_count()>12+5*4096
+                || image.queue_index>=kMxmQueues || image.mode!=IcuQueueMode::Macro)
                 throw std::invalid_argument("native MXM program image geometry");
             break;
         case ProgramStorage::Imem: case ProgramStorage::TransportImem:
@@ -780,18 +780,9 @@ public:
             vxm_queues_[alu].push_instruction(instruction);
             return;
         }
-        vxm_queues_[alu].push_vxm_run_2d(
-            VxmIcuRun2DInstruction::Run2D(
-                0,
-                {1, 1}, {1, 1}, std::move(instruction)));
+        vxm_queues_[alu].push_instruction(std::move(instruction));
     }
 
-    void enqueue_vxm_run_2d(
-        std::size_t alu, VxmIcuRun2DInstruction instruction)
-    {
-        check_vxm_queue(alu);
-        vxm_queues_[alu].push_vxm_run_2d(std::move(instruction));
-    }
 
     void enqueue_vxm(
         std::size_t alu,
@@ -830,13 +821,6 @@ public:
         mem_queues_[column].push_instruction(instruction);
     }
 
-    void enqueue_mem_3d(
-        std::size_t column,
-        MemIcuInstruction instruction)
-    {
-        check_mem_queue(column);
-        mem_queues_[column].push_mem_3d(std::move(instruction));
-    }
 
     void enqueue_mem_write_read_2d(
         std::size_t column,
@@ -1026,14 +1010,6 @@ public:
         mxm_load_queues_[mxm].push_nop(cycles);
     }
 
-    void enqueue_mxm_load_3d(
-        std::size_t mxm,
-        MxmLoadIcuInstruction instruction)
-    {
-        check_mxm_queue(mxm);
-        mxm_load_queues_[mxm].push_mxm_load_3d(
-            std::move(instruction));
-    }
 
     void enqueue_mxm_dequant(
         std::size_t mxm,
@@ -1043,14 +1019,6 @@ public:
         mxm_dequant_queues_[mxm].push_instruction(instruction);
     }
 
-    void enqueue_mxm_dequant_3d(
-        std::size_t mxm,
-        MxmDequantIcuInstruction instruction)
-    {
-        check_mxm_queue(mxm);
-        mxm_dequant_queues_[mxm].push_mxm_dequant_3d(
-            std::move(instruction));
-    }
 
     void enqueue_mxm_dequant_nop(std::size_t mxm, std::size_t cycles)
     {
@@ -1133,14 +1101,6 @@ public:
             schedule, std::move(instruction));
     }
 
-    void enqueue_mxm_compute_3d(
-        std::size_t mxm,
-        MxmComputeIcuInstruction instruction)
-    {
-        check_mxm_queue(mxm);
-        mxm_compute_queues_[mxm].push_mxm_compute_3d(
-            std::move(instruction));
-    }
 
     void enqueue_mxm_compute_nop(std::size_t mxm, std::size_t cycles)
     {
@@ -1187,10 +1147,7 @@ public:
             throw std::invalid_argument("ICU SXM transpose queue requires a Transpose instruction");
         }
         const auto side = hemisphere_index(hemisphere);
-        sxm_transpose_queues_[side].push_sxm_run_2d(
-            SxmIcuRun2DInstruction::Run2D(
-                0,
-                {1, 1}, {1, 1}, std::move(instruction)));
+        sxm_transpose_queues_[side].push_instruction(std::move(instruction));
     }
 
     void enqueue_sxm_transpose_tile_program(Hemisphere hemisphere,
@@ -1215,10 +1172,7 @@ public:
             throw std::invalid_argument("ICU SXM permute queue requires a Permute instruction");
         }
         const auto side = hemisphere_index(hemisphere);
-        sxm_permute_queues_[side].push_sxm_run_2d(
-            SxmIcuRun2DInstruction::Run2D(
-                0,
-                {1, 1}, {1, 1}, std::move(instruction)));
+        sxm_permute_queues_[side].push_instruction(std::move(instruction));
     }
 
     void enqueue_sxm_permute_tile_program(Hemisphere hemisphere,
@@ -2468,10 +2422,6 @@ private:
     std::vector<RoutingDescriptor> routing_descriptors_{};
     std::set<std::uint32_t> routing_event_instances_{},routing_event_ids_{};
     std::array<VxmIcu, kVxmQueues> vxm_queues_{};
-    // Legacy VXM/SXM builders still describe positions in a compiler-side
-    // program timeline. These cursors exist only while translating that API:
-    // gaps become local-iMEM NOPs and every hardware RUN_2D packet starts at
-    // relative cycle zero. They are never consulted by the runtime ICU.
     std::array<MemIcu, kMemQueues> mem_queues_{};
     // Separate bounded native transport control RAM. It shares the physical
     // bank issue port, never the raw Macro decoder or its logical clock.

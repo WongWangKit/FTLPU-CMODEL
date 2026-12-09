@@ -1,5 +1,7 @@
 # Selectable cross-superlane SXM transpose
 
+> 本文保留原版本的实现或测试记录。当前 FU 的程序格式、发射路径和迁移要求见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
+
 The default remains `SxmTransposeArchitecture::LocalBlocks`: existing local
 transpose plus block permute, with unchanged scheduling and data semantics.
 Select the additional implementation when constructing the CModel:

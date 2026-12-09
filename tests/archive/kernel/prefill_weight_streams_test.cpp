@@ -1,5 +1,4 @@
 #include "ftlpu/core/bf16.hpp"
-#include "ftlpu/icu/fu_3d_codec.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 
 #include <algorithm>
@@ -68,21 +67,14 @@ public:
     }
     void columnBlock(std::size_t cycle, std::size_t buffer, float s) {
         if (cycle < loadCursor) throw std::logic_error("column load queue overlap");
-        IcuLoop3D loop{};
-        loop.wait_cycle = cycle - loadCursor;
-        loop.counts = {T, 1, 1};
-        loop.cycle_strides = {1, T, T};
-        auto instruction = MxmLoadIcuInstruction::Load3D(loop, buffer,
-            MxmIcuBufferMode::Fixed, 0, {1, 0, 0}, weightStream);
-        instruction.opcode = MxmLoadIcuOpcode::LoadColumn3D;
-        const auto decoded = isa::decode_mxm_load_icu_3d_instruction(
-            isa::encode_mxm_load_icu_shortest_instruction(instruction));
-        icu.enqueue_mxm_load_3d(0, decoded);
-        icu.enqueue_mxm_dequant_3d(0,
-            MxmDequantIcuInstruction::Dequant3D(loop, MxmDequantInstruction::Scale(s)));
-        for (std::size_t i = 0; i < T; ++i)
-            loadOps.push_back(MxmControlInstruction::IWColumn(buffer, i / 8, i % 8,
-                MxmWeightInputMode::Int8DequantBf16, weightStream));
+        icu.enqueue_mxm_load_nop(0, cycle-loadCursor);
+        icu.enqueue_mxm_dequant_nop(0, cycle-loadCursor);
+        for (std::size_t i=0;i<T;++i) {
+            auto op=MxmControlInstruction::IWColumn(buffer,i/8,i%8,MxmWeightInputMode::Int8DequantBf16,weightStream);
+            icu.enqueue_mxm(0,op);
+            icu.enqueue_mxm_dequant(0,MxmDequantInstruction::Scale(s));
+            loadOps.push_back(op);
+        }
         loadCursor = cycle + T;
         end = std::max(end, loadCursor);
     }
@@ -195,13 +187,11 @@ Result run(std::size_t tokens, std::size_t streams, const std::filesystem::path&
         }
         const auto& control = system->mxm_unit(0).control();
         const auto loadAction = system->icu().mxm_load_iq(0).last_trace().action;
-        const bool loading = loadAction == IcuQueueAction::FunctionalIssue
-            || loadAction == IcuQueueAction::MxmLoad3DIssue;
+        const bool loading = loadAction == IcuQueueAction::FunctionalIssue;
         const bool computing = control.compute_active(0);
         if (loading) {
             const auto dqAction = system->icu().mxm_dequant_iq(0).last_trace().action;
-            if (dqAction != IcuQueueAction::FunctionalIssue
-                && dqAction != IcuQueueAction::MxmDequant3DIssue)
+            if (dqAction != IcuQueueAction::FunctionalIssue)
                 throw std::logic_error("load lacks matching real dequant issue");
             const auto& load = schedule.loadOps.at(result.loadCycles);
             ++result.loadCycles;
@@ -270,7 +260,7 @@ int main(int argc, char** argv) try {
     if (!directory.empty()) {
         std::filesystem::create_directories(directory);
         summary.open(directory / "summary.json");
-        summary << "{\"scope\":\"resident-MEM projection; one physical MXM; one-stream LOAD_COLUMN_3D and eight-stream legacy IW; not whole-layer compiler lowering\","
+        summary << "{\"scope\":\"resident-MEM projection; one physical MXM; one-stream column loads and eight-stream legacy IW; not whole-layer compiler lowering\","
             << "\"k\":" << K << ",\"n\":" << N << ",\"cases\":[\n";
     }
     bool first = true;

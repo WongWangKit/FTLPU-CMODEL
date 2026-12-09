@@ -66,11 +66,6 @@ void run(Hemisphere side, bool from_mxm)
     const auto rotate = load+distance_to_mem;
     const auto write = rotate+S+distance_to_mem;
     const auto output_read = write+beats+S;
-    const IcuLoop3D domain{0, {K,S,1}, {1,K,beats}};
-    const auto column_then_block = [](std::size_t base) {
-        return MemIcuAddress3D::Affine(base, {static_cast<std::int64_t>(S),1,0});
-    };
-
     for (std::size_t p = 0; p < 2; ++p) {
         for (std::size_t r = 0; r < beats; ++r)
             for (std::size_t sl = 0; sl < S; ++sl)
@@ -80,39 +75,29 @@ void run(Hemisphere side, bool from_mxm)
 
         const auto src = InstructionControlUnit::mem_queue(side,p,0);
         const auto tmp = InstructionControlUnit::mem_queue(side,2+p,0);
-        icu.enqueue_mem_nop(src,read);
-        icu.enqueue_mem(src,MemInstruction::Read(source_row,StreamId::East((from_mxm ? 0 : 16)+p)).with_delay3(from_mxm));
-        icu.enqueue_mem_repeat(src,beats-1,1,1);
-        icu.enqueue_mem_nop(src,write-read-beats);
-        icu.enqueue_mem_3d(src,MemIcuInstruction::DiagonalWrite3D(
-            domain,column_then_block(result_row),StreamId::West(6+p)));
-        icu.enqueue_mem_nop(src,output_read-write-beats);
-        // An ordinary common-address read now returns the dense transposed row.
-        icu.enqueue_mem_3d(src,MemIcuInstruction::Read3D(
-            domain,column_then_block(result_row),StreamId::East(24+p)));
-
-        icu.enqueue_mem_nop(tmp,save);
-        icu.enqueue_mem_3d(tmp,MemIcuInstruction::Write3D(
-            domain,column_then_block(scratch_row),StreamId::West(2+p)));
-        icu.enqueue_mem_nop(tmp,load-save-beats);
-        for (std::size_t h=0; h<S; ++h) {
-            const auto start = scratch_row + (S-h)%S;
-            icu.enqueue_mem_3d(tmp,MemIcuInstruction::DiagonalRead3D(
-                {0,{K,1,1},{1,K,K}},column_then_block(start),StreamId::East(20+p)));
-        }
+        auto emit=[&](auto q, std::size_t at, std::size_t count, std::int64_t step,
+                      std::size_t outer, std::int64_t stride, MemInstruction op) {
+            icu.enqueue_mem_macro(q,{at,count,1,step,outer,count,stride,IcuInductionTarget::MemAddress},op);
+        };
+        emit(src,read,beats,1,1,0,MemInstruction::Read(source_row,StreamId::East((from_mxm ? 0 : 16)+p)).with_delay3(from_mxm));
+        emit(src,write,K,S,S,1,MemInstruction::DiagonalWrite(result_row,StreamId::West(6+p)));
+        emit(src,output_read,K,S,S,1,MemInstruction::Read(result_row,StreamId::East(24+p)));
+        emit(tmp,save,K,S,S,1,MemInstruction::Write(scratch_row,StreamId::West(2+p)));
+        for (std::size_t h=0; h<S; ++h)
+            emit(tmp,load+h*K,K,S,1,0,MemInstruction::DiagonalRead(scratch_row+(S-h)%S,StreamId::East(20+p)));
     }
-
+    icu.prime_raw_macro_frontends();
     const auto t = SxmInstruction::LocalTranspose({(from_mxm ? StreamId::West(16) : StreamId::East(16)).packed()}, {StreamId::West(2).packed()});
     icu.enqueue_sxm_transpose_nop(side,transpose);
-    icu.sxm_transpose_iq(side).push_sxm_run_2d(
-        SxmIcuRun2DInstruction::Run2D(0,{S,1},{K,1},t));
+    for (std::size_t block=0;block<S;++block) {
+        if(block) icu.enqueue_sxm_transpose_nop(side,K-1);
+        icu.enqueue_sxm_transpose(side,t);
+    }
     icu.enqueue_sxm_permute_nop(side,rotate);
-    const auto op = SxmInstruction::VectorRotate({StreamId::East(20).packed()},
-        {StreamId::West(6).packed()},0);
-    auto diagonal = SxmIcuRun2DInstruction::Run2D(0,{K,S},{1,K},op);
-    diagonal.rotate_next_diagonal = true;
-    icu.sxm_permute_iq(side).push_sxm_run_2d(diagonal);
-
+    for (std::size_t block=0;block<S;++block)
+        for (std::size_t i=0;i<K;++i)
+            icu.enqueue_sxm_permute(side,SxmInstruction::VectorRotate({StreamId::East(20).packed()},
+                {StreamId::West(6).packed()},(S-block)%S));
     const auto out = system->sxm_unit(side).ports().output_column(StreamDirection::West);
     TspSliceSystem::LogSinks sinks{};
     sinks.capture_mem_trace = true;
@@ -189,74 +174,22 @@ void run(Hemisphere side, bool from_mxm)
     check(icu.program_queues_done() && system->program_resources_drained(),"system failed to drain");
 }
 
-void check_raw_macro(IcuMacroQueueKind kind, const SxmInstruction& op, std::size_t interval)
-{
-    // A V1 record starts at 20 with three inner repetitions; no induced operand.
-    std::vector<IcuRawImemWord96> image(2);
-    image[0].lanes[0]=0x17;
-    unsigned bit=0;
-    auto put = [&](std::uint32_t bits, unsigned width) {
-        for (unsigned i=0; i<width; ++i,++bit)
-            if ((bits>>i)&1u) image[1].lanes[bit/32] |= 1u << (bit%32);
-    };
-    put(0,3); put(20,32); put(0,1); put(0,1);
-    put(isa::encode_sxm_stream_operand(op),isa::kSxmStreamOperandBits);
-    put(1,2); put(static_cast<unsigned>(IcuInductionTarget::None),2);
-    put(2,11); put(interval-1,8); put(0,10);
-    auto test = [&](auto& queue) {
-        queue.load_raw_macro(kind,image);
-        for (unsigned tick=0; tick<100 && !queue.raw_macro_ready(); ++tick)
-            queue.prefetch_raw_macro();
-        check(queue.raw_macro_ready(),"SXM raw macro prime");
-        queue.launch();
-        for (std::size_t t=0; t<=21+2*interval; ++t) {
-            auto issued=queue.tick();
-            const bool expected=t==20 || t==20+interval || t==20+2*interval;
-            check(issued.has_value()==expected,"raw macro issue cycle");
-            if (issued) check(issued->opcode==op.opcode && issued->shift_distance==op.shift_distance
-                && issued->src_streams==op.src_streams && issued->dst_streams==op.dst_streams,
-                "raw macro changed native operands");
-        }
-    };
-    auto icu=std::make_unique<InstructionControlUnit>();
-    if (kind==IcuMacroQueueKind::SxmTranspose) test(icu->sxm_transpose_iq(Hemisphere::East));
-    else test(icu->sxm_permute_iq(Hemisphere::East));
-}
-
 void check_packets()
 {
     const auto store = MemInstruction::DiagonalWrite(result_row+S-1,StreamId::West(6));
     const auto decoded = isa::decode_mem_instruction(isa::encode_mem_instruction(store));
     check(decoded.opcode==store.opcode && decoded.address==store.address && decoded.stream==store.stream,
         "native diagonal write");
-    const auto write_desc = MemIcuInstruction::DiagonalWrite3D(
-        {0,{2,2,2},{1,2,4}}, MemIcuAddress3D::Affine(result_row,{1,2,4}), store.stream_id());
-    const auto full_write = isa::decode_mem_icu_3d_instruction(isa::encode_mem_icu_3d_instruction(write_desc));
-    check(detail::expand_mem_icu_instruction(full_write,{{1,1,1}}).opcode == store.opcode,
-        "full diagonal write descriptor");
     const auto read = MemInstruction::DiagonalRead(scratch_row+S-1,StreamId::West(3));
     const auto native = isa::decode_mem_instruction(isa::encode_mem_instruction(read));
     check(native.opcode == read.opcode && native.address == read.address
         && native.stream == read.stream,"native diagonal read");
-    const auto desc = MemIcuInstruction::DiagonalRead3D({0,{2,2,2},{1,2,4}},
-        MemIcuAddress3D::Affine(scratch_row,{1,2,4}),StreamId::West(3));
-    const auto full = isa::decode_mem_icu_3d_instruction(isa::encode_mem_icu_3d_instruction(desc));
-    const auto expanded = detail::expand_mem_icu_instruction(full,{{1,1,1}});
-    check(expanded.opcode == read.opcode && expanded.address == scratch_row+7
-        && expanded.stream == read.stream,"full diagonal read descriptor");
     for (auto planes : {1u, 2u}) {
         const auto op = SxmInstruction::VectorRotate({0},{4},S-1,planes);
         const auto raw = isa::decode_sxm_instruction(isa::encode_sxm_instruction(op));
         check(raw.opcode==op.opcode && raw.shift_distance==S-1 && raw.src_streams==op.src_streams,"raw rotate");
-        for (auto counts : {std::array<std::size_t,2>{1,1}, {5,1}, {2,3}}) {
-            auto run = SxmIcuRun2DInstruction::Run2D(0,counts,{1,9},op);
-            auto packet=isa::encode_sxm_permute_icu_run_2d_instruction(run);
-            auto decoded=isa::decode_sxm_permute_icu_run_2d_instruction(packet);
-            check(decoded.loop.counts==run.loop.counts && decoded.instruction.shift_distance==S-1
-                && decoded.instruction.dst_streams==op.dst_streams,"P RUN packet");
-            if (counts[0]==1 && counts[1]==1)
-                check(isa::fu_loop_packet_word_count(packet)==1,"singleton must consume one P queue word");
-        }
+        auto packet=isa::encode_sxm_packet(op);
+        check(packet.size()==1 && isa::decode_sxm_packet(packet).shift_distance==op.shift_distance,"native SXM rotation");
     }
 }
 } // namespace
@@ -264,8 +197,6 @@ void check_packets()
 int main()
 try {
     check_packets();
-    check_raw_macro(IcuMacroQueueKind::SxmTranspose,SxmInstruction::LocalTranspose({2},{6}),K);
-    check_raw_macro(IcuMacroQueueKind::SxmPermute,SxmInstruction::VectorRotate({4},{8},S-1),1);
     // This identity-MXM fixture uses the 4 x 8 MXM stream assignment.
     // Other geometries source the same BF16 vectors directly from MEM.
     run(Hemisphere::East,S == 4 && K == 8);

@@ -99,9 +99,7 @@ public:
         pad(transpose_, cycle, [&](std::size_t n) {
             icu_.enqueue_sxm_transpose_nop(hemisphere_, n);
         });
-        icu_.sxm_transpose_iq(hemisphere_).push_sxm_run_2d(
-            ftlpu::SxmIcuRun2DInstruction::Run2D(
-                0, {count, 1}, {1, 1}, std::move(instruction)));
+        for(std::size_t i=0;i<count;++i) icu_.enqueue_sxm_transpose(hemisphere_,instruction);
         transpose_ = cycle + count;
     }
 
@@ -110,9 +108,10 @@ public:
         pad(permute_, cycle, [&](std::size_t n) {
             icu_.enqueue_sxm_permute_nop(hemisphere_, n);
         });
-        icu_.sxm_permute_iq(hemisphere_).push_sxm_run_2d(
-            ftlpu::SxmIcuRun2DInstruction::Run2D(
-                0, {count, 1}, {1, 1}, std::move(instruction), kBlockSize));
+        for(std::size_t i=0;i<count;++i) {
+            instruction.permute_map=wavefront_map(i);
+            icu_.enqueue_sxm_permute(hemisphere_,instruction);
+        }
         permute_ = cycle + count;
     }
 
@@ -196,10 +195,6 @@ void build_schedule(Schedule& schedule, std::size_t matrix_count)
 
     // A new matrix starts every four beats.  The three-cycle northbound tail
     // overlaps the next matrix, while the Permute map repeats every four waves.
-    // Do not enqueue a singleton descriptor for every beat. At T4, P consumes
-    // four i-MEM words but fetch supplies one per cycle: the prefilled IQ runs
-    // out at cycle 23 while T keeps capturing. One existing RUN_2D context
-    // sustains II=1 and rotates the source tile by eight lanes per wave.
     schedule.transpose_run(kCaptureStart, input_beats,
         ftlpu::SxmInstruction::Transpose(transpose_src, transpose_internal));
     schedule.permute_run(kCaptureStart + 1, input_beats + kBlocks - 1,
@@ -257,9 +252,9 @@ bool run_hemisphere(ftlpu::Hemisphere hemisphere, std::size_t matrix_count)
         // Cycle 0 issues the initial NOP, not a T/P operation.
         if (cycle != 0 && (t.issue_pc.has_value() != expected_t || p.issue_pc.has_value() != expected_p))
             throw std::runtime_error("SXM T/P issue calendar diverged at cycle " + std::to_string(cycle));
-        if (t.action == ftlpu::IcuQueueAction::ThreeDDecodeWait
-            || p.action == ftlpu::IcuQueueAction::ThreeDDecodeWait)
-            throw std::runtime_error("SXM RUN_2D decode starved");
+        if (t.action == ftlpu::IcuQueueAction::PacketDecodeWait
+            || p.action == ftlpu::IcuQueueAction::PacketDecodeWait)
+            throw std::runtime_error("native SXM decode starved");
     }
     if (!system.icu().program_queues_done() || !system.program_resources_drained())
         throw std::runtime_error("transpose data matched but ICU/SXM/MEM/SR did not drain");

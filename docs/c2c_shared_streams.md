@@ -12,8 +12,8 @@ host -> DDR4 -> C2C DMA -> C2C RX -> ordinary west SR -> MEM Write -> SRAM
 ```
 
 Each physical `(hemisphere, slice, bank)` owns exactly one MEM ICU, one local
-i-MEM, one FIFO, and one program counter. Its ordinary `READ_3D`, `WRITE_3D`,
-and `WRITE_TAP_3D` commands share that same program stream with
+i-MEM, one FIFO, and one program counter. In native mode, ordinary MEM read, write,
+and tap instructions share that same program stream with
 `MEM_WRITE_SYNC`; there is no C2C sidecar MEM queue or second command context.
 `MEM_WRITE_SYNC` occupies two consecutive 96-bit i-MEM words: a synchronization
 header followed by the native MEM write template.
