@@ -375,6 +375,10 @@ public:
     void validate_program_image(const ProgramImage& image) {
         if (image.word_bytes()>64 || image.byte_count%image.word_bytes())
             throw std::invalid_argument("invalid program word width or length");
+        if (image.vxm_short_slots && (image.storage != ProgramStorage::Imem ||
+            image.kind != IcuMacroQueueKind::Vxm || image.mode != IcuQueueMode::Native ||
+            image.word_bytes() != 12 || (image.vxm_short_slots-1)/3+1 != image.word_count()))
+            throw std::invalid_argument("invalid short-NOP VXM descriptor");
         switch(image.storage) {
         case ProgramStorage::Imem: case ProgramStorage::TransportImem:
             if (image.mode!=IcuQueueMode::Native && image.mode!=IcuQueueMode::Macro)
@@ -454,6 +458,11 @@ public:
         if(image.storage==ProgramStorage::Imem || image.storage==ProgramStorage::TransportImem) {
             visit_program_queue(image.kind,image.queue_index,image.storage==ProgramStorage::TransportImem,[&](auto& q) {
                 if(image.mode==IcuQueueMode::Macro) q.configure_raw_macro(image.kind,image.word_count());
+                else if (image.vxm_short_slots) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(q)>, VxmIcu>)
+                        q.configure_short_nops(image.word_count(), image.vxm_short_slots);
+                    else throw std::invalid_argument("short NOPs require a VXM queue");
+                }
                 else q.configure({0,image.word_count()}); // No synchronous IQ prefill.
             }); return;
         }

@@ -40,6 +40,13 @@ public:
       throw std::logic_error("configure overlap during task execution");
     overlap_input_weights_ = enabled;
   }
+  // A one-row consumer can request its FP32 coefficient on the task
+  // descriptor through the same clocked metadata port as the assignment base.
+  void set_publish_assignment_weight(bool enabled) {
+    if (!idle())
+      throw std::logic_error("configure assignment weight during task execution");
+    publish_assignment_weight_ = enabled;
+  }
   void connect_weights(ExpertWeightService *weights) {
     if (!idle())
       throw std::logic_error("connect weights during task execution");
@@ -63,10 +70,12 @@ public:
     auto *consumer = consumer_;
     auto *weights = weights_;
     const auto overlap = overlap_input_weights_;
+    const auto publish_weight = publish_assignment_weight_;
     *this = ExpertTaskController{};
     consumer_ = consumer;
     weights_ = weights;
     overlap_input_weights_ = overlap;
+    publish_assignment_weight_ = publish_weight;
   }
   void start(RoutingInstruction instruction,
              const std::vector<RoutingDescriptor> &descriptors,
@@ -78,6 +87,8 @@ public:
     RoutingControlUnit::validate_descriptor(d);
     if (d.opcode != RoutingOpcode::Dispatch)
       throw std::invalid_argument("dispatch opcode mismatch");
+    if (publish_assignment_weight_ && d.dispatch.block_rows != 1)
+      throw std::invalid_argument("a task coefficient requires one assignment per task");
     const auto &a = descriptors.at(d.dispatch.address_template_descriptor_id);
     RoutingControlUnit::validate_descriptor(a);
     if (a.opcode != RoutingOpcode::Address ||
@@ -164,7 +175,13 @@ public:
       task_.more =
           task_.row_offset + task_.valid_rows < task_.expert_token_count;
       ++statistics_.tasks;
-      state_ = State::Offer;
+      state_ = publish_assignment_weight_ ? State::ReadAssignmentWeight : State::Offer;
+      break;
+    case State::ReadAssignmentWeight:
+      if (auto value = read(rcu, RouteMetadataKind::AssignmentWeight, task_.assignment_base)) {
+        task_.assignment_weight_bits = *value;
+        state_ = State::Offer;
+      }
       break;
     case State::Offer:
       if (!consumer_->accept_task(task_)) {
@@ -269,6 +286,7 @@ private:
     ReadCount,
     ReadOffset,
     Build,
+    ReadAssignmentWeight,
     Offer,
     WaitWeightLaunch,
     StartGather,
@@ -301,6 +319,6 @@ private:
   std::optional<RoutingCompletion> completion_;
   std::uint64_t next_task_{}, retired_task_{};
   std::uint32_t active_count_{}, expert_base_{};
-  bool pending_read_{}, done_{}, overlap_input_weights_{}, lookahead_issued_{};
+  bool pending_read_{}, done_{}, overlap_input_weights_{}, lookahead_issued_{}, publish_assignment_weight_{};
 };
 } // namespace ftlpu

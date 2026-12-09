@@ -14,6 +14,9 @@ struct ProgramImage {
     std::size_t physical_word_bytes{0};
     std::uint32_t end_cycle{0};
     std::uint64_t generation{0};
+    // VXM native subformat. Nonzero counts valid 32-bit slots, excluding
+    // padding in the final 96-bit physical word.
+    std::size_t vxm_short_slots{0};
     std::size_t word_bytes() const noexcept {
         if (physical_word_bytes) return physical_word_bytes;
         switch(storage) {

@@ -140,6 +140,7 @@ struct ExpertTaskContext {
       expert_token_count{};
   std::uint32_t row_offset{}, valid_rows{}, assignment_base{};
   bool more{};
+  std::uint32_t assignment_weight_bits{};
   friend bool operator==(const ExpertTaskContext &,
                          const ExpertTaskContext &) = default;
 };

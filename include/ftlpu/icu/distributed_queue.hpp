@@ -531,6 +531,7 @@ public:
     {
         task_owned_=false;task_running_=false;task_preparing_=false;task_output_queue_=false;task_bindings_.clear();task_parameters_={};
         imem_.clear();
+        short_nop_slots_ = 0;
         raw_imem_.clear();
         raw_macro_mode_ = false;
         raw_macro_word_count_ = 0;
@@ -547,6 +548,7 @@ public:
         iq_.clear();
         iq_pcs_.clear();
         pending_fetches_.clear();
+        short_word_address_.reset();
         last_dispatched_.reset();
         repeat_instruction_.reset();
         nop_remaining_ = 0;
@@ -669,6 +671,8 @@ public:
     bool raw_macro_mode() const noexcept { return raw_macro_mode_; }
     void reserve_task_queue(bool output=false) {
         if(cycle_ || issued_count_)throw StaticScheduleError("reserving a queue after execution");
+        if (short_nop_slots_)
+            throw StaticScheduleError("expert task record-PC bindings require full-width native VXM storage");
         task_owned_=true;task_running_=task_preparing_=false;task_output_queue_=output;
     }
     void begin_task(MacroTaskParameters parameters,const std::vector<MacroTaskBinding> &bindings) {
@@ -689,7 +693,10 @@ public:
         task_parameters_=parameters;task_bindings_=bindings;
         if(raw_macro_mode_) {
             reset_execution();
-            macro_decoder_->configure_task_bindings(parameters,bindings);
+            // Unbound queues retain their normal decoder, including SXM's
+            // dedicated Active Context codec.
+            if (!bindings.empty())
+                macro_decoder_->configure_task_bindings(parameters,bindings);
             configured_=launched_=true;
         } else {
             if constexpr(QueueRole!=IcuQueueRole::Vxm && !is_sxm_queue_role(QueueRole))
@@ -1105,10 +1112,35 @@ public:
                 "ICU program descriptor exceeds initialized local i-MEM");
         }
         reset_execution();
+        short_nop_slots_ = 0;
         fetch_pc_ = descriptor.base_pc;
         program_end_pc_ = descriptor.base_pc + descriptor.instruction_count;
         configured_ = true;
         launched_ = true;
+    }
+
+    std::size_t short_nop_slots() const noexcept { return short_nop_slots_; }
+
+    void configure_short_nops(std::size_t words, std::size_t slots)
+        requires (QueueRole == IcuQueueRole::Vxm)
+    {
+        if (!slots || (slots-1)/3+1 != words || words > imem_.size())
+            throw StaticScheduleError("invalid VXM short-NOP extent");
+        std::size_t records = 0;
+        for (std::size_t pc=0; pc<slots;) {
+            const auto head = read_imem(pc/3).lanes[pc%3];
+            const unsigned length = (head & 3u) == 1 ? 1 : 3;
+            if (length > slots-pc)
+                throw StaticScheduleError("truncated VXM short-NOP record");
+            pc += length;
+            ++records;
+        }
+        const auto last = read_imem(words-1);
+        for (auto i=slots; i<3*words; ++i)
+            if (last.lanes[i%3]) throw StaticScheduleError("nonzero VXM padding");
+        configure({0,words});
+        short_nop_slots_ = program_end_pc_ = slots;
+        short_records_left_ = records;
     }
 
     // Read committed physical storage without fetching or executing it.
@@ -1538,7 +1570,7 @@ public:
                         + macro_decoder_->pending_decoded_contexts())
                 + macro_remaining_points();
         return iq_.size() + pending_fetches_.size()
-            + (program_end_pc_ - fetch_pc_)
+            + (short_nop_slots_ ? short_records_left_ : program_end_pc_ - fetch_pc_)
             + repeat_remaining_ + nop_remaining_
 
             + macro_remaining_points()
@@ -2158,6 +2190,29 @@ private:
             return;
         }
         last_trace_.fetch_started_pc = fetch_pc_;
+        if constexpr (QueueRole == IcuQueueRole::Vxm) {
+            if (short_nop_slots_) {
+                const auto start = fetch_pc_;
+                Entry decoded{};
+                // A sequential straddling packet begins in the retained
+                // word. At most one new physical SRAM word is read per cycle.
+                auto slot = [&](std::size_t pc) {
+                    if (short_word_address_ != pc/3) {
+                        short_word_ = read_imem(pc/3);
+                        short_word_address_ = pc/3;
+                    }
+                    return short_word_.lanes[pc%3];
+                };
+                decoded.lanes[0] = slot(fetch_pc_++);
+                if ((decoded.lanes[0]&3u) != 1) {
+                    decoded.lanes[1] = slot(fetch_pc_++);
+                    decoded.lanes[2] = slot(fetch_pc_++);
+                }
+                pending_fetches_.push_back({start,decoded,FetchLatency});
+                --short_records_left_;
+                return;
+            }
+        }
         pending_fetches_.push_back(PendingFetch {
             fetch_pc_, read_imem(fetch_pc_), FetchLatency+(task_owned_ && !task_bindings_.empty()?1:0)});
         ++fetch_pc_;
@@ -2881,6 +2936,10 @@ private:
     }
 
     std::vector<std::optional<Entry>> imem_{};
+    std::size_t short_nop_slots_{};
+    std::size_t short_records_left_{};
+    std::optional<std::size_t> short_word_address_;
+    isa::EncodedVxmIcuWord short_word_{};
     std::vector<std::optional<RawImemWord>> raw_imem_{};
     IcuMacroQueueKind raw_macro_kind_{IcuMacroQueueKind::Mem};
     IcuQueueControlFrontend queue_controls_{};
