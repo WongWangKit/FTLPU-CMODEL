@@ -1,6 +1,8 @@
 # Documentation layout
 
 - [CModel integration and compiler migration report](main-integration.zh-CN.md) covers the upstream file inventory, module header paths, downstream ABI changes and local regression results.
+- [Team merge-audit commands](github-merge-audit-commands.md): check current implementation
+  ownership and real integration, then inspect recent commits for unintended restoration of older behavior.
 
 - [Native interface compatibility and kernel regressions](native_compatibility.zh-CN.md):
   current build targets, host scheduling API, archived codecs and validation limits.
