@@ -1,5 +1,6 @@
 #pragma once
-#include "ftlpu/rtl/config.hpp"
+#include "ftlpu/core/port_config.hpp"
+#include "ftlpu/mem/port_instruction.hpp"
 #include <array>
 #include <optional>
 #include <vector>

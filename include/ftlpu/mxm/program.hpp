@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/rtl/mxm_core.hpp"
+#include "ftlpu/mxm/native_core.hpp"
 #include <limits>
 
 namespace ftlpu {

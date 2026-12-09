@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ftlpu/core/bf16.hpp"
-#include "ftlpu/rtl/vxm.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
 #include "ftlpu/vxm/topk_instruction.hpp"
 
 #include <array>

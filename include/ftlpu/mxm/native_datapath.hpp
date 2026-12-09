@@ -1,7 +1,7 @@
 #pragma once
-#include "ftlpu/rtl/config.hpp"
-#include "ftlpu/rtl/float_bits.hpp"
-#include "ftlpu/rtl/pipeline.hpp"
+#include "ftlpu/mxm/native_instruction.hpp"
+#include "ftlpu/mxm/native_dequant.hpp"
+#include "ftlpu/core/pipeline.hpp"
 #include <algorithm>
 #include <array>
 #include <deque>

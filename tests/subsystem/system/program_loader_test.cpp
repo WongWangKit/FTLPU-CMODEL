@@ -245,6 +245,12 @@ int main() try
         IcuQueueMode::Native,ProgramStorage::NativeMxm};
     rejects([&] { auto old=b; old.storage=ProgramStorage::Imem;
         old.kind=IcuMacroQueueKind::MxmLoad; loader.submit({old},0); });
+    // Local compact VXM images carry a valid 96-bit extent. The native
+    // target must reject their ISA even when the short-slot count is valid.
+    ProgramImage short_vxm{0x3000, IcuMacroQueueKind::Vxm, 0, 12,
+        IcuQueueMode::Native, ProgramStorage::Imem};
+    short_vxm.vxm_short_slots = 3;
+    rejects([&] { loader.submit({short_vxm}, system->cycle()); });
     rejects([&] { auto invalid = a; invalid.byte_count = 13; loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.mode = static_cast<IcuQueueMode>(3); loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.queue_index = InstructionControlUnit::kMemQueues;

@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/rtl/vxm.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
 #include <bit>
 
 namespace ftlpu {

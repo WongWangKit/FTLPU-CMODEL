@@ -1,6 +1,6 @@
 #pragma once
 #include "ftlpu/core/stream_fabric.hpp"
-#include "ftlpu/rtl/float_bits.hpp"
+#include "ftlpu/core/float_bits.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>

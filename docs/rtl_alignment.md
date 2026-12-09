@@ -1,6 +1,6 @@
 # MEM、MXM、VXM 的 RTL 对齐模型
 
-当前入口为 `ftlpu/cmodel.hpp` 中的 `ftlpu::CModel`，实现放在 `include/ftlpu/rtl/`。
+当前入口为 `ftlpu/cmodel.hpp` 中的 `ftlpu::CModel`，端口聚合位于 `include/ftlpu/system/port_model.hpp`，部件分别归属 mxm、vxm、mem、sr 目录。
 对齐对象是 VModel 的 `mem_logical_bank_column`、`lpu_mxm_core`、
 `lpu_vxm_tile_execution` 及其算术模块。数值路径使用整数位运算实现浮点舍入，
 不使用宿主机 `float`、`double` 或 `std::log` 代替硬件计算。

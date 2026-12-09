@@ -133,7 +133,7 @@ def main():
     with ThreadPoolExecutor(max_workers=max(1,args.jobs)) as pool:
         futures=[pool.submit(tile_case,c) for c in cases]
         for future in futures:compare(*future.result())
-    identities={str(s):hashlib.sha256(s.read_bytes()).hexdigest() for s in all_sources+originals+sources+[oracle,Path(__file__),ROOT/'tests/unit/rtl/probe.cpp']+list((ROOT/'include/ftlpu/rtl').glob('*.hpp'))}
+    identities={str(s):hashlib.sha256(s.read_bytes()).hexdigest() for s in all_sources+originals+sources+[oracle,Path(__file__),ROOT/'tests/unit/rtl/probe.cpp']+sorted((ROOT/'include/ftlpu').rglob('*.hpp'))}
     (out/'results.json').write_text(json.dumps(dict(passed=True,results=results,
         simulator_adaptation='Read-only copies: qualify imported VXM package constants, replace identity packed-struct cast, partition acyclic adder comb cone into front/shift/pack processes; no arithmetic statement/register changes',source_sha256=identities,probe_sha256=hashlib.sha256(args.probe.resolve().read_bytes()).hexdigest()),indent=2)+'\n')
 if __name__=='__main__':main()

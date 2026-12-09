@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/rtl/vxm.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
 #include <bitset>
 namespace ftlpu::rtl {
 class VxmTile {

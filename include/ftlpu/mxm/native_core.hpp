@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/rtl/mxm.hpp"
+#include "ftlpu/mxm/native_datapath.hpp"
 namespace ftlpu::rtl {
 using Batch = std::vector<Value>;
 class ResultReturn {

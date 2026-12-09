@@ -239,7 +239,7 @@
     "beat_bytes": 16
   },
   "rtl_alignment": {
-    "interface": "ftlpu/rtl/model.hpp",
+    "interface": "ftlpu/cmodel.hpp",
     "mem": {
       "command_bits": 32,
       "delay3_bit": 30,

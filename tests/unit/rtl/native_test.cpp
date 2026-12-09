@@ -1,9 +1,9 @@
 #include "ftlpu/cmodel.hpp"
-#include "ftlpu/rtl/mem.hpp"
-#include "ftlpu/rtl/mxm.hpp"
-#include "ftlpu/rtl/mxm_core.hpp"
-#include "ftlpu/rtl/vxm.hpp"
-#include "ftlpu/rtl/vxm_tile.hpp"
+#include "ftlpu/mem/bank_column.hpp"
+#include "ftlpu/mxm/native_datapath.hpp"
+#include "ftlpu/mxm/native_core.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
+#include "ftlpu/vxm/native_tile.hpp"
 #include <bit>
 #include <cassert>
 #include <cfenv>

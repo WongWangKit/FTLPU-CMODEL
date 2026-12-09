@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/rtl/float_bits.hpp"
+#include "ftlpu/core/float_bits.hpp"
 #include <algorithm>
 #include <array>
 #include <optional>

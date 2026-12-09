@@ -1,8 +1,8 @@
-#include "ftlpu/rtl/mem.hpp"
-#include "ftlpu/rtl/mxm_core.hpp"
-#include "ftlpu/rtl/program.hpp"
-#include "ftlpu/rtl/vxm.hpp"
-#include "ftlpu/rtl/vxm_tile.hpp"
+#include "ftlpu/mem/bank_column.hpp"
+#include "ftlpu/mxm/native_core.hpp"
+#include "ftlpu/vxm/resident_controller.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
+#include "ftlpu/vxm/native_tile.hpp"
 #include <fstream>
 #include <iomanip>
 #include <iostream>
