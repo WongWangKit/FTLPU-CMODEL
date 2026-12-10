@@ -717,6 +717,11 @@ function(ftlpu_generate_hardware_config input_json output_header)
         endforeach()
     endif()
 
+    # Expose validated geometry to CMake targets with fixed workload shapes.
+    foreach(dimension HEMISPHERES TILES_PER_SLICE LANES_PER_TILE)
+        set(FTLPU_HW_${dimension} "${FTLPU_HW_${dimension}}" PARENT_SCOPE)
+    endforeach()
+
     get_filename_component(output_directory "${output_header}" DIRECTORY)
     file(MAKE_DIRECTORY "${output_directory}")
     configure_file(

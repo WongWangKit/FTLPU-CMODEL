@@ -47,12 +47,10 @@ add_test(NAME example.rtl.schedule COMMAND rtl_schedule_demo)
 set_tests_properties(example.rtl.schedule PROPERTIES LABELS "rtl;example;fast")
 
 set(_legacy_default ON)
-if(FTLPU_HARDWARE_CONFIG MATCHES "ftlpu-rtl-lpu")
+if(FTLPU_HARDWARE_CONFIG MATCHES "ftlpu-rtl-lpu" OR FTLPU_HW_HEMISPHERES EQUAL 1)
     set(_legacy_default OFF)
 endif()
 option(FTLPU_BUILD_LEGACY_TARGETS "Build the preserved legacy ABI tests and examples" ${_legacy_default})
-if(FTLPU_BUILD_LEGACY_TARGETS)
-
 function(ftlpu_add_test target source test_name)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE ftlpu_cmodel)
@@ -71,6 +69,21 @@ function(ftlpu_add_test target source test_name)
     set_tests_properties(${test_name} PROPERTIES LABELS "${ARGN}")
 endfunction()
 
+if(FTLPU_BUILD_LEGACY_TARGETS OR FTLPU_HW_HEMISPHERES EQUAL 1)
+    ftlpu_add_test(hardware_profile_test tests/integration/hardware_profile_test.cpp
+        integration.hardware_profile integration core fast)
+    # Header-only MEM port/SXM codec coverage also builds when another FU's ISA
+    # explicitly rejects the experimental target geometry.
+    add_executable(geometry_encoding_test tests/unit/core/geometry_encoding_test.cpp)
+    target_include_directories(geometry_encoding_test PRIVATE
+        "${FTLPU_GENERATED_INCLUDE_DIR}" include)
+    add_test(NAME unit.core.geometry_encoding COMMAND $<TARGET_FILE:geometry_encoding_test>)
+    set_tests_properties(unit.core.geometry_encoding PROPERTIES LABELS "unit;core;sxm;fast")
+    ftlpu_add_test(vector_roundtrip_test tests/unit/mem/vector_roundtrip_test.cpp
+        unit.mem.vector_roundtrip unit mem fast)
+endif()
+
+if(FTLPU_BUILD_LEGACY_TARGETS)
 ftlpu_add_test(routing_control_unit_test tests/subsystem/routing/control_unit_test.cpp
     subsystem.routing.control unit routing mem)
 
@@ -80,17 +93,8 @@ function(ftlpu_add_demo target source)
 endfunction()
 
 # Unit tests: one class or functional block, without a whole-chip route.
-ftlpu_add_test(hardware_profile_test tests/integration/hardware_profile_test.cpp
-    integration.hardware_profile integration core fast)
 ftlpu_add_test(instruction_codec_test tests/unit/core/instruction_codec_test.cpp
     unit.core.instruction_codec unit core fast)
-# Header-only MEM port/SXM codec coverage also builds when another FU's ISA
-# explicitly rejects the experimental target geometry.
-add_executable(geometry_encoding_test tests/unit/core/geometry_encoding_test.cpp)
-target_include_directories(geometry_encoding_test PRIVATE
-    "${FTLPU_GENERATED_INCLUDE_DIR}" include)
-add_test(NAME unit.core.geometry_encoding COMMAND $<TARGET_FILE:geometry_encoding_test>)
-set_tests_properties(unit.core.geometry_encoding PROPERTIES LABELS "unit;core;sxm;fast")
 ftlpu_add_test(bf16_test tests/unit/core/bf16_test.cpp
     unit.core.bf16 unit core fast)
 ftlpu_add_test(wide_transport_codec_test tests/unit/core/wide_transport_codec_test.cpp
@@ -119,8 +123,6 @@ ftlpu_add_test(mem_gather_r1_test tests/unit/mem/mem_gather_test.cpp
 target_compile_definitions(mem_gather_r1_test PRIVATE FTLPU_TEST_MEM_R1=1)
 ftlpu_add_test(mem_read_mode_test tests/unit/mem/mem_read_mode_test.cpp
     unit.mem.read_mode unit mem fast)
-ftlpu_add_test(vector_roundtrip_test tests/unit/mem/vector_roundtrip_test.cpp
-    unit.mem.vector_roundtrip unit mem fast)
 
 ftlpu_add_test(mxm_supercell_test tests/unit/mxm/supercell_test.cpp
     unit.mxm.supercell unit mxm fast)

@@ -190,6 +190,7 @@ public:
             throw std::out_of_range(
                 "VXM input group source is outside the fixed group set");
         }
+        physical_hemisphere_index(source);
         input_group_sources_[group] = source;
     }
 
@@ -210,6 +211,7 @@ public:
             throw std::out_of_range(
                 "VXM output block destination is outside the fixed block set");
         }
+        physical_hemisphere_index(destination);
         output_block_destinations_[block] = destination;
     }
 

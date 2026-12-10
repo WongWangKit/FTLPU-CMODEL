@@ -106,6 +106,8 @@ Select another compatible target at configure time with
 variable and JSON file, so changing physical geometry requires reconfiguring
 and rebuilding both projects.
 
+For LPU-MINI, select [ftlpu-lpu-mini.json](config/ftlpu-lpu-mini.json). Each slice has one eight-lane superlane on the east hemisphere. Its 16 MEM slices provide 256 KiB each (two 128 KiB banks), for 4 MiB of on-chip SRAM.
+
 The current Windows build is tested with Visual Studio 2026 Community:
 
 ```powershell

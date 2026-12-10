@@ -59,22 +59,18 @@ public:
         SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::Fifo)
         : hardware_configuration_(hardware)
         , stream_layout_(make_configured_stream_layout())
-        , active_stream_routes_ {
-            stream_layout_.topology.default_route_selection(),
-            stream_layout_.topology.default_route_selection(),
-        }
-        , mems_ {
-            MemArrayModel(stream_layout_.mem_ports),
-            MemArrayModel(stream_layout_.mem_ports),
-        }
-        , streams_ {
-            StreamRegisterFabric(stream_layout_.topology.column_count()),
-            StreamRegisterFabric(stream_layout_.topology.column_count()),
-        }
-        , sxms_ {
-            SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
-            SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
-        }
+        , active_stream_routes_(make_hemisphere_array([&](Hemisphere) {
+            return stream_layout_.topology.default_route_selection();
+        }))
+        , mems_(make_hemisphere_array([&](Hemisphere) {
+            return MemArrayModel(stream_layout_.mem_ports);
+        }))
+        , streams_(make_hemisphere_array([&](Hemisphere) {
+            return StreamRegisterFabric(stream_layout_.topology.column_count());
+        }))
+        , sxms_(make_hemisphere_array([&](Hemisphere) {
+            return SxmSlice(stream_layout_.sxm_ports, sxm_architecture);
+        }))
     {
         if (stream_layout_.fabric_names.size() != hw::kHemispheres) {
             throw std::invalid_argument(
@@ -117,15 +113,15 @@ public:
     }
 
     StreamTopology::RouteSelection& stream_route_selection(
-        Hemisphere hemisphere) noexcept
+        Hemisphere hemisphere)
     {
-        return active_stream_routes_[hemisphere_index(hemisphere)];
+        return active_stream_routes_[physical_hemisphere_index(hemisphere)];
     }
 
     const StreamTopology::RouteSelection& stream_route_selection(
-        Hemisphere hemisphere) const noexcept
+        Hemisphere hemisphere) const
     {
-        return active_stream_routes_[hemisphere_index(hemisphere)];
+        return active_stream_routes_[physical_hemisphere_index(hemisphere)];
     }
 
     void attach_c2c(
@@ -134,7 +130,7 @@ public:
         C2cLink& inbound_link)
     {
         require_phase(CyclePhase::Idle, "attaching C2C");
-        const auto index = hemisphere_index(hemisphere);
+        const auto index = physical_hemisphere_index(hemisphere);
         c2cs_[index].emplace(stream_layout_.c2c_ports);
         c2c_outbound_links_[index] = &outbound_link;
         c2c_inbound_links_[index] = &inbound_link;
@@ -146,7 +142,7 @@ public:
         C2cDmaEngine& dma)
     {
         require_phase(CyclePhase::Idle, "attaching C2C DMA");
-        const auto index = hemisphere_index(hemisphere);
+        const auto index = physical_hemisphere_index(hemisphere);
         c2cs_[index].emplace(stream_layout_.c2c_ports, "C2C DMA",
             true);
         c2c_outbound_links_[index] = nullptr;
@@ -156,7 +152,7 @@ public:
 
     C2cDmaEngine& c2c_dma(Hemisphere hemisphere)
     {
-        auto* dma = c2c_dmas_[hemisphere_index(hemisphere)];
+        auto* dma = c2c_dmas_[physical_hemisphere_index(hemisphere)];
         if (dma == nullptr) {
             throw std::logic_error("TSP hemisphere has no C2C DMA");
         }
@@ -170,7 +166,8 @@ public:
 
     bool has_c2c(Hemisphere hemisphere) const noexcept
     {
-        return c2cs_[hemisphere_index(hemisphere)].has_value();
+        const auto index = hemisphere_index(hemisphere);
+        return index < c2cs_.size() && c2cs_[index].has_value();
     }
 
     bool has_c2c() const noexcept
@@ -183,7 +180,7 @@ public:
     void detach_c2c(Hemisphere hemisphere)
     {
         require_phase(CyclePhase::Idle, "detaching C2C");
-        const auto index = hemisphere_index(hemisphere);
+        const auto index = physical_hemisphere_index(hemisphere);
         c2cs_[index].reset();
         c2c_outbound_links_[index] = nullptr;
         c2c_inbound_links_[index] = nullptr;
@@ -203,7 +200,7 @@ public:
 
     C2cEndpoint& c2c_endpoint(Hemisphere hemisphere)
     {
-        auto& endpoint = c2cs_[hemisphere_index(hemisphere)];
+        auto& endpoint = c2cs_[physical_hemisphere_index(hemisphere)];
         if (!endpoint.has_value()) {
             throw std::logic_error(
                 "TSP hemisphere has no attached C2C endpoint");
@@ -213,7 +210,7 @@ public:
 
     const C2cEndpoint& c2c_endpoint(Hemisphere hemisphere) const
     {
-        const auto& endpoint = c2cs_[hemisphere_index(hemisphere)];
+        const auto& endpoint = c2cs_[physical_hemisphere_index(hemisphere)];
         if (!endpoint.has_value()) {
             throw std::logic_error(
                 "TSP hemisphere has no attached C2C endpoint");
@@ -239,7 +236,7 @@ public:
         std::size_t lane,
         std::uint8_t value)
     {
-        mems_[hemisphere_index(hemisphere)].set_sram_lane_byte(column, tile, row, lane, value);
+        mems_[physical_hemisphere_index(hemisphere)].set_sram_lane_byte(column, tile, row, lane, value);
     }
 
     void initialize_mem_sram_lane_byte(
@@ -251,7 +248,7 @@ public:
         std::size_t lane,
         std::uint8_t value)
     {
-        mems_[hemisphere_index(hemisphere)].set_sram_lane_byte(
+        mems_[physical_hemisphere_index(hemisphere)].set_sram_lane_byte(
             column, bank, tile, row, lane, value);
     }
 
@@ -271,7 +268,7 @@ public:
         std::size_t row,
         std::size_t lane) const
     {
-        return mems_[hemisphere_index(hemisphere)].sram_lane_byte(column, tile, row, lane);
+        return mems_[physical_hemisphere_index(hemisphere)].sram_lane_byte(column, tile, row, lane);
     }
 
     std::uint8_t read_mem_sram_lane_byte(
@@ -282,7 +279,7 @@ public:
         std::size_t row,
         std::size_t lane) const
     {
-        return mems_[hemisphere_index(hemisphere)].sram_lane_byte(
+        return mems_[physical_hemisphere_index(hemisphere)].sram_lane_byte(
             column, bank, tile, row, lane);
     }
 
@@ -301,9 +298,9 @@ public:
         return vxm_;
     }
 
-    const SxmSlice& sxm_unit(Hemisphere hemisphere) const noexcept
+    const SxmSlice& sxm_unit(Hemisphere hemisphere) const
     {
-        return sxms_[hemisphere_index(hemisphere)];
+        return sxms_[physical_hemisphere_index(hemisphere)];
     }
 
     VxmSlice& vxm_unit() noexcept
@@ -337,25 +334,25 @@ public:
     }
 
     const StreamRegisterFabric& stream_fabric(
-        Hemisphere hemisphere) const noexcept
+        Hemisphere hemisphere) const
     {
-        return streams_[hemisphere_index(hemisphere)];
+        return streams_[physical_hemisphere_index(hemisphere)];
     }
 
     StreamRegisterFabric& stream_fabric(
-        Hemisphere hemisphere) noexcept
+        Hemisphere hemisphere)
     {
-        return streams_[hemisphere_index(hemisphere)];
+        return streams_[physical_hemisphere_index(hemisphere)];
     }
 
-    const MemArrayModel& mem_array(Hemisphere hemisphere) const noexcept
+    const MemArrayModel& mem_array(Hemisphere hemisphere) const
     {
-        return mems_[hemisphere_index(hemisphere)];
+        return mems_[physical_hemisphere_index(hemisphere)];
     }
 
-    MemArrayModel& mem_array(Hemisphere hemisphere) noexcept
+    MemArrayModel& mem_array(Hemisphere hemisphere)
     {
-        return mems_[hemisphere_index(hemisphere)];
+        return mems_[physical_hemisphere_index(hemisphere)];
     }
 
     Mxm& mxm_unit(std::size_t mxm)
@@ -448,7 +445,7 @@ public:
     {
         if (stream >= hw::kWestStreams)
             throw std::out_of_range("passive bridge stream is outside the westbound stream set");
-        return passive_bridge_transfer_counts_[hemisphere_index(source)][stream];
+        return passive_bridge_transfer_counts_[physical_hemisphere_index(source)][stream];
     }
 
     std::optional<std::size_t> last_passive_bridge_cycle(
@@ -457,7 +454,7 @@ public:
         if (stream >= hw::kWestStreams)
             throw std::out_of_range("passive bridge stream is outside the westbound stream set");
         const auto encoded =
-            last_passive_bridge_cycles_[hemisphere_index(source)][stream];
+            last_passive_bridge_cycles_[physical_hemisphere_index(source)][stream];
         return encoded == 0
             ? std::nullopt
             : std::optional<std::size_t> {encoded - 1};
@@ -777,7 +774,7 @@ private:
                         ? request->stream_index : request->sync_tag);
             }
             const auto notify = [this](C2cReceiveNotification received) {
-                const auto h=hemisphere_index(received.consumer.hemisphere);
+                const auto h=physical_hemisphere_index(received.consumer.hemisphere);
                 if(expert_weights_.matches(h,received.sync_tag)) {
                     expert_weights_.notify_vector(received.vector_tag);return;
                 }
@@ -797,7 +794,7 @@ private:
                 }
             };
             const auto ready = [this](const C2cInstruction& received) {
-                const auto h=hemisphere_index(received.consumer.hemisphere);
+                const auto h=physical_hemisphere_index(received.consumer.hemisphere);
                 if(expert_weights_.matches(h,received.sync_tag))return expert_weights_.can_receive();
                 const auto& consumer = received.consumer;
                 if (!consumer.notify_mem) return true;
@@ -1077,7 +1074,7 @@ private:
             }
 
             const auto source = vxm_.input_group_source(group);
-            const auto& fabric = streams_[hemisphere_index(source)];
+            const auto& fabric = streams_[physical_hemisphere_index(source)];
             for (std::size_t lane = 0;
                  lane < hw::kLanesPerTile;
                  ++lane) {
@@ -1130,7 +1127,7 @@ private:
                             continue;
                         const auto source = vxm_.input_group_source(group);
                         const auto& fabric =
-                            streams_[hemisphere_index(source)];
+                            streams_[physical_hemisphere_index(source)];
                         bool missing = false;
                         for (std::size_t lane = 0;
                              lane < hw::kLanesPerTile && !missing; ++lane) {
@@ -1178,7 +1175,7 @@ private:
 
                 const auto source = vxm_.input_group_source(group);
                 auto input = StreamInputPort(
-                    streams_[hemisphere_index(source)],
+                    streams_[physical_hemisphere_index(source)],
                     stream_layout_.vxm_input.column,
                     stream_layout_.vxm_input.direction,
                     "VXM input");
@@ -1309,7 +1306,7 @@ private:
                 const auto destination =
                     vxm_.output_stream_destination(output.stream);
                 auto stream_output = StreamOutputPort(
-                    streams_[hemisphere_index(destination)],
+                    streams_[physical_hemisphere_index(destination)],
                     stream_layout_.vxm_output.column,
                     stream_layout_.vxm_output.direction,
                     "VXM output");

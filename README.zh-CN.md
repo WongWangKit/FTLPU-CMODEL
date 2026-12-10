@@ -94,6 +94,8 @@ vector，并在同一物理行的 4 个 supercell 间广播；阵列并行形成
 `-DFTLPU_HARDWARE_CONFIG=<target.json>` 选择其他兼容配置。FTLPU-SOFTWARE 使用
 同一个 cache 变量和同一份 JSON，因此修改物理几何参数后需要重新配置并构建两个工程。
 
+LPU-MINI 使用东半球，每个 slice 有一个 superlane，含 8 条 lane。16 个 MEM slice 各有两个 128 KiB 的 bank，每个 slice 共 256 KiB，片上 SRAM 总计 4 MiB。选择共享配置 [ftlpu-lpu-mini.json](config/ftlpu-lpu-mini.json)。
+
 当前 Windows 配置使用 Visual Studio 2026 Community：
 
 ```powershell

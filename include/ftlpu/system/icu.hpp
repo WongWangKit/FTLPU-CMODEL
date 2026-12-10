@@ -116,7 +116,7 @@ public:
         std::size_t mem_slice,
         std::size_t bank)
     {
-        return hemisphere_index(hemisphere) * kMemQueuesPerHemisphere
+        return physical_hemisphere_index(hemisphere) * kMemQueuesPerHemisphere
             + mem_slice * hw::kMemBanksPerSlice + bank;
     }
 
@@ -129,7 +129,7 @@ public:
 
     static constexpr std::size_t mxm_queue(Hemisphere hemisphere, std::size_t local_mxm)
     {
-        return hemisphere_index(hemisphere) * kMxmQueuesPerHemisphere + local_mxm;
+        return physical_hemisphere_index(hemisphere) * kMxmQueuesPerHemisphere + local_mxm;
     }
 
     using RoutingIcu=DistributedIcuQueue<RoutingInstruction,96,256,4,1,1,IcuQueueRole::Routing>;
@@ -1018,7 +1018,7 @@ public:
         if (instruction.opcode != SxmOpcode::LocalTransposeToStream && !SxmFifoTranspose::accepts(instruction)) {
             throw std::invalid_argument("ICU SXM requires a full FIFO transpose with two contiguous byte streams");
         }
-        const auto side = hemisphere_index(hemisphere);
+        const auto side = physical_hemisphere_index(hemisphere);
         sxm_transpose_queues_[side].push_instruction(std::move(instruction));
     }
 
@@ -1033,7 +1033,7 @@ public:
     {
         if (instruction.opcode != SxmOpcode::VectorRotate)
             throw std::invalid_argument("the SXM P queue accepts VectorRotate");
-        sxm_permute_queues_[hemisphere_index(hemisphere)].push_instruction(std::move(instruction));
+        sxm_permute_queues_[physical_hemisphere_index(hemisphere)].push_instruction(std::move(instruction));
     }
 
 
@@ -1045,7 +1045,7 @@ public:
 
     void enqueue_sxm_transpose_nop(Hemisphere hemisphere, std::size_t cycles)
     {
-        const auto side = hemisphere_index(hemisphere);
+        const auto side = physical_hemisphere_index(hemisphere);
         sxm_transpose_queues_[side].push_nop(cycles);
     }
 
@@ -1056,7 +1056,7 @@ public:
 
     void enqueue_sxm_permute_nop(Hemisphere hemisphere, std::size_t cycles)
     {
-        const auto side = hemisphere_index(hemisphere);
+        const auto side = physical_hemisphere_index(hemisphere);
         sxm_permute_queues_[side].push_nop(cycles);
     }
 
@@ -1067,7 +1067,7 @@ public:
 
     void enqueue_sxm_transpose_repeat(Hemisphere hemisphere, std::size_t count, std::size_t interval = 1)
     {
-        const auto side = hemisphere_index(hemisphere);
+        const auto side = physical_hemisphere_index(hemisphere);
         sxm_transpose_queues_[side].push_repeat(Repeat {count, interval, 0});
     }
 
@@ -1078,7 +1078,7 @@ public:
 
     void enqueue_sxm_permute_repeat(Hemisphere hemisphere, std::size_t count, std::size_t interval = 1)
     {
-        const auto side = hemisphere_index(hemisphere);
+        const auto side = physical_hemisphere_index(hemisphere);
         sxm_permute_queues_[side].push_repeat(Repeat {count, interval, 0});
     }
 
@@ -1086,7 +1086,7 @@ public:
         Hemisphere endpoint_hemisphere,
         C2cInstruction instruction)
     {
-        const auto endpoint = hemisphere_index(endpoint_hemisphere);
+        const auto endpoint = physical_hemisphere_index(endpoint_hemisphere);
         if (instruction.opcode == C2cOpcode::Send) {
             c2c_tx_queues_[endpoint].push_encoded_c2c_endpoint_packet(
                 C2cIcuPacketCodec::encode(
@@ -1136,21 +1136,21 @@ public:
         Hemisphere endpoint_hemisphere,
         std::size_t cycles)
     {
-        c2c_tx_queues_[hemisphere_index(endpoint_hemisphere)].push_nop(cycles);
+        c2c_tx_queues_[physical_hemisphere_index(endpoint_hemisphere)].push_nop(cycles);
     }
 
     void enqueue_c2c_rx_nop(
         Hemisphere endpoint_hemisphere,
         std::size_t cycles)
     {
-        c2c_rx_queues_[hemisphere_index(endpoint_hemisphere)].push_nop(cycles);
+        c2c_rx_queues_[physical_hemisphere_index(endpoint_hemisphere)].push_nop(cycles);
     }
 
     void enqueue_c2c_dma(
         Hemisphere endpoint_hemisphere,
         C2cDmaInstruction instruction)
     {
-        c2c_dma_queues_[hemisphere_index(endpoint_hemisphere)]
+        c2c_dma_queues_[physical_hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_dma_packet(C2cIcuPacketCodec::encode(
                 C2cDmaIcuInstruction::FromLegacy(
                     endpoint_hemisphere, instruction)));
@@ -1164,7 +1164,7 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_tx(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
-        c2c_tx_queues_[hemisphere_index(endpoint_hemisphere)]
+        c2c_tx_queues_[physical_hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_endpoint_packet(packet);
     }
 
@@ -1174,7 +1174,7 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_rx(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
-        c2c_rx_queues_[hemisphere_index(endpoint_hemisphere)]
+        c2c_rx_queues_[physical_hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_endpoint_packet(packet);
     }
 
@@ -1184,7 +1184,7 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_dma(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
-        c2c_dma_queues_[hemisphere_index(endpoint_hemisphere)]
+        c2c_dma_queues_[physical_hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_dma_packet(packet);
     }
 
@@ -1227,7 +1227,7 @@ public:
     void append_c2c_dma_raw_word(Hemisphere endpoint_hemisphere,
         const C2cEndpointIcuPacket& word)
     {
-        const auto endpoint = hemisphere_index(endpoint_hemisphere);
+        const auto endpoint = physical_hemisphere_index(endpoint_hemisphere);
         if (!pending_c2c_dma_raw_words_[endpoint].has_value()) {
             c2c_dma_queues_[endpoint].push_encoded_c2c_dma_word(word);
             pending_c2c_dma_raw_words_[endpoint] = word;
@@ -1243,9 +1243,9 @@ public:
         pending_c2c_dma_raw_words_[endpoint].reset();
     }
 
-    bool c2c_dma_raw_word_pending(Hemisphere endpoint_hemisphere) const noexcept
+    bool c2c_dma_raw_word_pending(Hemisphere endpoint_hemisphere) const
     {
-        return pending_c2c_dma_raw_words_[hemisphere_index(endpoint_hemisphere)]
+        return pending_c2c_dma_raw_words_[physical_hemisphere_index(endpoint_hemisphere)]
             .has_value();
     }
 
@@ -1253,7 +1253,7 @@ public:
         Hemisphere endpoint_hemisphere,
         std::size_t cycles)
     {
-        c2c_dma_queues_[hemisphere_index(endpoint_hemisphere)]
+        c2c_dma_queues_[physical_hemisphere_index(endpoint_hemisphere)]
             .push_nop(cycles);
     }
 
@@ -1856,26 +1856,26 @@ public:
 
     SxmTransposeIcu& sxm_transpose_iq(Hemisphere hemisphere)
     {
-        return sxm_transpose_queues_[hemisphere_index(hemisphere)];
+        return sxm_transpose_queues_[physical_hemisphere_index(hemisphere)];
     }
 
     SxmPermuteIcu& sxm_permute_iq(Hemisphere hemisphere)
     {
-        return sxm_permute_queues_[hemisphere_index(hemisphere)];
+        return sxm_permute_queues_[physical_hemisphere_index(hemisphere)];
     }
 
-    C2cTxIcu& c2c_tx_iq(Hemisphere hemisphere) noexcept
+    C2cTxIcu& c2c_tx_iq(Hemisphere hemisphere)
     {
-        return c2c_tx_queues_[hemisphere_index(hemisphere)];
+        return c2c_tx_queues_[physical_hemisphere_index(hemisphere)];
     }
-    C2cRxIcu& c2c_rx_iq(Hemisphere hemisphere) noexcept
+    C2cRxIcu& c2c_rx_iq(Hemisphere hemisphere)
     {
-        return c2c_rx_queues_[hemisphere_index(hemisphere)];
+        return c2c_rx_queues_[physical_hemisphere_index(hemisphere)];
     }
 
-    C2cDmaIcu& c2c_dma_iq(Hemisphere hemisphere) noexcept
+    C2cDmaIcu& c2c_dma_iq(Hemisphere hemisphere)
     {
-        return c2c_dma_queues_[hemisphere_index(hemisphere)];
+        return c2c_dma_queues_[physical_hemisphere_index(hemisphere)];
     }
 
     std::size_t cycle() const

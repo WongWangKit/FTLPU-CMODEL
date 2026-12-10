@@ -10,7 +10,7 @@
 namespace ftlpu {
 
 // One chip with a DMA-controlled external C2C port on each hemisphere.
-// Both DMA engines share the modeled DDR4 command/data interface.
+// The DMA engines share the modeled DDR4 command/data interface.
 class C2cDmaSystem {
 public:
     explicit C2cDmaSystem(
@@ -20,11 +20,11 @@ public:
         ProgramLoadConfig program_load = {},
         SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::Fifo)
         : ddr4_(ddr4_config)
-        , dmas_ {
-            C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
-                hardware.c2c_streams_per_direction),
-            C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
-                hardware.c2c_streams_per_direction,hw::kC2cStreamsPerDirection)}
+        , dmas_(make_hemisphere_array([&](Hemisphere side) {
+            return C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
+                hardware.c2c_streams_per_direction,
+                hemisphere_index(side) * hw::kC2cStreamsPerDirection);
+        }))
         , chip_(hardware, sxm_architecture)
         , program_loader_(ddr4_, chip_.icu(), dma_fifo_depth_vectors, program_load)
     {
@@ -48,13 +48,13 @@ public:
     Ddr4Model& ddr4() noexcept { return ddr4_; }
     const Ddr4Model& ddr4() const noexcept { return ddr4_; }
 
-    C2cDmaEngine& dma(Hemisphere hemisphere) noexcept
+    C2cDmaEngine& dma(Hemisphere hemisphere)
     {
-        return dmas_[hemisphere_index(hemisphere)];
+        return dmas_[physical_hemisphere_index(hemisphere)];
     }
-    const C2cDmaEngine& dma(Hemisphere hemisphere) const noexcept
+    const C2cDmaEngine& dma(Hemisphere hemisphere) const
     {
-        return dmas_[hemisphere_index(hemisphere)];
+        return dmas_[physical_hemisphere_index(hemisphere)];
     }
 
     std::size_t cycle() const noexcept { return cycle_; }

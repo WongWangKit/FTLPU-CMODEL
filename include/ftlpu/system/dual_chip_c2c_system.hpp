@@ -12,10 +12,8 @@ namespace ftlpu {
 class DualChipC2cSystem {
 public:
     explicit DualChipC2cSystem(C2cLinkConfig link_config = {})
-        : chip_0_to_1_ {
-            C2cLink(link_config), C2cLink(link_config)}
-        , chip_1_to_0_ {
-            C2cLink(link_config), C2cLink(link_config)}
+        : chip_0_to_1_(make_hemisphere_array([&](Hemisphere) { return C2cLink(link_config); }))
+        , chip_1_to_0_(make_hemisphere_array([&](Hemisphere) { return C2cLink(link_config); }))
     {
         for (std::size_t source_index = 0;
              source_index < hw::kHemispheres;
@@ -40,13 +38,13 @@ public:
         return chips_.at(index);
     }
 
-    C2cLink& link_0_to_1(Hemisphere source) noexcept
+    C2cLink& link_0_to_1(Hemisphere source)
     {
-        return chip_0_to_1_[hemisphere_index(source)];
+        return chip_0_to_1_[physical_hemisphere_index(source)];
     }
-    C2cLink& link_1_to_0(Hemisphere source) noexcept
+    C2cLink& link_1_to_0(Hemisphere source)
     {
-        return chip_1_to_0_[hemisphere_index(source)];
+        return chip_1_to_0_[physical_hemisphere_index(source)];
     }
     C2cLink& link_0_to_1() noexcept
     {
@@ -54,7 +52,7 @@ public:
     }
     C2cLink& link_1_to_0() noexcept
     {
-        return link_1_to_0(Hemisphere::West);
+        return chip_1_to_0_.back();
     }
 
     std::size_t cycle() const noexcept { return cycle_; }
