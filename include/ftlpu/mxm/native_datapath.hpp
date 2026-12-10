@@ -163,11 +163,12 @@ public:
   }
   void flush() {
     pipe_.reset();
+    direct_pipe_.reset();
     out_ = {};
   } // run=0 retains parameter buffers
   const Output &output() const { return out_; }
   bool parameter_ready(bool buffer) const { return bool(parameters_[buffer]); }
-  bool idle() const { return !pipe_.busy(); }
+  bool idle() const { return !pipe_.busy() && !direct_pipe_.busy(); }
   void bind_streams(std::size_t q, const std::array<std::size_t, 5> &parameters) {
     if (!idle()) throw std::logic_error("rebind busy weight ingress");
     auto next = c_;
@@ -178,10 +179,30 @@ public:
   const Output &tick(const Input &in, const Streams &streams = {}) {
     Output o;
     o.fault = out_.fault;
-    const bool collision = in.dequant && in.load &&
-                           in.load->parameter_buffer == in.dequant->parameter_buffer;
-    std::optional<Weight> w;
-    if (in.dequant) {
+    const bool direct = in.dequant && in.dequant->format == WeightFormat::Bf16Direct;
+    bool collision = in.dequant && in.load && !direct &&
+                     in.load->parameter_buffer == in.dequant->parameter_buffer;
+    if (direct && in.load) {
+      const auto count = parameter_bytes(*in.load);
+      for (unsigned i = 0; i < count; ++i) {
+        const auto sr = c_.weight_parameter_streams[i];
+        collision |= sr == Config::raw_weight_lo || sr == Config::raw_weight_hi;
+      }
+    }
+    std::optional<Weight> w, raw;
+    if (direct) {
+      const auto &lo = streams[Config::raw_weight_lo];
+      const auto &hi = streams[Config::raw_weight_hi];
+      o.accepted = !in.dequant->parameter_buffer && !collision &&
+                   available(lo, c_.terms) && available(hi, c_.terms);
+      if (o.accepted) {
+        o.consume[Config::raw_weight_lo] = o.consume[Config::raw_weight_hi] = lane_mask(c_.terms);
+        raw.emplace();
+        raw->buffer = in.weight_buffer;
+        for (unsigned l = 0; l < c_.terms; ++l)
+          raw->values.push_back(std::uint16_t((*hi[l] << 8) | *lo[l]));
+      }
+    } else if (in.dequant) {
       const auto format = in.dequant->format;
       const auto &p = parameters_[in.dequant->parameter_buffer];
       const bool packed = format == WeightFormat::Fp4E2M1;
@@ -208,6 +229,14 @@ public:
       o.parameter_accepted = load(*in.load, streams, o.consume);
     o.fault |= (in.dequant && !o.accepted) || (in.load && !o.parameter_accepted);
     o.weight = pipe_.tick(std::move(w));
+    if (const auto &direct_out = direct_pipe_.tick(std::move(raw))) {
+      if (o.weight) {
+        o.weight.reset();
+        o.fault = true;
+      } else {
+        o.weight = direct_out;
+      }
+    }
     out_ = std::move(o);
     return out_;
   }
@@ -242,6 +271,12 @@ private:
       return false;
     }
   }
+  static unsigned parameter_bytes(ParamLoadInstruction cmd) {
+    const unsigned scale = cmd.scale_mode == WeightScaleMode::Bf16 ? 2 :
+                           cmd.scale_mode == WeightScaleMode::Ue8m0 ? 1 : 4;
+    return scale + (cmd.zero_mode == WeightZeroMode::Int8 ||
+                    cmd.scale_mode == WeightScaleMode::NvFp4);
+  }
   bool load(ParamLoadInstruction command, const Streams &streams,
             Consume &consume) {
     const bool explicit_zero = command.zero_mode == WeightZeroMode::Int8;
@@ -257,7 +292,7 @@ private:
     case WeightScaleMode::NvFp4: scale_bytes = 4; break;
     default: return false;
     }
-    const auto count = scale_bytes + (explicit_zero || block);
+    const auto count = parameter_bytes(command);
     const auto &bindings = c_.weight_parameter_streams;
     for (unsigned byte = 0; byte < count; ++byte)
       if (!available(streams[bindings[byte]], c_.terms))
@@ -284,6 +319,7 @@ private:
   Config c_;
   std::array<std::optional<Parameters>, 2> parameters_{};
   Pipeline<Weight> pipe_;
+  Pipeline<Weight> direct_pipe_{2}; // D1 captures bytes, D2 presents data, cell samples on D3.
   Output out_;
 };
 

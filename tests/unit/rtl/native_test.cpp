@@ -109,7 +109,7 @@ int main() {
   }
   for (unsigned word = 0; word < (1u << ParamLoadInstruction::bits); ++word)
     assert(ParamLoadInstruction::decode(word).encode() == word);
-  for (unsigned word = 0; word < (1u << DequantInstruction::bits); ++word)
+  for (unsigned word = 0; word < 7; ++word)
     assert(DequantInstruction::decode(word).encode() == word);
 
   WeightDequantizer dq(cfg);

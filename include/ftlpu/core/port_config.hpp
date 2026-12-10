@@ -16,6 +16,7 @@ struct Config {
   static constexpr std::size_t lanes = 8, streams = 32;
   // Byte stream bindings at each MXM row ingress. The last five bindings
   // are shared by the different parameter layouts.
+  static constexpr unsigned raw_weight_lo = 6, raw_weight_hi = 7;
   std::size_t weight_q_stream = 0;
   std::array<std::size_t, 5> weight_parameter_streams{1, 2, 3, 4, 5};
   bool weight_zero_point_enable = true;

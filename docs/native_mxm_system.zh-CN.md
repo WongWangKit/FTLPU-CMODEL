@@ -7,6 +7,12 @@
 `ftlpu::CModel` 仍是独立 RTL 模块的端口模型；整机包含 ICU、MEM、SR、SXM、VXM、
 DMA 和 MoE 控制器，入口是 `ftlpu/system/tsp_slice_system.hpp`。
 
+## 原始 BF16 权重
+
+Dequant 的 native 值 `110` 选择 BF16 直装，`111` 非法。配对的 Load 决定 weight buffer 和 Matrix/Column 长度。每行在 L1 原子接收 E6 低字节和 E7 高字节，原始 16 bit 在 L3 被首列写口采样。此模式不需要 ParamLoad。原量化路径保留既有写入延迟，同时请求同一写口会置 fault 并抑制两个写入。排程在切换格式前应排空旧流水。
+
+端口回归 `unit.mxm.bf16_direct` 覆盖两个 buffer、32 拍 Matrix、1 拍 Column、缺失单 lane 的半字、保留编码和混合格式写冲突。将 VModel 的 `lpu_mxm_bf16_direct_tb` 输出与 `mxm_bf16_direct_test` 输出分别保存为文本，再执行 `python scripts/compare_mxm_bf16_direct.py rtl.trace cmodel.trace`，以消费首拍为原点，逐项对照 528 条写入观测。
+
 ## 五条独立指令流
 
 | `MxmStream` | 原始指令 | 用途 |

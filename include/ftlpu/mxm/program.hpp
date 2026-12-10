@@ -76,9 +76,7 @@ inline std::uint32_t mxm_run_word(const MxmCommandRun &r, std::uint32_t i,
     break;
   }
   case MxmStream::Dequant:
-    if (rtl::DequantInstruction::decode(word).format ==
-        rtl::WeightFormat::Reserved)
-      throw std::invalid_argument("reserved MXM weight format");
+    rtl::DequantInstruction::decode(word);
     break;
   default:
     throw std::invalid_argument("native MXM command stream");
