@@ -1,5 +1,7 @@
 # 原生接口兼容与回归
 
+指令镜像及编译器迁移见[四个 FU 的指令前端](fu_instruction_frontends.zh-CN.md)。
+
 当前整机保留本地 MEM/SXM，统一使用三拍 MXM 和原生 VXM。兼容工作面向新的指令
 语义与数据格式：旧 IS/Direct16、compact VXM、旧 LUT 不会被重新接入整机执行。
 

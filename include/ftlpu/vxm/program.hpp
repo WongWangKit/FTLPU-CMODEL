@@ -1,6 +1,6 @@
 #pragma once
-#include "ftlpu/rtl/program.hpp"
 #include "ftlpu/vxm/program_limits.hpp"
+#include "ftlpu/vxm/resident_controller.hpp"
 
 namespace ftlpu {
 // Resident native configuration, with scalar ports held for the whole command.

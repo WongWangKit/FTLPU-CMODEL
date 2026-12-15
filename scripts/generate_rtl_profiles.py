@@ -15,7 +15,7 @@ for width in (16,32,64):
     d['memory']['attention_mask_base_row']=depth-256
     d['memory']['matmul_result_base_row']=min(1600,depth//2)
     d['rtl_alignment']={
-        'interface':'ftlpu/rtl/model.hpp',
+        'interface':'ftlpu/cmodel.hpp',
         'mem':{'command_bits':32,'delay3_bit':30,'hops':[1,3],'read_cycles':1,'ports_per_bank':1},
         'mxm':{'sc_rows':rows,'sc_columns':rows,'cell_k':8,'cell_n':8,'input':'bf16','partial':'fp32',
                'dot_bits':64,'dot_stages':9,'partial_add_stages':3,'instruction_hop':3,'result_hop':1,

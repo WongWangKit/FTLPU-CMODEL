@@ -1,5 +1,7 @@
 # 当前默认 SXM：单份局部转置阵列与 MEM 中转（2026-12-03）
 
+> 本文保留原版本的实现或测试记录。当前 FU 的程序格式、发射路径和迁移要求见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
+
 默认采用 MemBuffered：LocalTranspose 使用每层一份固定阵列；VectorRotate 使用固定容量对齐寄存器。完整时序、存储规模及编译器约束见 [SXM 时序约定](sxm_scheduling_contract.md)。旧 LocalBlocks/WideStreaming 为显式历史兼容路径，不是默认硬件。
 
 以下保留历史接口记录。

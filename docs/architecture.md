@@ -253,8 +253,8 @@ bridge across VXM.
 The 96-bit compact config contains operation, operand selectors, precision,
 cast, accumulator flags, chain depth, repeat count and one FP32 immediate.
 The queue identifies the logical stage; there are no explicit operand/result
-SR-number fields. RUN_2D retains two relative launch loops and launches this
-compact config without expanding its repeat into individual FU instructions.
+SR-number fields. Native VXM resident commands carry their own count and interval.
+See the [FU frontend specification](fu_instruction_frontends.zh-CN.md) for executable formats.
 
 Supported operations are Bypass, Add, Subtract, Multiply, Negate, Max, Exp,
 Reciprocal, Rsqrt and Log. The special operations use programmable LUTs;

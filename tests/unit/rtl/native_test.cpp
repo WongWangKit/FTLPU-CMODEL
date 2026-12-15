@@ -1,9 +1,9 @@
 #include "ftlpu/cmodel.hpp"
-#include "ftlpu/rtl/mem.hpp"
-#include "ftlpu/rtl/mxm.hpp"
-#include "ftlpu/rtl/mxm_core.hpp"
-#include "ftlpu/rtl/vxm.hpp"
-#include "ftlpu/rtl/vxm_tile.hpp"
+#include "ftlpu/mem/bank_column.hpp"
+#include "ftlpu/mxm/native_datapath.hpp"
+#include "ftlpu/mxm/native_core.hpp"
+#include "ftlpu/vxm/native_datapath.hpp"
+#include "ftlpu/vxm/native_tile.hpp"
 #include "ftlpu/vxm/program.hpp"
 #include <bit>
 #include <cassert>
@@ -119,40 +119,41 @@ int main() {
     WeightDequantizer::Streams pair;
     const std::vector<std::uint16_t> bits{0,0x8000,1,0xbf81,0x7f80,0xff80,0x7fc5,0x3f80};
     for (auto b : bits) {
-      pair[0].push_back(b & 255);
-      pair[1].push_back(b >> 8);
+      pair[Config::raw_weight_lo].push_back(b & 255);
+      pair[Config::raw_weight_hi].push_back(b >> 8);
     }
     const auto direct = DequantInstruction::decode(6);
     const auto &d1 = raw.tick({{},direct,true},pair);
-    assert(d1.accepted && !d1.fault && !d1.weight && d1.consume[0]==255 && d1.consume[1]==255);
-    assert(!raw.tick({}).weight);
-    assert(!raw.tick({}).weight);
-    const auto &d4 = raw.tick({}); // Presented to the D5 write edge.
-    assert(d4.weight && d4.weight->buffer && d4.weight->values==bits);
+    assert(d1.accepted && !d1.fault && !d1.weight && d1.consume[Config::raw_weight_lo]==255 && d1.consume[Config::raw_weight_hi]==255);
+    const auto &d2 = raw.tick({}); // Presented to the D3 write edge.
+    assert(d2.weight && d2.weight->buffer && d2.weight->values==bits);
     assert(!raw.tick({}).weight && !raw.parameter_ready(false));
     auto load_other = ParamLoadInstruction{};
     load_other.parameter_buffer = true;
-    const auto &collision = raw.tick({load_other,direct},pair);
+    auto conflict = cfg;
+    conflict.weight_parameter_streams[0] = Config::raw_weight_hi;
+    WeightDequantizer colliding(conflict);
+    const auto &collision = colliding.tick({load_other,direct},pair);
     assert(collision.fault && !collision.accepted && !collision.parameter_accepted);
     raw.reset();
-    pair[1].back().reset();
+    pair[Config::raw_weight_hi].back().reset();
     const auto &missing = raw.tick({{},direct},pair);
-    assert(missing.fault && !missing.accepted && !missing.consume[0] && !missing.consume[1]);
+    assert(missing.fault && !missing.accepted && !missing.consume[Config::raw_weight_lo] && !missing.consume[Config::raw_weight_hi]);
     raw.reset();
-    // A direct beat can immediately follow FP8 and must preserve its scale.
-    WeightDequantizer::Streams scaled;
-    scaled[0].assign(8,0x38); // E4M3FN 1.0
-    scaled[1].assign(8,128);  // UE8M0 2.0
+    // A direct beat and a disjoint parameter load can issue together.
+    pair[Config::raw_weight_hi].back() = bits.back() >> 8;
+    pair[1].assign(8,128);
     const ParamLoadInstruction scale{WeightScaleMode::Ue8m0,WeightZeroMode::Implicit,false};
     const DequantInstruction fp8{WeightFormat::Fp8E4M3Fn,false};
-    assert(raw.tick({scale},scaled).parameter_accepted);
-    assert(raw.tick({{},fp8},scaled).accepted);
-    assert(raw.tick({{},direct},scaled).accepted);
-    assert(raw.tick({{},fp8},scaled).accepted);
-    for (const auto expected : {0x4000,0x8038,0x4000}) {
-      const auto &beat=raw.tick({});
-      assert(!beat.fault && beat.weight && beat.weight->values.at(0)==expected);
-    }
+    const auto &both = raw.tick({scale,direct},pair);
+    assert(both.accepted && both.parameter_accepted && !both.fault);
+    assert(raw.tick({}).weight->values == bits);
+    pair[0].assign(8,0x38);
+    assert(raw.tick({{},fp8},pair).accepted);
+    assert(!raw.tick({}).weight);
+    assert(!raw.tick({}).weight);
+    const auto &beat = raw.tick({});
+    assert(!beat.fault && beat.weight && beat.weight->values.at(0)==0x4000);
   }
 
   WeightDequantizer dq(cfg);

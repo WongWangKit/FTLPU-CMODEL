@@ -47,18 +47,13 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=
   const auto read = [&](unsigned slice, unsigned row, unsigned stream, unsigned arrival,
                         unsigned count, int step) {
     const auto q = InstructionControlUnit::mem_queue(Hemisphere::East,slice,0);
-    icu.enqueue_mem_nop(q,arrival-distance-1+slice/hw::kMemSlicesPerGroup);
-    if (tokens==3) {
-      icu.enqueue_mem_3d(q,MemIcuInstruction::Read3D({0,{count,1,1},{1,1,1}},
-        MemIcuAddress3D::Affine(row,{step,0,0}),StreamId::East(stream)).with_delay3());
-    } else {
-      icu.enqueue_mem(q,MemInstruction::Read(row,StreamId::East(stream)).with_delay3(slice>1 || activation_delay3));
-      if (count>1) icu.enqueue_mem_repeat(q,count-1,1,step);
-    }
+    const auto at=arrival-distance-1+slice/hw::kMemSlicesPerGroup;
+    auto op=MemInstruction::Read(row,StreamId::East(stream)).with_delay3(slice>1 || activation_delay3);
+    icu.enqueue_mem_macro(q,{at,count,1,step,1,1,0,IcuInductionTarget::MemAddress},op);
   };
-  if (raw) read(9,0,1,load+1,N,1);
+  if (raw) read(9,0,rtl::Config::raw_weight_hi,load+1,N,1);
   else { read(9,0,1,parameter+1,1,0); read(10,0,2,parameter+1,1,0); }
-  read(8,0,0,load+1,N,1);
+  read(8,0,raw ? rtl::Config::raw_weight_lo : 0,load+1,N,1);
   read(0,100,8,compute+1,tokens,3); read(1,100,9,compute+1,tokens,3);
   for (unsigned b=0;b<2;++b) {
     const auto q=InstructionControlUnit::mem_queue(Hemisphere::East,2+b,0);
@@ -68,13 +63,14 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=
   }
   auto p=identity_program();
   if (raw) {
-    p.runs[2].word = rtl::DequantInstruction{rtl::WeightFormat::RawBf16,false}.encode();
+    p.runs[2].word = rtl::DequantInstruction{rtl::WeightFormat::Bf16Direct,false}.encode();
     p.runs[0].start = load+N-1;
-    rejects([&]{validate_mxm_program(p);},"raw high byte port conflict accepted");
+    validate_mxm_program(p); // Parameter SR1/2 are independent of raw SR6/7.
     p.runs.erase(p.runs.begin());
     p = decode_mxm_program_image(encode_mxm_program_image({p,tokens,buffer})).program;
   }
   icu.install_mxm_program(p,tokens,buffer); icu.launch_mxm_program(0);
+  icu.prime_raw_macro_frontends();
   unsigned outputs=0;
   for (unsigned t=0;t<result+tokens+2*distance+3*S+10;++t) {
     sys->tick({});
@@ -157,7 +153,7 @@ void expert_tasks() {
       load-distance+8/hw::kMemSlicesPerGroup,N,1,false,false);
   RoutingDescriptor d; d.opcode=RoutingOpcode::ExpertTemplate; d.expert_template=t;
   const auto packed=encode_routing_descriptors({d});
-  check(packed[0]==0x35554352u,"native MXM/VXM expert descriptor version");
+  check(packed[0]==0x36554352u,"native MXM/VXM expert descriptor version");
   auto decoded=decode_routing_descriptors(packed);
   t=decoded[0].expert_template;
   check(t.mxm_programs.size()==1 && t.mxm_programs[0].runs[3].per_token,"native expert descriptor roundtrip");
@@ -206,10 +202,6 @@ int main() try {
   rebind.weight_q_stream=6; rebind.parameter_streams={7,8,9,10,11};
   mxm.configure(rebind);
   check(mxm.core().accumulator(0).memory(0)[0]==0x3f800000,"SR rebinding erased accumulator SRAM");
-  auto mem = MemIcuInstruction::Read3D({0, {3,1,1}, {1,1,1}},
-    MemIcuAddress3D::Affine(10, {1,0,0}), StreamId::East(8)).with_delay3();
-  auto decoded = isa::decode_mem_icu_3d_instruction(isa::encode_mem_icu_shortest_instruction(mem));
-  check(decoded.delay3 && detail::expand_mem_icu_instruction(decoded, {}).delay3, "MEM macro delay3 roundtrip");
   system.reset();
   matrix(1,false); matrix(3,true); matrix(32,false);
   matrix(1,true,true,true); matrix(3,false,true,true); matrix(32,true,true,true);
@@ -219,6 +211,24 @@ int main() try {
   auto wire=encode_mxm_program_image({p,3,true});
   auto parsed=decode_mxm_program_image(wire);
   check(parsed.rows==3 && parsed.weight_buffer && parsed.program.runs.size()==5,"native image roundtrip");
+  check(wire[0]==0x32584d4e && wire.size()<12+7*p.runs.size(),"packed MXM macro size/version");
+  auto oldWire=wire;
+  oldWire.front()=0x31584d4e;
+  rejects([&]{decode_mxm_program_image(oldWire);},"retired flat MXM image accepted");
+  MxmProgram interleaved;
+  interleaved.runs={
+    {MxmStream::Backend,2,3,2,rtl::BackendInstruction{rtl::BackendOperation::Store,8,false}.encode({}),-2},
+    {MxmStream::Backend,3,2,2,rtl::BackendInstruction{rtl::BackendOperation::Store,7,false}.encode({}),-2}
+  };
+  MxmProgramQueue queue;
+  queue.install(interleaved);queue.launch();
+  for(unsigned tick=0;tick<=6;++tick) {
+    const auto in=queue.tick();
+    check(bool(in.backend_enqueue)==(tick>=1 && tick<=5),"macro native enqueue edge");
+    if(in.backend_enqueue) check(in.backend_enqueue->address==9-tick,"independent macro address induction");
+    check(in.backend_launch==(tick>=2),"macro native launch edge");
+  }
+  check(queue.done() && queue.decoded_macros()==2,"each interleaved macro must retire after one decode");
   wire.pop_back(); rejects([&]{decode_mxm_program_image(wire);},"truncated image accepted");
   p.runs.push_back(p.runs.front());
   rejects([&]{validate_mxm_program(p);},"overlapping queue launch accepted");

@@ -64,22 +64,26 @@ try {
                 {11, 8}, {12, 8}, {13, 8}},
         "MXM compute STREAM_ND emitted incorrect cycles or accumulator addresses");
 
-    // Native4 FFN keeps one descriptor active in each physical MXM ICU
-    // queue for an entire K parity.  The load queue advances once per K
-    // reduction; the compute queue visits all output waves before advancing.
-    using DecodeLoadQueue = DistributedIcuQueue<
-        MxmControlInstruction, 128, 64, 16, 1, 1,
-        IcuQueueRole::MxmLoad>;
-    using DecodeComputeQueue = DistributedIcuQueue<
-        MxmControlInstruction, 128, 64, 16, 1, 1,
-        IcuQueueRole::MxmCompute>;
-    DecodeLoadQueue decodeLoad;
+    // Keep historical K-loop expectations on the host reference queue.
+    // Physical MXM queues reject the retired ND scheduling API.
+    using PhysicalLoad = DistributedIcuQueue<MxmControlInstruction,
+        128, 64, 16, 1, 1, IcuQueueRole::MxmLoad>;
+    PhysicalLoad physical;
+    bool rejected = false;
+    try {
+        physical.push_mxm_stream_nd({2, 1, {2, 1, 1}, {1, 1, 1}, {0, 0, 0},
+            IcuInductionTarget::None}, MxmControlInstruction::IWColumn(0, 0, 0));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "physical MXM queue accepted a legacy ND schedule");
+    ControlQueue decodeLoad;
     decodeLoad.push_mxm_stream_nd(IcuMxmStreamNdSchedule {
         2, 3, {1, 1, 3}, {1, 1, 7}, {0, 0, 0},
         IcuInductionTarget::None},
         MxmControlInstruction::IsLoadActivation(
             1, 0, MxmDataFormat::BFloat16, MxmIsMode::Block));
-    DecodeComputeQueue decodeCompute;
+    ControlQueue decodeCompute;
     decodeCompute.push_mxm_stream_nd(IcuMxmStreamNdSchedule {
         6, 3, {3, 1, 3}, {1, 1, 7}, {1, 0, 0},
         IcuInductionTarget::MxmAccumulatorAddress},

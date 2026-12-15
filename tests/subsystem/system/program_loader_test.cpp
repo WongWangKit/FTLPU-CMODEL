@@ -242,9 +242,32 @@ int main() try
     stage(*system, 0x1000, mem); stage(*system, 0x2000, mxm);
     const ProgramImage a{0x1000, IcuMacroQueueKind::Mem, 0, mem.size()};
     const ProgramImage b{0x2000, IcuMacroQueueKind::Mem, 0, mxm.size(),
-        IcuQueueMode::Native,ProgramStorage::NativeMxm};
+        IcuQueueMode::Macro,ProgramStorage::NativeMxm};
     rejects([&] { auto old=b; old.storage=ProgramStorage::Imem;
         old.kind=IcuMacroQueueKind::MxmLoad; loader.submit({old},0); });
+    rejects([&]{auto old=b;old.mode=IcuQueueMode::Native;loader.submit({old},0);});
+    for (auto kind : {IcuMacroQueueKind::SxmTranspose,IcuMacroQueueKind::SxmPermute}) {
+        auto wrong=a;wrong.kind=kind;wrong.mode=IcuQueueMode::Macro;
+        if (hw::config::kSxmUseFifo && kind == IcuMacroQueueKind::SxmTranspose)
+            system->chip().icu().validate_program_image(wrong);
+        else
+            rejects([&]{loader.submit({wrong},0);});
+    }
+    // Raw extended subtypes 2 and 8..11 formerly described FU loops.
+    // Also reject subtype 7 (the old MEM paired-sweep packet).
+    for(unsigned subtype : {2u,7u,8u,9u,10u,11u}) {
+        InstructionControlUnit::MemIcu memQueue;
+        InstructionControlUnit::MemIcu::Entry raw{};
+        raw.lanes[0]=3;raw.lanes[2]=subtype<<24;
+        memQueue.append_program(raw);
+        rejects([&]{(void)memQueue.tick();});
+    }
+    // Local compact VXM images carry a valid 96-bit extent. The native
+    // target must reject their ISA even when the short-slot count is valid.
+    ProgramImage short_vxm{0x3000, IcuMacroQueueKind::Vxm, 0, 12,
+        IcuQueueMode::Native, ProgramStorage::Imem};
+    short_vxm.vxm_short_slots = 3;
+    rejects([&] { loader.submit({short_vxm}, system->cycle()); });
     rejects([&] { auto invalid = a; invalid.byte_count = 13; loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.mode = static_cast<IcuQueueMode>(3); loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.queue_index = InstructionControlUnit::kMemQueues;

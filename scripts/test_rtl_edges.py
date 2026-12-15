@@ -79,6 +79,6 @@ def main():
         (out/'results.json').write_text(json.dumps(dict(passed=all(r['passed'] for r in results),results=results),indent=2))
         print(name,'PASS' if result['passed'] else 'FAIL',len(expected),'cycles',len(differences),'mismatches',flush=True)
         if not result['passed']:raise RuntimeError(str(differences[:5]))
-    identities={str(s):hashlib.sha256(s.read_bytes()).hexdigest() for s in sources+[vm/'rtl/core/lpu_pkg.sv',vm/'rtl/vxm/lpu_vxm_instruction_controller.sv',Path(__file__),ROOT/'tests/unit/rtl/probe.cpp']+list((ROOT/'include/ftlpu/rtl').glob('*.hpp'))+list((ROOT/'tests/unit/rtl').glob('*oracle.sv'))}
+    identities={str(s):hashlib.sha256(s.read_bytes()).hexdigest() for s in sources+[vm/'rtl/core/lpu_pkg.sv',vm/'rtl/vxm/lpu_vxm_instruction_controller.sv',Path(__file__),ROOT/'tests/unit/rtl/probe.cpp']+sorted((ROOT/'include/ftlpu').rglob('*.hpp'))+list((ROOT/'tests/unit/rtl').glob('*oracle.sv'))}
     (out/'results.json').write_text(json.dumps(dict(passed=True,results=results,source_sha256=identities),indent=2)+'\n')
 if __name__=='__main__':main()

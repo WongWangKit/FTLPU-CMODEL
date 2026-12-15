@@ -1,5 +1,7 @@
 > 历史 MXM ISA 文档：当前整机已移除旧执行通路。请使用 [新版整机与 MoE 接口](native_mxm_system.zh-CN.md)。
 
+> 本文保留原版本的实现或测试记录。当前 FU 的程序格式、发射路径和迁移要求见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
+
 # LPU32 prefill 单权重 stream 实验
 
 `prefill_weight_streams_test` 对比一个物理 MXM 的 8-stream supercell IW

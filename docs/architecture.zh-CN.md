@@ -195,8 +195,7 @@ immediate 及固定 FP16/BF16 stream group 是实际硬件 operand selector。AL
 
 96-bit compact config 包含 operation、operand selector、precision、cast、
 accumulator flags、chain depth、repeat count 和一个 FP32 immediate；逻辑 stage
-由队列确定，不含显式源/结果 SR 号。RUN_2D 保留两个相对 launch 循环，不把 config
-内部 repeat 展开成逐拍 FU 指令。
+由队列确定。原生 VXM 驻留指令自带 count 与 interval，由 VXM controller 驱动。见[可装载的 FU 程序格式](fu_instruction_frontends.zh-CN.md)。
 
 支持 Bypass、Add、Subtract、Multiply、Negate、Max、Exp、Reciprocal、Rsqrt、Log。
 特殊操作采用可配置 LUT；Log 位于 reciprocal/rsqrt 能力级。FMA/FMS 仍不支持。

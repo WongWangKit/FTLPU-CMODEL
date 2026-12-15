@@ -24,7 +24,7 @@ LEGACY_TESTS = [
     ("sxm_test", "unit.sxm.slice"),
     ("sxm_wide_transpose_test", "unit.sxm.wide_transpose"),
     ("sxm_attention_transpose_test", "unit.sxm.attention_transpose"),
-    ("icu_sxm_run_2d_instruction_test", "unit.icu.sxm_run_2d"),
+    ("geometry_encoding_test", "unit.core.geometry_encoding"),
     ("icu_sxm_tile_program_test", "unit.icu.sxm_tile_program"),
     ("mem_slice_test", "unit.mem.slice"),
     ("mem_array_separated_test", "unit.mem.array"),

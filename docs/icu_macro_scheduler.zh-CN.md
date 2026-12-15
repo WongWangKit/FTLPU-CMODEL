@@ -2,12 +2,9 @@
 
 main 的 raw Macro 入口为 `write_*_raw_macro_imem` / `configure_*_raw_macro_imem`，
 通过独立 decoder、DDB 和 256-bit Active Context 运行。
-原有 `enqueue_mem_macro` 等兼容接口仍遵守 main 的串行 FU3D 转换约束，
-不作为多 context 的 raw 加载接口。冷启动预填充在 issue clock 停止时进行，
-稳态再使用 lookahead 和 Active RAM credit 做 late admission。
+`enqueue_mem_macro` 在 host 侧汇集描述符，启动前组装成相同的 MEM Macro v1 位流。冷启动预填充后，稳态由 lookahead 和 Active RAM credit 控制 admission。
 
-本次 CModel 在 `DistributedIcuQueue` 中增加了粗粒度描述符执行路径，覆盖
-MEM、MXM load、MXM dequant 和 MXM compute 队列。
+以下历史调度器示例中的 MXM 三队列已退役。当前五流 MXM 有独立的 NMX2 macro 前端，见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
 
 每个描述符包含一条原生功能单元指令、绝对 `start_cycle`、内外两层
 count/interval/stride，以及需要递增的原生指令字段。ICU 在目标 cycle 才将
