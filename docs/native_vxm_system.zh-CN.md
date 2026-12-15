@@ -31,9 +31,15 @@ ALU 执行各自占用实际边沿；不能把 `start` 当作 MEM 输入或输�
 字段上限为 count=1023、interval=255。多个 command 的 start 必须递增，上一条尚未
 排空时发下一条会报调度错误，不会暗中推迟 MEM 时间线。
 
-重复的 first/last、累加与反馈语义直接来自原生控制器。累加模式仅在最后一次输出；
-普通命令也受 phase.output/last 控制。逐 token 独立输出应安排独立 command，并给出
-输入/输出时刻，不能把旧版逐拍 compact 指令流直接改成一个 count。
+默认 `resident.output_each=false`，保持原有反馈行为。累加模式只在最后一次输出。
+独立向量可设 `resident.output_each=true`，此时必须同时满足 `output=true`、
+`accumulate=false`，且不能覆盖 phase。每次迭代都发送结果，只有最后一次返回完成标记。
+NVX1 的 flags 位 0、1、2 分别表示 accumulate、output、output_each，仍为每条 25 个字。
+FP32 每次仍占低、高两个输出拍。interval 是最小执行间隔，编译器还需按链延迟、
+execute-ready 及两侧输入错拍安排实际 MEM 访问。
+
+对应 RTL 控制器的 `command_output_each_i` 传到内部 repeat 控制位 4。单次执行的
+`lpu_vxm_slice` 仍将该位固定为 0，控制器和 Tile 的测试不覆盖顶层程序加载。
 
 ## SR 与时序
 

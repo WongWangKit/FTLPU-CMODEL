@@ -19,6 +19,22 @@ function(ftlpu_generate_hardware_config input_json output_header)
         endif()
     endmacro()
 
+    # Profiles predating this field use the native MEM-buffered transpose.
+    set(FTLPU_SXM_USE_FIFO 0)
+    string(JSON sxm_type ERROR_VARIABLE sxm_error TYPE "${FTLPU_HW_JSON}" sxm)
+    if(NOT sxm_error AND NOT sxm_type STREQUAL "OBJECT")
+        message(FATAL_ERROR "sxm must be an object")
+    endif()
+    string(JSON sxm_architecture ERROR_VARIABLE sxm_error
+        GET "${FTLPU_HW_JSON}" sxm transpose_architecture)
+    if(NOT sxm_error)
+        if(sxm_architecture STREQUAL "fifo")
+            set(FTLPU_SXM_USE_FIFO 1)
+        elseif(NOT sxm_architecture STREQUAL "mem-buffered")
+            message(FATAL_ERROR "sxm.transpose_architecture must be mem-buffered or fifo")
+        endif()
+    endif()
+
     set(FTLPU_HW_ROUTING_ENABLED 0)
     set(FTLPU_HW_ROUTING_CONTROL_LATENCY 1)
     string(JSON ROUTING_ENABLED ERROR_VARIABLE ROUTING_ERROR GET "${FTLPU_HW_JSON}" routing enabled)

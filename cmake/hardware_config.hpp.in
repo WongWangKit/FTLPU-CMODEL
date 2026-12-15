@@ -7,6 +7,7 @@
 #include <string_view>
 
 namespace ftlpu::hw::config {
+inline constexpr bool kSxmUseFifo = @FTLPU_SXM_USE_FIFO@;
 inline constexpr bool kRoutingEnabled = @FTLPU_HW_ROUTING_ENABLED@;
 inline constexpr std::size_t kRoutingControlLatency = @FTLPU_HW_ROUTING_CONTROL_LATENCY@;
 

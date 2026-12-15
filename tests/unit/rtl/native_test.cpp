@@ -4,6 +4,7 @@
 #include "ftlpu/rtl/mxm_core.hpp"
 #include "ftlpu/rtl/vxm.hpp"
 #include "ftlpu/rtl/vxm_tile.hpp"
+#include "ftlpu/vxm/program.hpp"
 #include <bit>
 #include <cassert>
 #include <cfenv>
@@ -109,8 +110,50 @@ int main() {
   }
   for (unsigned word = 0; word < (1u << ParamLoadInstruction::bits); ++word)
     assert(ParamLoadInstruction::decode(word).encode() == word);
-  for (unsigned word = 0; word < (1u << DequantInstruction::bits); ++word)
+  for (unsigned word = 0; word < 7; ++word)
     assert(DequantInstruction::decode(word).encode() == word);
+  try { DequantInstruction::decode(7); assert(false); }
+  catch (const std::invalid_argument &) {}
+  {
+    WeightDequantizer raw(cfg);
+    WeightDequantizer::Streams pair;
+    const std::vector<std::uint16_t> bits{0,0x8000,1,0xbf81,0x7f80,0xff80,0x7fc5,0x3f80};
+    for (auto b : bits) {
+      pair[0].push_back(b & 255);
+      pair[1].push_back(b >> 8);
+    }
+    const auto direct = DequantInstruction::decode(6);
+    const auto &d1 = raw.tick({{},direct,true},pair);
+    assert(d1.accepted && !d1.fault && !d1.weight && d1.consume[0]==255 && d1.consume[1]==255);
+    assert(!raw.tick({}).weight);
+    assert(!raw.tick({}).weight);
+    const auto &d4 = raw.tick({}); // Presented to the D5 write edge.
+    assert(d4.weight && d4.weight->buffer && d4.weight->values==bits);
+    assert(!raw.tick({}).weight && !raw.parameter_ready(false));
+    auto load_other = ParamLoadInstruction{};
+    load_other.parameter_buffer = true;
+    const auto &collision = raw.tick({load_other,direct},pair);
+    assert(collision.fault && !collision.accepted && !collision.parameter_accepted);
+    raw.reset();
+    pair[1].back().reset();
+    const auto &missing = raw.tick({{},direct},pair);
+    assert(missing.fault && !missing.accepted && !missing.consume[0] && !missing.consume[1]);
+    raw.reset();
+    // A direct beat can immediately follow FP8 and must preserve its scale.
+    WeightDequantizer::Streams scaled;
+    scaled[0].assign(8,0x38); // E4M3FN 1.0
+    scaled[1].assign(8,128);  // UE8M0 2.0
+    const ParamLoadInstruction scale{WeightScaleMode::Ue8m0,WeightZeroMode::Implicit,false};
+    const DequantInstruction fp8{WeightFormat::Fp8E4M3Fn,false};
+    assert(raw.tick({scale},scaled).parameter_accepted);
+    assert(raw.tick({{},fp8},scaled).accepted);
+    assert(raw.tick({{},direct},scaled).accepted);
+    assert(raw.tick({{},fp8},scaled).accepted);
+    for (const auto expected : {0x4000,0x8038,0x4000}) {
+      const auto &beat=raw.tick({});
+      assert(!beat.fault && beat.weight && beat.weight->values.at(0)==expected);
+    }
+  }
 
   WeightDequantizer dq(cfg);
   WeightDequantizer::Streams streams;
@@ -280,7 +323,7 @@ int main() {
         if (t == 1)
           vi.execute = true;
         for (unsigned stream = 0; stream < 32; ++stream)
-          for (unsigned l = 0; l < 8; ++l) {
+          for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
             const std::uint32_t value = fmt == 0   ? 0x3c00 + l
                                         : fmt == 1 ? 0x3f80 + l
                                                    : 0x3f801234 + l;
@@ -293,7 +336,7 @@ int main() {
         for (unsigned stream = 0; stream < 16; stream += 2)
           if (vo.valid[stream]) {
             ++output_beats;
-            for (unsigned l = 0; l < 8; ++l) {
+            for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
               const auto half = unsigned(vo.bytes[stream][l]) |
                                 (unsigned(vo.bytes[stream + 1][l]) << 8);
               const auto value = fmt == 0   ? 0x3c00 + l
@@ -308,5 +351,56 @@ int main() {
       assert(output_beats == (fmt == 2 ? 4 : 2));
       assert(tile.idle());
     }
+  // Stream independent operands through a resident chain. A two-beat
+  // FP32 result must not retire a configuration until the last iteration.
+  for (auto fmt : {Format::Bf16, Format::Fp32}) {
+    ftlpu::VxmCommand c;
+    auto &r = c.resident;
+    r.config.global.compute = r.config.global.lhs = fmt;
+    r.config.global.lhs_bits = fmt == Format::Fp32;
+    r.config.active[0] = r.config.active[1] = true;
+    r.config.words[0] = 32;
+    c.immediate[0] = 0;
+    r.count = 3;
+    r.interval = 9;
+    r.output_each = true;
+    auto image = ftlpu::encode_vxm_program_image({{{0,c,false}}});
+    const auto decoded = ftlpu::decode_vxm_program_image(image).first;
+    assert(decoded.runs[0].command.resident.output_each);
+    VxmController ctl;
+    VxmController::Output ctrl;
+    VxmTile tile;
+    unsigned done=0, beats=0, launches=0, input_edge=0;
+    for (unsigned t=0;t<55;++t) {
+      VxmTile::Input in;
+      auto pre = tile.output();
+      in.configure = ctrl.load;
+      in.execute = ctrl.execute && pre.execute_ready;
+      in.phase = ctrl.phase;
+      in.immediate = c.immediate;
+      if (in.execute) { input_edge=t+1; ++launches; }
+      if (launches && (t==input_edge || (fmt==Format::Fp32 && t==input_edge+1))) {
+        const unsigned v = fmt==Format::Fp32 ? 0x3f801230+launches : 0x3f80+launches;
+        for (auto s : {0,1,16,17})
+          for (unsigned l=0;l<VxmTile::kLanes;++l)
+            in.stream[s][l] = std::uint8_t(v >> (16*(t-input_edge)+8*(s%2)));
+      }
+      ctrl = ctl.tick(t==0 ? std::optional(r) : std::nullopt, tile.idle(), pre.execute_ready, pre.done);
+      const auto &o = tile.tick(in);
+      assert(!ctrl.fault && !o.fault);
+      if (o.done) { assert(launches==3); ++done; }
+      if (o.valid[0]) {
+        const auto half = unsigned(o.bytes[0][0]) | (unsigned(o.bytes[1][0])<<8);
+        assert(half==(fmt==Format::Fp32 ? (beats%2 ? 0x3f80 : 0x1231+beats/2) : 0x3f81+beats));
+        ++beats;
+      }
+    }
+    assert(done==1 && launches==3 && beats==(fmt==Format::Fp32 ? 6 : 3));
+    r.accumulate=true;
+    bool rejected=false;
+    try { ftlpu::validate_vxm_command(c); }
+    catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected);
+  }
   std::cout << "RTL_NATIVE_UNIT PASS float_pairs=50000 profiles=3\n";
 }

@@ -627,8 +627,8 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return kMemAddressBits;
-        case IcuMacroQueueKind::MxmLoad: return 2;
-        case IcuMacroQueueKind::MxmCompute: return 13;
+        case IcuMacroQueueKind::MxmLoad: return isa::MxmMacroWireLayout::kLoadOperandBits;
+        case IcuMacroQueueKind::MxmCompute: return isa::MxmMacroWireLayout::kComputeOperandBits;
         case IcuMacroQueueKind::SxmTranspose:
         case IcuMacroQueueKind::SxmPermute:
         case IcuMacroQueueKind::MxmDequant: return 0;
@@ -640,11 +640,11 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return 32;
-        case IcuMacroQueueKind::MxmLoad: return 29;
+        case IcuMacroQueueKind::MxmLoad: return isa::MxmMacroWireLayout::kIsTemplateBits;
         case IcuMacroQueueKind::SxmTranspose:
         case IcuMacroQueueKind::SxmPermute: return isa::kSxmStreamOperandBits;
-        case IcuMacroQueueKind::MxmDequant: return 16;
-        case IcuMacroQueueKind::MxmCompute: return 49;
+        case IcuMacroQueueKind::MxmDequant: return isa::MxmMacroWireLayout::kDequantTemplateBits;
+        case IcuMacroQueueKind::MxmCompute: return isa::MxmMacroWireLayout::kComputeTemplateBits;
         }
         throw std::logic_error("unknown Macro queue kind");
     }
@@ -652,9 +652,7 @@ private:
     unsigned packed_native_instruction_bits(std::uint64_t opcode) const
     {
         if (kind_ == IcuMacroQueueKind::MxmLoad)
-            return static_cast<MxmControlOpcode>(opcode & 0x3u)
-                    == MxmControlOpcode::IS
-                ? 29 : 16;
+            return isa::MxmMacroWireLayout::load_template_bits(opcode);
         return native_instruction_bits();
     }
 
@@ -716,7 +714,7 @@ private:
                                  MxmDequantInstruction>) {
             return isa::encode_mxm_dequant_instruction(instruction);
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::encode_sxm_stream_operand(instruction);
+            return isa::encode_sxm_macro_operand(instruction);
         }
         throw std::logic_error(
             "Macro v1 native encode is unsupported for this instruction type");
@@ -1382,7 +1380,7 @@ private:
             return isa::decode_mxm_dequant_instruction(
                 static_cast<std::uint16_t>(native));
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::decode_sxm_stream_operand(kind_ == IcuMacroQueueKind::SxmTranspose
+            return isa::decode_sxm_macro_operand(kind_ == IcuMacroQueueKind::SxmTranspose
                 ? SxmOpcode::LocalTransposeToStream : SxmOpcode::VectorRotate, native);
         } else {
             throw std::logic_error(

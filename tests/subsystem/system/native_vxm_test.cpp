@@ -67,8 +67,8 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
     const unsigned stream = slice < 2 ? slice : 16 + slice - 2;
     for (unsigned beat = 0; beat < beats; ++beat)
       for (unsigned t = 0; t < hw::kTileRows; ++t)
-        for (unsigned l = 0; l < 8; ++l) {
-          const float x = function == 0 ? float(l) / 8 : 1.f + float(l) / 8;
+        for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+          const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
           const auto bits =
               rtl::vxmath::narrow(std::bit_cast<std::uint32_t>(x), format);
           mem.set_sram_lane_byte(slice, t, beat, l,
@@ -85,7 +85,7 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
       sys->icu().enqueue_mem_repeat(q, 1, 1, 1);
   }
   std::array<unsigned, hw::kTileRows> seen{}, first{};
-  std::array<std::array<std::uint32_t, 8>, hw::kTileRows> results{};
+  std::array<std::array<std::uint32_t, hw::kLanesPerTile>, hw::kTileRows> results{};
   const unsigned output = c.resident.config.global.chain ? 2 : 0;
   for (unsigned cycle = 0; cycle < 150; ++cycle) {
     sys->tick({});
@@ -94,7 +94,7 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
         if (o.stream == output) {
           if (!seen[t])
             first[t] = cycle;
-          for (unsigned l = 0; l < 8; ++l)
+          for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
             results[t][l] |= (unsigned(o.byte_values[l][0]) |
                               (unsigned(o.byte_values[l][1]) << 8))
                              << (16 * seen[t]);
@@ -106,8 +106,8 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
   for (unsigned t = 0; t < hw::kTileRows; ++t) {
     check(seen[t] == beats, "FP32 pair beat count");
     check(first[t] == first[0] + t, "VXM SL command wave");
-    for (unsigned l = 0; l < 8; ++l) {
-      const float x = function == 0 ? float(l) / 8 : 1.f + float(l) / 8;
+    for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+      const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
       const float expected = function == 0   ? std::exp(x)
                              : function == 1 ? 1.f / x
                              : function == 2 ? 1.f / std::sqrt(x)

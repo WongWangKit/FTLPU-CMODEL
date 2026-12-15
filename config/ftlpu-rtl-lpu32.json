@@ -3,6 +3,9 @@
   "target": {
     "name": "ftlpu-rtl-lpu32"
   },
+  "sxm": {
+    "transpose_architecture": "mem-buffered"
+  },
   "topology": {
     "hemispheres": 2,
     "tiles_per_slice": 4,

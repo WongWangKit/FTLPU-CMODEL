@@ -405,7 +405,8 @@ public:
             if (image.storage==ProgramStorage::TransportImem
                 && (image.kind!=IcuMacroQueueKind::Mem || image.mode!=IcuQueueMode::Native))
                 throw std::invalid_argument("transport requires Native MEM words");
-            if (image.mode==IcuQueueMode::Macro && static_cast<unsigned>(image.kind)>3)
+            if (image.mode==IcuQueueMode::Macro && image.kind!=IcuMacroQueueKind::Mem &&
+                image.kind!=IcuMacroQueueKind::SxmTranspose && image.kind!=IcuMacroQueueKind::SxmPermute)
                 throw std::invalid_argument("queue has no packed Macro codec");
             // Query the main queue geometry without allocating a transport store.
             visit_program_queue(image.kind,image.queue_index,false,[&](auto& q) {

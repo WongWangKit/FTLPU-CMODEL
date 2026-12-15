@@ -149,6 +149,24 @@ build-vs2026\Release\smollm2_attention_test.exe
 Whole-system logging is disabled by default because per-cycle traces are
 expensive. Small tests and demos can provide `TspSliceSystem::LogSinks` for
 separate ICU, MEM, MXM, VXM, SXM, and system logs.
+
+### Selecting the SXM transpose engine
+
+Set the top-level field `sxm.transpose_architecture` in the hardware JSON
+passed to CMake with `-DFTLPU_HARDWARE_CONFIG=<profile.json>`. Its default
+is `mem-buffered`. This uses local transpose and vector rotation with
+compiler-scheduled MEM for inter-block exchange. Set the field to `fifo`
+to enable full-matrix SR-to-SR transpose on each hemisphere as well.
+The FIFO and local stream operations share the slice and must drain before
+switching between the two.
+
+For a vector width of N, the FIFO accepts a new N-by-N transpose every N
+cycles using two consecutive byte streams. On LPU32 (4 superlanes with 8
+lanes each), SL0 emits the first output at issue + 32. Assemble the raw
+macro for the transpose ICU using the current CModel codec. Build
+`sxm_fifo_transpose_test` and `sxm_single_array_test`, then run
+`ctest --test-dir <build> -R "unit.sxm.(fifo_transpose|single_array)"`.
+
 The no-log path skips MEM/VXM/SXM trace construction. SRAM geometry comes from
 the hardware target JSON. The explicit legacy target uses 8192 bank-local rows at
 32 bytes per row, giving 256 KiB per bank and 512 KiB per MEM slice. Backing

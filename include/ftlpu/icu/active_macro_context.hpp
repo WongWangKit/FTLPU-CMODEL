@@ -516,7 +516,7 @@ private:
             return isa::encode_mxm_dequant_instruction(instruction);
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
             // This shared context codec does not receive the queue identity.
-            return (static_cast<std::uint64_t>(isa::encode_sxm_stream_operand(instruction)) << 1)
+            return (static_cast<std::uint64_t>(isa::encode_sxm_macro_operand(instruction)) << 1)
                 | static_cast<unsigned>(instruction.opcode == SxmOpcode::VectorRotate);
         } else {
             throw StaticScheduleError(
@@ -536,7 +536,7 @@ private:
             return isa::decode_mxm_dequant_instruction(
                 static_cast<std::uint16_t>(native));
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::decode_sxm_stream_operand((native & 1) ? SxmOpcode::VectorRotate
+            return isa::decode_sxm_macro_operand((native & 1) ? SxmOpcode::VectorRotate
                 : SxmOpcode::LocalTransposeToStream, native >> 1);
         } else {
             throw StaticScheduleError(

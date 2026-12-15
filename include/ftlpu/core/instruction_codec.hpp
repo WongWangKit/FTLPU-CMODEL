@@ -7,7 +7,9 @@
 #include "ftlpu/sxm/instruction.hpp"
 #include "ftlpu/vxm/compact_instruction.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -74,7 +76,8 @@ struct MxmEncodingLayout {
     static constexpr std::uint64_t mask(unsigned width) { return (std::uint64_t{1} << width) - 1; }
     static constexpr unsigned kIwMode = 3 + kColumnBits;
     static constexpr unsigned kIwInner = kIwMode + 1;
-    static constexpr unsigned kIwInput = kIwInner + 3;
+    static constexpr unsigned kInnerBits = std::max<unsigned>(3, std::bit_width(hw::kLanesPerTile - 1));
+    static constexpr unsigned kIwInput = kIwInner + kInnerBits;
     static constexpr unsigned kIwStream = kIwInput + 1;
     static constexpr unsigned kIwEnd = kIwStream + 6;
     static constexpr unsigned kComputeStride = 15 + kAddressBits;
@@ -91,6 +94,23 @@ struct MxmEncodingLayout {
     static constexpr unsigned kIsMode = kDecodeFormat + 3;
     static constexpr unsigned kDecodeEnd = kIsMode + 1;
     static_assert(kComputeEnd <= 64 && kDecodeEnd <= 64 && kIwEnd <= 64);
+};
+
+// Keep the legacy packet bit-for-bit for v1/v2. The runtime encoder and
+// hardware decoder use the same v3 field boundaries as the FU instruction.
+struct MxmMacroWireLayout {
+    static constexpr bool kExtended = hw::kIcuIsaLayoutVersion >= 3;
+    static constexpr unsigned kIsTemplateBits = kExtended ? MxmEncodingLayout::kDecodeEnd : 29;
+    static constexpr unsigned kWsTemplateBits = kExtended ? MxmEncodingLayout::kIwEnd : 16;
+    static constexpr unsigned kComputeTemplateBits = kExtended ?
+        std::max(MxmEncodingLayout::kComputeEnd, MxmEncodingLayout::kDecodeEnd) : 49;
+    static constexpr unsigned kDequantTemplateBits = 16;
+    static constexpr unsigned kLoadOperandBits = kExtended ? MxmEncodingLayout::kColumnBits : 2;
+    static constexpr unsigned kComputeOperandBits = kExtended ? MxmEncodingLayout::kAddressBits : 13;
+    static constexpr unsigned load_template_bits(std::uint64_t bits) {
+        return static_cast<MxmControlOpcode>(bits & 3u) == MxmControlOpcode::IS
+            ? kIsTemplateBits : kWsTemplateBits;
+    }
 };
 
 // The load queue's 16-bit WS template has no spare payload bit. Tag 01
@@ -282,7 +302,7 @@ inline EncodedMxmInstruction encode_mxm_instruction(const MxmControlInstruction&
     constexpr std::uint64_t kOpcodeMask = 0x3;
     constexpr std::uint64_t kWeightBufferMask = 0x1;
     constexpr std::uint64_t kWeightColumnMask = MxmEncodingLayout::mask(MxmEncodingLayout::kColumnBits);
-    constexpr std::uint64_t kWeightInnerColumnMask = 0x7;
+    constexpr std::uint64_t kWeightInnerColumnMask = MxmEncodingLayout::mask(MxmEncodingLayout::kInnerBits);
     constexpr std::uint64_t kWeightStreamBaseMask = 0x3f;
     constexpr std::uint64_t kStreamBaseMask = 0x3f;
     constexpr std::uint64_t kActivationStreamMask = 0x3f;
@@ -463,7 +483,8 @@ inline MxmControlInstruction decode_mxm_instruction(EncodedMxmInstruction word)
     const auto iw_weight_buffer = static_cast<std::size_t>((word >> 2) & 0x1u);
     const auto iw_weight_column = static_cast<std::size_t>((word >> 3) & MxmEncodingLayout::mask(MxmEncodingLayout::kColumnBits));
     const auto iw_column_mode = ((word >> MxmEncodingLayout::kIwMode) & 0x1u) != 0;
-    const auto iw_inner_column = static_cast<std::size_t>((word >> MxmEncodingLayout::kIwInner) & 0x7u);
+    const auto iw_inner_column = static_cast<std::size_t>(
+        (word >> MxmEncodingLayout::kIwInner) & MxmEncodingLayout::mask(MxmEncodingLayout::kInnerBits));
     const auto iw_input_mode =
         static_cast<MxmWeightInputMode>(((word >> MxmEncodingLayout::kIwInput) & 1u)
             | (((word >> MxmEncodingLayout::kIwEnd) & 1u) << 1));
@@ -622,6 +643,27 @@ inline SxmInstruction decode_sxm_stream_operand(SxmOpcode operation, std::uint64
         throw std::logic_error("nonzero reserved SXM stream operand bits");
     return SxmInstruction::StreamOperation(operation, {static_cast<std::size_t>(bits & 63u)},
         {static_cast<std::size_t>((bits >> 6) & 63u)}, 1 + ((bits >> 12) & 1u), bits >> 13);
+}
+
+// In a transpose-queue macro, LocalTranspose always has zero rotation.
+// A two-plane operand with selector 1 denotes full-matrix FIFO transpose.
+inline std::uint32_t encode_sxm_macro_operand(const SxmInstruction& op)
+{
+    if (!op.is_fifo_transpose()) return encode_sxm_stream_operand(op);
+    return static_cast<std::uint32_t>(op.src_streams.front().stream
+        | (op.dst_streams.front().stream << 6) | (3u << 12));
+}
+
+inline SxmInstruction decode_sxm_macro_operand(SxmOpcode operation, std::uint64_t bits)
+{
+    if (operation == SxmOpcode::LocalTransposeToStream && (bits >> 12) == 3u) {
+        const auto src = static_cast<std::size_t>(bits & 63u);
+        const auto dst = static_cast<std::size_t>((bits >> 6) & 63u);
+        auto op = SxmInstruction::Transpose({{src}, {src + 1}}, {{dst}, {dst + 1}});
+        if (!op.is_fifo_transpose()) throw std::invalid_argument("invalid FIFO transpose SR pair");
+        return op;
+    }
+    return decode_sxm_stream_operand(operation, bits);
 }
 
 inline EncodedSxmInstruction encode_sxm_instruction(const SxmInstruction& instruction)

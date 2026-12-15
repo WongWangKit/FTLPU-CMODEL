@@ -28,15 +28,18 @@ MxmProgram identity_program() {
   };
   return p;
 }
-void matrix(unsigned tokens, bool buffer, bool activation_delay3=true) {
+void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=false) {
   auto sys = std::make_unique<TspSliceSystem>();
   auto &icu = sys->icu();
   auto &mem = sys->mem_array(Hemisphere::East);
   for (unsigned sl=0;sl<S;++sl) for (unsigned lane=0;lane<K;++lane) {
     mem.set_sram_lane_byte(9,sl,0,lane,0x80);
     mem.set_sram_lane_byte(10,sl,0,lane,0x3f);
-    for (unsigned j=0;j<N;++j)
-      mem.set_sram_lane_byte(8,sl,j,lane,j == N-1-(sl*K+lane));
+    for (unsigned j=0;j<N;++j) {
+      const bool diag = j == N-1-(sl*K+lane);
+      mem.set_sram_lane_byte(8,sl,j,lane,diag ? (raw ? 0x80 : 1) : 0);
+      if (raw) mem.set_sram_lane_byte(9,sl,j,lane,diag ? 0x3f : 0);
+    }
     for (unsigned t=0;t<tokens;++t) for (unsigned b=0;b<2;++b)
       // Nonunit row stride exercises separate token addresses.
       mem.set_sram_lane_byte(b,sl,100+3*t,lane,value(t,sl,lane)>>(8*b));
@@ -53,7 +56,8 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true) {
       if (count>1) icu.enqueue_mem_repeat(q,count-1,1,step);
     }
   };
-  read(9,0,1,parameter+1,1,0); read(10,0,2,parameter+1,1,0);
+  if (raw) read(9,0,1,load+1,N,1);
+  else { read(9,0,1,parameter+1,1,0); read(10,0,2,parameter+1,1,0); }
   read(8,0,0,load+1,N,1);
   read(0,100,8,compute+1,tokens,3); read(1,100,9,compute+1,tokens,3);
   for (unsigned b=0;b<2;++b) {
@@ -63,6 +67,13 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true) {
     if (tokens>1) icu.enqueue_mem_repeat(q,tokens-1,1,1);
   }
   auto p=identity_program();
+  if (raw) {
+    p.runs[2].word = rtl::DequantInstruction{rtl::WeightFormat::RawBf16,false}.encode();
+    p.runs[0].start = load+N-1;
+    rejects([&]{validate_mxm_program(p);},"raw high byte port conflict accepted");
+    p.runs.erase(p.runs.begin());
+    p = decode_mxm_program_image(encode_mxm_program_image({p,tokens,buffer})).program;
+  }
   icu.install_mxm_program(p,tokens,buffer); icu.launch_mxm_program(0);
   unsigned outputs=0;
   for (unsigned t=0;t<result+tokens+2*distance+3*S+10;++t) {
@@ -201,6 +212,7 @@ int main() try {
   check(decoded.delay3 && detail::expand_mem_icu_instruction(decoded, {}).delay3, "MEM macro delay3 roundtrip");
   system.reset();
   matrix(1,false); matrix(3,true); matrix(32,false);
+  matrix(1,true,true,true); matrix(3,false,true,true); matrix(32,true,true,true);
   rejects([]{matrix(1,false,false);},"one-hop activation was accepted by native MXM");
   expert_tasks();
   auto p=identity_program();

@@ -12,6 +12,7 @@ struct MxmCommandRun {
   std::int32_t address_step{};
   bool per_token{}, task_weight_buffer{};
 };
+inline constexpr std::uint32_t kMxmProgramMaxRuns = 4096;
 struct MxmProgram {
   std::uint32_t unit{}, result_stream{48}; // W16; packed E/W byte stream
   std::uint32_t weight_q_stream{};
@@ -61,8 +62,7 @@ inline std::uint32_t mxm_run_word(const MxmCommandRun &r, std::uint32_t i,
     break;
   }
   case MxmStream::Dequant:
-    if (rtl::DequantInstruction::decode(word).format == rtl::WeightFormat::Reserved)
-      throw std::invalid_argument("reserved MXM weight format");
+    rtl::DequantInstruction::decode(word);
     break;
   default: throw std::invalid_argument("native MXM command stream");
   }
@@ -72,7 +72,7 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
                                  bool buffer = false) {
   const auto c = mxm_program_config(p);
   if (p.unit >= hw::kMxmCount || p.result_stream >= 64 ||
-      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > 4096 ||
+      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > kMxmProgramMaxRuns ||
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
   // Reject two commands on the same queue/edge at installation, not after
@@ -88,7 +88,13 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
     mxm_run_word(r, static_cast<std::uint32_t>(count - 1), buffer, c);
     for (std::size_t j = 0; j < n; ++j) {
       const auto &q = p.runs[j];
-      if (q.stream != r.stream) continue;
+      // Raw BF16 uses parameter stream 0 for the high byte on every beat.
+      const auto raw = [](const MxmCommandRun &run) {
+        return run.stream == MxmStream::Dequant &&
+               rtl::DequantInstruction::decode(run.word).format == rtl::WeightFormat::RawBf16;
+      };
+      if (q.stream != r.stream && !(q.stream == MxmStream::Parameter && raw(r)) &&
+          !(r.stream == MxmStream::Parameter && raw(q))) continue;
       const auto qcount = std::uint64_t(q.count) * (q.per_token ? rows : 1);
       const auto qend = std::uint64_t(q.start) + (qcount - 1) * q.interval;
       for (std::uint64_t i = 0; i < count; ++i) {
@@ -187,7 +193,7 @@ inline MxmProgramImage decode_mxm_program_image(const std::vector<std::uint32_t>
   p.unit = get(); p.result_stream = get(); p.weight_q_stream = get();
   for (auto &s : p.parameter_streams) s = get();
   const auto count = get();
-  if (count > 4096) throw std::invalid_argument("native MXM program capacity");
+  if (count > kMxmProgramMaxRuns) throw std::invalid_argument("native MXM program capacity");
   for (std::uint32_t i = 0; i < count; ++i) {
     MxmCommandRun r;
     r.stream = static_cast<MxmStream>(get()); r.start = get(); r.count = get();

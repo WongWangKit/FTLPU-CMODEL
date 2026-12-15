@@ -110,7 +110,7 @@ struct LoadInstruction {
     return {bool(v & 2), bool(v & 1)};
   }
 };
-enum class WeightFormat : std::uint8_t { Int8, Fp4E2M1, Fp8E4M3Fn, Reserved };
+enum class WeightFormat : std::uint8_t { Int8, Fp4E2M1, Fp8E4M3Fn, RawBf16 };
 enum class WeightScaleMode : std::uint8_t { Bf16, Fp32, Ue8m0, NvFp4 };
 enum class WeightZeroMode : std::uint8_t { Implicit, Int8, Reserved2, Reserved3 };
 
@@ -138,12 +138,12 @@ struct DequantInstruction {
   bool parameter_buffer = false;
   static constexpr unsigned bits = 3;
   std::uint8_t encode() const {
-    if (unsigned(format) > 3)
+    if (unsigned(format) > 3 || (format == WeightFormat::RawBf16 && parameter_buffer))
       throw std::invalid_argument("dequant word");
     return (unsigned(format) << 1) | parameter_buffer;
   }
   static DequantInstruction decode(std::uint8_t word) {
-    if (word >= (1u << bits))
+    if (word >= (1u << bits) || word == 7)
       throw std::invalid_argument("dequant word");
     return {WeightFormat(word >> 1), bool(word & 1)};
   }

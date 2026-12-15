@@ -57,8 +57,8 @@ BF16 scale 和 INT8 zero 写 Buffer 0/1 时分别使用 `01000`/`01001`，SR1/2/
 
 | 位域 | 字段 | 含义 |
 |---|---|---|
-| 2:1 | format | 0=INT8，1=FP4 E2M1，2=FP8 E4M3FN，3=保留 |
-| 0 | param_buffer | 读取参数 Buffer 0 或 1 |
+| 2:1 | format | 0=INT8，1=FP4 E2M1，2=FP8 E4M3FN，3=原始 BF16（CModel 扩展，仅 bit 0=0） |
+| 0 | param_buffer | 量化模式读取参数 Buffer 0 或 1。原始 BF16 必须为 0，不读参数 |
 
 MATRIX 每拍配一条执行指令，COLUMN 配一条。执行模式由 `format` 与所选 Buffer 保存的 scale 和 zero 模式共同决定。
 
@@ -67,6 +67,7 @@ MATRIX 每拍配一条执行指令，COLUMN 配一条。执行模式由 `format`
 | INT8 | BF16、FP32 或 UE8M0 | 隐式零或 INT8 zero |
 | FP4 E2M1 | BF16、FP32、UE8M0 或 NVFP4 | 隐式零 |
 | FP8 E4M3FN | BF16、FP32 或 UE8M0 | 隐式零 |
+| 原始 BF16 | 无，原始高低字节同拍输入 | 无 |
 
 D1 锁存实际参数，valid 与目标权重 Buffer 传到 D5。不同格式可逐拍切换。缺少必需字节、未初始化、同组读写、保留编码或模式组合非法均置 fault。见 [反量化入口约定](mxm_weight_ingress.md)。
 

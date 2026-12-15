@@ -206,7 +206,9 @@ constexpr std::size_t kIcuMxmCompute3DContextBits =
       + 3 * (kMxmAccumulatorStrideBits - 14) + 31) / 32) * 32;
 // Retained in the existing ABI encoding-version field. The 32-lane ISA keeps
 // version 1; wide packets/FU fields require version 2 on both sides.
+// Version 3 also sizes MXM raw templates for tiles wider than eight lanes.
 constexpr std::size_t kIcuIsaLayoutVersion =
+    kLanesPerTile > 8 ? 3 :
     kPhysicalVectorBytes > 32 || kMxmAccumulatorAddressBits > 13 || kMxmColumnBits > 2 ? 2 : 1;
 // Compact VXM config (96), two-counter launch fields/state, and local i-MEM
 // PC. The third counter used by MEM/MXM does not exist in this context.

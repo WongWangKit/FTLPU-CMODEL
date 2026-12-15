@@ -1,5 +1,14 @@
 # MXM 权重入口反量化
 
+### 可选原始 BF16 直载（CModel D5 扩展）
+
+Dequant 字 0b110 按 lane 将 weight_q_stream 的低字节和
+weight_parameter_streams[0] 的高字节拼成 BF16。0b111 保留。
+两条 SR 必须同拍到达且标签匹配，完整接收后一起消费。该拍禁止 Parameter
+加载，包括另一参数组。直载不依赖或修改已驻留的参数，不做浮点格式转换。
+沿用 Load 指定的目标缓冲区和列移位顺序，D1 接收，D5 写入，II=1。
+该扩展尚未与对应版本 RTL 联合验证。
+
 适用于新版 `lpu_mxm_core`。压缩权重在每行入口恢复成 BF16，之后进入原有的权重移位链和 Supercell 两套权重 Buffer。
 
 | 权重编码 | scale 模式 | 恢复公式 |

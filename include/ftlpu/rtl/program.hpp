@@ -46,7 +46,7 @@ public:
   struct Command {
     VxmTile::Configuration config;
     std::uint32_t count = 1, interval = 1;
-    bool accumulate = false, output = true;
+    bool accumulate = false, output = true, output_each = false;
   };
   struct Output {
     bool command_ready = true, done = false, fault = false;
@@ -71,7 +71,8 @@ public:
       if (command) {
         if (command->count > 1023 || command->interval > 255)
           throw std::invalid_argument("VXM resident repeat field width");
-        if (!command->count)
+        if (!command->count || (command->output_each &&
+                                (command->accumulate || !command->output)))
           o.fault = true;
         else {
           command_ = *command;
@@ -105,7 +106,8 @@ public:
     if (state_ == Load)
       o.load = command_.config;
     o.execute = state_ == Run && !cooldown_;
-    o.phase = {first_, remaining_ == 1, command_.accumulate, command_.output};
+    o.phase = {first_, remaining_ == 1, command_.accumulate, command_.output,
+               command_.output_each};
     return o;
   }
 

@@ -57,6 +57,15 @@ public:
       }
       if ((r < before.parameter.size() && before.parameter[r]) ||
           (r < before.dequant.size() && before.dequant[r])) {
+        if (r < before.dequant.size() && before.dequant[r] &&
+            before.dequant[r]->format == rtl::WeightFormat::RawBf16) {
+          for (std::size_t lane = 0; lane < config_.terms; ++lane) {
+            const auto &lo = weight.cell(r, lane, config_.weight_q_stream);
+            const auto &hi = weight.cell(r, lane, config_.weight_parameter_streams[0]);
+            if (!lo.valid || !hi.valid || lo.vector_tag != hi.vector_tag)
+              throw std::logic_error("native MXM raw BF16 missing/misaligned at SL " + std::to_string(r));
+          }
+        }
         for (std::size_t s = 0; s < rtl::Config::streams; ++s) {
           auto &bytes = in.weight[r][s];
           bytes.resize(config_.terms);

@@ -18,7 +18,7 @@ public:
         std::size_t dma_fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
         SystemHardwareConfiguration hardware = {},
         ProgramLoadConfig program_load = {},
-        SxmTransposeArchitecture sxm_architecture = SxmTransposeArchitecture::MemBuffered)
+        SxmTransposeArchitecture sxm_architecture = kDefaultSxmArchitecture)
         : ddr4_(ddr4_config)
         , dmas_ {
             C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,

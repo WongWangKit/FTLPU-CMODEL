@@ -63,6 +63,9 @@ set_tests_properties(subsystem.mxm.native PROPERTIES LABELS "subsystem;mxm;moe;m
 
 
 add_executable(native_vxm_system_test tests/subsystem/system/native_vxm_test.cpp)
+add_executable(native_vxm_geometry_test tests/unit/vxm/native_geometry_test.cpp)
+target_link_libraries(native_vxm_geometry_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.vxm.native_geometry COMMAND native_vxm_geometry_test)
 target_link_libraries(native_vxm_system_test PRIVATE ftlpu_cmodel)
 add_test(NAME subsystem.vxm.native COMMAND native_vxm_system_test)
 set_tests_properties(subsystem.vxm.native PROPERTIES LABELS "subsystem;vxm;moe;fast")
@@ -72,6 +75,11 @@ add_executable(sxm_single_array_test tests/unit/sxm/single_array_test.cpp)
 target_link_libraries(sxm_single_array_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.sxm.single_array COMMAND sxm_single_array_test)
 set_tests_properties(unit.sxm.single_array PROPERTIES LABELS "unit;sxm;fast")
+
+add_executable(sxm_fifo_transpose_test tests/unit/sxm/fifo_transpose_test.cpp)
+target_link_libraries(sxm_fifo_transpose_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.sxm.fifo_transpose COMMAND sxm_fifo_transpose_test)
+set_tests_properties(unit.sxm.fifo_transpose PROPERTIES LABELS "unit;sxm;icu;fast")
 
 # Native replacement-block models use the same public boundary as current RTL.
 # TspSliceSystem uses this same native MXM core and five instruction streams.
@@ -170,6 +178,11 @@ target_include_directories(geometry_encoding_test PRIVATE
     "${FTLPU_GENERATED_INCLUDE_DIR}" include)
 add_test(NAME unit.core.geometry_encoding COMMAND $<TARGET_FILE:geometry_encoding_test>)
 set_tests_properties(unit.core.geometry_encoding PROPERTIES LABELS "unit;core;sxm;fast")
+add_executable(mxm_raw_template_geometry_test tests/unit/core/mxm_raw_template_geometry_test.cpp)
+target_include_directories(mxm_raw_template_geometry_test PRIVATE
+    "${FTLPU_GENERATED_INCLUDE_DIR}" include)
+add_test(NAME unit.core.mxm_raw_template_geometry COMMAND $<TARGET_FILE:mxm_raw_template_geometry_test>)
+set_tests_properties(unit.core.mxm_raw_template_geometry PROPERTIES LABELS "unit;core;mxm;fast")
 ftlpu_add_test(bf16_test tests/unit/core/bf16_test.cpp
     unit.core.bf16 unit core fast)
 ftlpu_add_test(wide_transport_codec_test tests/unit/core/wide_transport_codec_test.cpp

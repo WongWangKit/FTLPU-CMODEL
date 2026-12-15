@@ -93,6 +93,19 @@ struct SxmInstruction {
         return instruction;
     }
 
+    bool is_fifo_transpose() const noexcept {
+        if (opcode != SxmOpcode::Transpose || input_row != kAllInputRows ||
+            output_row != kAllOutputRows || output_tile != kAllOutputTiles)
+            return false;
+        const auto is_pair = [](const StreamList& ports) {
+            if (ports.size() != 2) return false;
+            const auto lo = ports[0].stream, hi = ports[1].stream;
+            return hi < hw::kStreams && lo < hw::kStreams && hi == lo + 1 &&
+                   lo / hw::kStreamsPerDirection == hi / hw::kStreamsPerDirection;
+        };
+        return is_pair(src_streams) && is_pair(dst_streams);
+    }
+
     void validate_stream_operation() const
     {
         if (src_streams.empty() || dst_streams.empty())

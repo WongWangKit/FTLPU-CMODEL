@@ -84,7 +84,7 @@ void stream_run(SxmSlice& slice, StreamRegisterFabric& fabric, bool reverse) {
 }
 
 void invalid_and_reset() {
-    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1));
+    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1), SxmTransposeArchitecture::MemBuffered);
     const auto legacy=SxmInstruction::Transpose({{0},{1}},{{4},{5}});
     check(!slice.can_issue(legacy),"whole-matrix transpose unexpectedly active");
     bool rejected=false;
@@ -110,9 +110,9 @@ void invalid_and_reset() {
 }
 }
 int main() try {
-    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1));
+    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1), SxmTransposeArchitecture::MemBuffered);
     StreamRegisterFabric fabric(2);
-    check(slice.transpose_architecture()==SxmTransposeArchitecture::MemBuffered,"wrong default SXM");
+    check(slice.transpose_architecture()==SxmTransposeArchitecture::MemBuffered,"wrong selected SXM");
     stream_run(slice,fabric,false);
     slice.reset(); fabric.reset();
     stream_run(slice,fabric,true);

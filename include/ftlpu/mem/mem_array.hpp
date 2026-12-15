@@ -251,9 +251,17 @@ public:
         std::size_t slice, std::size_t bank, std::size_t vectors)
     {
         check_mem_slice(slice); check_bank(bank);
-        if (!generation || !launch || !vectors || transport_commits_.size() >= 65535
+        if (!generation || !launch || !vectors
             || vectors > std::numeric_limits<std::uint64_t>::max() / hw::kTileRows)
             throw std::invalid_argument("invalid or oversized MEM commit scoreboard");
+        // A timed iMEM switch preserves SRAM and clocks. Launch IDs are
+        // local to an image, so retire only fully committed older owners.
+        // In-flight writes and duplicates in this generation remain guarded.
+        std::erase_if(transport_commits_, [generation](const auto& entry) {
+            return entry.generation < generation && entry.committed == entry.expected;
+        });
+        if (transport_commits_.size() >= 65535)
+            throw std::invalid_argument("oversized MEM commit scoreboard");
         for (const auto& s : transport_commits_)
             if (s.launch == launch && s.slice == slice && s.bank == bank)
                 throw std::invalid_argument("duplicate MEM commit scoreboard owner");

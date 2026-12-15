@@ -178,8 +178,9 @@ public:
   const Output &tick(const Input &in, const Streams &streams = {}) {
     Output o;
     o.fault = out_.fault;
+    const bool direct = in.dequant && in.dequant->format == WeightFormat::RawBf16;
     const bool collision = in.dequant && in.load &&
-                           in.load->parameter_buffer == in.dequant->parameter_buffer;
+                           (direct || in.load->parameter_buffer == in.dequant->parameter_buffer);
     std::optional<Weight> w;
     if (in.dequant) {
       const auto format = in.dequant->format;
@@ -187,14 +188,22 @@ public:
       const bool packed = format == WeightFormat::Fp4E2M1;
       const auto required = packed ? (c_.terms + 1) / 2 : c_.terms;
       const auto &q = streams[c_.weight_q_stream];
-      o.accepted = !collision && p && format_matches(format, *p) &&
-                   available(q, required);
+      const auto &hi = streams[c_.weight_parameter_streams[0]];
+      o.accepted = !collision && available(q, required) &&
+                   (direct ? !in.dequant->parameter_buffer && available(hi, required)
+                           : p && format_matches(format, *p));
       if (o.accepted) {
         o.consume[c_.weight_q_stream] = lane_mask(required);
+        if (direct) o.consume[c_.weight_parameter_streams[0]] = lane_mask(required);
         Weight x;
         x.buffer = in.weight_buffer;
         x.values.reserve(c_.terms);
         for (std::size_t lane = 0; lane < c_.terms; ++lane) {
+          // Preserve all 16 bits and use the same D1 -> D5 register path.
+          if (direct) {
+            x.values.push_back(*q[lane] | (std::uint16_t(*hi[lane]) << 8));
+            continue;
+          }
           const auto raw = packed ? (*q[lane / 2] >> ((lane % 2) * 4)) & 15
                                   : *q[lane];
           const auto &entry = p->lanes[lane];
