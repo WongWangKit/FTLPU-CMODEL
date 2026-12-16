@@ -11,8 +11,61 @@
 #include <iostream>
 #include <random>
 using namespace ftlpu::rtl;
+
+static void test_vxm_fp32_gradual_underflow() {
+  using Op = VxmOperation;
+  constexpr auto f = Format::Fp32;
+  constexpr std::uint32_t sign = 0x80000000u, min_normal = 0x00800000u;
+  constexpr std::uint32_t half = 0x3f000000u;
+  const auto run = [](Op op, std::uint32_t a, std::uint32_t b) {
+    return vxmath::basic(op, Format::Fp32, a, b);
+  };
+  for (auto s : {0u, sign}) {
+    assert(run(Op::Add, s | 1, s | 1) == (s | 2));
+    assert(run(Op::Add, s | (min_normal - 1), s | 1) == (s | min_normal));
+    assert(run(Op::Subtract, s | min_normal, s | 1) == (s | (min_normal - 1)));
+    assert(run(Op::Subtract, s | (min_normal + 1), s | min_normal) == (s | 1));
+    assert(run(Op::Multiply, s | 1, 0x7e800000) == (s | 0x34000000));
+    // Halfway cases round to the even significand, including signed zero
+    // and the transition from the largest subnormal to the smallest normal.
+    assert(run(Op::Multiply, s | 1, half) == s);
+    assert(run(Op::Multiply, s | 3, half) == (s | 2));
+    assert(run(Op::Multiply, s | 5, half) == (s | 2));
+    assert(run(Op::Multiply, s | min_normal, 0x3f7fffff) == (s | min_normal));
+  }
+  assert(run(Op::Max, 0, 1) == 1);
+  assert(run(Op::Max, sign | 1, sign | 2) == (sign | 1));
+  assert(run(Op::Max, sign | 1, 0) == 0);
+  assert(run(Op::Add, sign | 1, 1) == 0);
+  // TopK's strict comparison distinguishes zero from -2^-149.
+  auto difference = run(Op::Subtract, 0, sign | 1);
+  assert(run(Op::Max, difference, 0) == 1);
+  for (auto fmt : {Format::Fp16, Format::Bf16})
+    assert(vxmath::basic(Op::Add, fmt, 1, 1) == 0);
+
+  // Exact LUT anchors for powers of two: m = 1, residual = 0.
+  LutBank bank;
+  bank.configured = true;
+  bool fault = false;
+  assert(VxmArithmetic::log(f, 1, bank, fault) == 0xc2ce8ed0); // -149 ln 2
+  bank.row[0] = 1u << 15;
+  const auto reciprocal = [&](std::uint32_t a) {
+    return VxmArithmetic::reciprocal_or_rsqrt(false, f, a, bank, fault);
+  };
+  assert(reciprocal(0x00400000) == 0x7f000000);
+  assert(reciprocal(0xff000000) == 0x80400000);
+  assert(reciprocal(1) == 0x7f800000);
+  assert(VxmArithmetic::reciprocal_or_rsqrt(true, f, 2, bank, fault) ==
+         0x64800000); // rsqrt(2^-148) = 2^74
+  bank.row[0] = 1u << 25;
+  assert(VxmArithmetic::exp(f, 0xc2ce8ed0, bank, fault) == 1);
+  assert(VxmArithmetic::exp(f, 0xc2d15498, bank, fault) == 0);
+  assert(!fault);
+}
+
 int main() {
   std::fesetround(FE_TONEAREST);
+  test_vxm_fp32_gradual_underflow();
   ftlpu::CModel native_model(Config::profile(32));
   assert(native_model.config().mem_depth == 2048 &&
          native_model.config().accumulator_depth == 1024);
@@ -91,6 +144,10 @@ int main() {
     assert(rejected);
   }
   Config cfg = Config::profile(32);
+  // These port-level vectors exercise a 4 x 8 reference array. profile()
+  // selects the row count but inherits the build's lane geometry (16 on MAX).
+  // The subsystem tests exercise the configured full-width MXM separately.
+  cfg.terms = cfg.outputs = b.size();
   Supercell cell(cfg);
   for (unsigned i = 0; i < 8; ++i)
     assert(cell.tick({{}, Weight{b, false}, {}}).weight_accepted);

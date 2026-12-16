@@ -319,7 +319,7 @@ private:
   Config c_;
   std::array<std::optional<Parameters>, 2> parameters_{};
   Pipeline<Weight> pipe_;
-  Pipeline<Weight> direct_pipe_{2}; // D1 captures bytes, D2 presents data, cell samples on D3.
+  Pipeline<Weight> direct_pipe_{Config::raw_bf16_stages - 1};
   Output out_;
 };
 

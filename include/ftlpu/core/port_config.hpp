@@ -23,6 +23,8 @@ struct Config {
   static constexpr std::size_t compute_hop = 3, result_hop = 1;
   static constexpr std::size_t dot_stages = 9, partial_add_stages = 3;
   static constexpr std::size_t dequant_stages = 5, add_stages = 3;
+  // Raw BF16 bypasses scale/dequant. The first cell samples on D3.
+  static constexpr std::size_t raw_bf16_stages = 3;
   static constexpr std::size_t read_to_write = 5, backend_latency = 6;
   static Config profile(unsigned width) {
     Config c;

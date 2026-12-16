@@ -157,14 +157,15 @@ inline std::uint32_t widen(std::uint32_t a, Format f, bool flush = true) {
     return fp::from_fp16(std::uint16_t(a), flush);
   if (f == Format::Bf16)
     return flush ? fp::daz(a << 16) : a << 16;
-  return flush ? fp::daz(a) : a;
+  // FP32 keeps gradual underflow at every native VXM stage. The flush
+  // policy applies only to the narrower storage formats.
+  return a;
 }
 inline std::uint32_t narrow(std::uint32_t a, Format f, bool flush = true) {
   if (fp::nan(a))
     return f == Format::Fp16 ? 0x7e00 : f == Format::Bf16 ? 0x7fc0 : fp::qnan;
   return f == Format::Fp16   ? fp::fp16(a, flush)
          : f == Format::Bf16 ? fp::bf16(a, flush)
-         : flush             ? fp::ftz(a)
                              : a;
 }
 inline std::uint32_t round(std::uint32_t a, Format f) {
@@ -209,12 +210,17 @@ inline std::uint64_t rshift(std::uint64_t v, unsigned n) {
              half = std::uint64_t(1) << (n - 1);
   return r + (rem > half || (rem == half && (r & 1)));
 }
-inline std::uint32_t scale(std::uint32_t v, int e) {
-  v = fp::daz(v);
+inline std::uint32_t scale(std::uint32_t v, int e, Format f = Format::Fp32) {
+  if (f != Format::Fp32)
+    v = fp::daz(v);
   if (fp::nan(v))
     return fp::qnan;
   if (fp::inf(v) || !(v & 0x7fffffff))
     return v;
+  if (f == Format::Fp32) {
+    const auto x = fp::unpack(v);
+    return fp::pack(v >> 31, x.e + e, std::uint64_t(x.sig) << 40);
+  }
   const int ex = int((v >> 23) & 255) + e;
   return ex <= 0     ? v & 0x80000000
          : ex >= 255 ? (v & 0x80000000) | 0x7f800000
@@ -252,8 +258,9 @@ inline std::uint32_t coefficient_multiply(std::uint32_t stored,
   if (!p)
     return value & 0x80000000;
   const auto l = fp::lead(p);
-  auto result = fp::ftz(
-      fp::pack(value >> 31, x.e - int(vf) - int(cf) + int(l), p << (63 - l)));
+  const auto packed =
+      fp::pack(value >> 31, x.e - int(vf) - int(cf) + int(l), p << (63 - l));
+  const auto result = f == Format::Fp32 ? packed : fp::ftz(packed);
   return f == Format::Fp16 ? round(result, f) : result;
 }
 } // namespace vxmath
@@ -294,9 +301,12 @@ public:
     if (fp::inf(a))
       return narrow(a, f);
     const unsigned fb = f == Format::Fp16 ? 10 : f == Format::Bf16 ? 7 : 23;
-    const unsigned fraction = raw & ((1u << fb) - 1),
+    // LUT addressing uses the normalized significand even when the
+    // encoded FP32 exponent is zero.
+    const auto normalized = fp::unpack(a);
+    const unsigned fraction = (normalized.sig & 0x7fffff) >> (23 - fb),
                    index = fraction >> (fb - 6);
-    int exponent = int((a >> 23) & 255) - 127;
+    int exponent = normalized.e;
     const bool near = f == Format::Bf16 ? (a >= 0x3f7e0000 && a <= 0x3f810000)
                                         : (a >= 0x3f7c0000 && a <= 0x3f820000);
     if (!near && !bank.configured) {
@@ -352,8 +362,9 @@ public:
       return narrow(fp::qnan, f);
     }
     const unsigned fb = f == Format::Fp16 ? 10 : f == Format::Bf16 ? 7 : 23;
-    const unsigned fraction = raw & ((1u << fb) - 1);
-    const int original = int((a >> 23) & 255) - 127;
+    const auto normalized = fp::unpack(a);
+    const unsigned fraction = (normalized.sig & 0x7fffff) >> (23 - fb);
+    const int original = normalized.e;
     const bool odd = bool(original & 1);
     const unsigned address = rsqrt ? ((odd ? 32u : 0u) | (fraction >> (fb - 5)))
                                    : fraction >> (fb - 6);
@@ -371,7 +382,7 @@ public:
     auto y = fp::signed_fixed(std::int64_t(retained), cf);
     if (f == Format::Fp16)
       y = round(y, f);
-    const auto m = (a & 0x7fffff) | ((rsqrt && odd ? 128u : 127u) << 23);
+    const auto m = (normalized.sig & 0x7fffff) | ((rsqrt && odd ? 128u : 127u) << 23);
     if (f == Format::Fp32) {
       if (!rsqrt)
         y = fp::multiply(y,
@@ -393,7 +404,9 @@ public:
       }
     }
     if (rsqrt)
-      return narrow(scale(y, -(original - (odd ? 1 : 0)) / 2), f);
+      return narrow(scale(y, -(original - (odd ? 1 : 0)) / 2, f), f);
+    if (f == Format::Fp32)
+      return scale(y, -original, f) | (a & 0x80000000);
     const int selected = (f == Format::Fp16 ? 30 - int((raw >> 10) & 31)
                                             : 254 - int((raw >> fb) & 255)) -
                          (((y >> 23) & 255) >= 127 ? 0 : 1);
@@ -426,8 +439,13 @@ public:
         fp::multiply(a, f == Format::Fp16 ? fp::from_fp16(0x3dc5) : 0x3fb8aa3b);
     if (f == Format::Fp16)
       product = round(product, f);
+    const int nearest = integer_rne(product);
+    // A reduction exponent below -150 cannot reach half a binary32 ULP
+    // at zero. At -150 the polynomial and RNE still decide the result.
+    if (f == Format::Fp32 && nearest < -150)
+      return 0;
     int exponent =
-        std::clamp(integer_rne(product), f == Format::Fp16 ? -31 : -127,
+        std::clamp(nearest, f == Format::Fp32 ? -150 : f == Format::Fp16 ? -31 : -127,
                    f == Format::Fp16 ? 31 : 127);
     auto ex = fp::signed_fixed(exponent, 0);
     auto ex_ln = fp::multiply(ex, f == Format::Fp16 ? fp::from_fp16(0x398c)
@@ -476,7 +494,7 @@ public:
       if (f == Format::Fp16)
         y = round(y, f);
     }
-    return narrow(scale(y, exponent), f);
+    return narrow(scale(y, exponent, f), f);
   }
 };
 
