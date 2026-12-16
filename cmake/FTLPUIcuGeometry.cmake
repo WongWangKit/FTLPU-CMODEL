@@ -1,5 +1,5 @@
 # Included inside ftlpu_generate_hardware_config after the optional integer
-# reader is defined. Keep omitted fields compatible with pre-ICU-profile JSON.
+# reader is defined. Omitted fields take the defaults listed below.
 # The final column distinguishes existing container fields from build-only
 # frontend settings; the compiler rejects overlays of the latter.
 set(FTLPU_ICU_PARAMETERS
@@ -7,7 +7,7 @@ set(FTLPU_ICU_PARAMETERS
     "mem_imem_depth|MemImemDepth|131072|abi"
     "mem_iq_depth|MemIqDepth|16|build"
     "mem_macro_contexts|MemMacroContextDepth|32|abi"
-    "mxm_instruction_bits|MxmInstructionBits|128|abi"
+    "mxm_instruction_bits|MxmInstructionBits|32|abi"
     "mxm_imem_depth|MxmImemDepth|65536|abi"
     "mxm_iq_depth|MxmIqDepth|16|build"
     "mxm_macro_contexts|MxmMacroContextDepth|40|abi"
@@ -24,13 +24,7 @@ set(FTLPU_ICU_PARAMETERS
     "c2c_iq_depth|C2cIqDepth|16|build"
     "c2c_macro_contexts|C2cMacroContextDepth|4|build"
     "mem_macro_context_bits|MemMacroContextBits|256|abi"
-    "mxm_macro_context_bits|MxmMacroContextBits|256|abi"
-    "fetch_latency_cycles|FetchLatencyCycles|2|build"
-    "local_imem_response_depth|LocalImemResponseDepth|4|build"
-    "macro_word_fifo_depth|MacroWordFifoDepth|4|build"
-    "macro_context_fifo_depth|MacroContextFifoDepth|4|build"
-    "fu_timed_queue_depth|FuTimedQueueDepth|16|build"
-    "fu_issue_lookahead_cycles|FuIssueLookaheadCycles|2|build"
+    "fetch_latency_cycles|FetchLatencyCycles|1|build"
     "macro_imem_request_ii_cycles|MacroImemRequestInitiationIntervalCycles|1|build"
     "barrier_latency_cycles|BarrierLatencyCycles|35|build"
     "macro_reservoir_words|MacroReservoirWords|3|build"
@@ -61,7 +55,7 @@ endforeach()
 foreach(family mem mxm vxm sxm c2c)
     set(width 96)
     if(family STREQUAL "mxm")
-        set(width 128)
+        set(width 32) # NMX2 programs consist of 32-bit words.
     endif()
     if(NOT FTLPU_ICU_${family}_instruction_bits EQUAL width)
         message(FATAL_ERROR "icu.${family}_instruction_bits must be ${width} for the current ISA")
@@ -70,11 +64,9 @@ foreach(family mem mxm vxm sxm c2c)
         message(FATAL_ERROR "icu.${family}_iq_depth exceeds its i-MEM depth")
     endif()
 endforeach()
-foreach(family mem mxm)
-    if(NOT FTLPU_ICU_${family}_macro_context_bits EQUAL 256)
-        message(FATAL_ERROR "icu.${family}_macro_context_bits must be 256 for packed-v1")
-    endif()
-endforeach()
+if(NOT FTLPU_ICU_mem_macro_context_bits EQUAL 256)
+    message(FATAL_ERROR "icu.mem_macro_context_bits must be 256 for packed-v1")
+endif()
 if(FTLPU_ICU_macro_reservoir_words LESS 2)
     message(FATAL_ERROR "icu.macro_reservoir_words must be at least 2")
 endif()

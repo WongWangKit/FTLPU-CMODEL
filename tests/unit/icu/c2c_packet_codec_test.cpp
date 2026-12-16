@@ -66,7 +66,7 @@ void dma_codec_and_raw_queue()
             && decoded.sync_tag == original.sync_tag
             && decoded.vector_count == original.vector_count,
         "C2C DMA packet changed a hardware field");
-    require(decoded.to_legacy().vector_tag_base == 0,
+    require(decoded.to_dma().vector_tag_base == 0,
         "C2C DMA packet encoded vector_tag_base");
 
     auto icu = InstructionControlUnit {};

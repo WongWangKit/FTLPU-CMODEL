@@ -98,7 +98,7 @@ struct C2cTxIcuInstruction {
         return instruction;
     }
 
-    static C2cTxIcuInstruction FromLegacy(Hemisphere endpoint_hemisphere,
+    static C2cTxIcuInstruction FromEndpoint(Hemisphere endpoint_hemisphere,
         const C2cInstruction& instruction,
         std::uint32_t sync_tag = std::numeric_limits<std::uint32_t>::max())
     {
@@ -116,7 +116,7 @@ struct C2cTxIcuInstruction {
                 : C2cMemNotifyRoute::Disabled());
     }
 
-    C2cInstruction to_legacy() const
+    C2cInstruction to_endpoint() const
     {
         validate();
         auto instruction = C2cInstruction::Send(
@@ -180,7 +180,7 @@ struct C2cRxIcuInstruction {
         return instruction;
     }
 
-    static C2cRxIcuInstruction FromLegacy(Hemisphere endpoint_hemisphere,
+    static C2cRxIcuInstruction FromEndpoint(Hemisphere endpoint_hemisphere,
         const C2cInstruction& instruction,
         std::uint32_t sync_tag = std::numeric_limits<std::uint32_t>::max())
     {
@@ -199,10 +199,9 @@ struct C2cRxIcuInstruction {
                 ? instruction.sync_tag : sync_tag, route);
     }
 
-    // The compatibility object still combines endpoint receive and SRAM
-    // placement.  Callers must explicitly supply those MEM-owned fields;
-    // they are intentionally absent from the packed RX ICU instruction.
-    C2cInstruction to_legacy(
+    // The endpoint needs the SRAM placement owned by MEM. The packed RX
+    // packet contains the destination queue but no base row or stride.
+    C2cInstruction to_endpoint(
         std::size_t base_row, std::size_t row_stride = 1) const
     {
         validate();
@@ -262,7 +261,7 @@ struct C2cDmaIcuInstruction {
         return instruction;
     }
 
-    static C2cDmaIcuInstruction FromLegacy(Hemisphere endpoint_hemisphere,
+    static C2cDmaIcuInstruction FromDma(Hemisphere endpoint_hemisphere,
         const C2cDmaInstruction& instruction,
         std::uint32_t sync_tag = std::numeric_limits<std::uint32_t>::max())
     {
@@ -278,7 +277,7 @@ struct C2cDmaIcuInstruction {
 
     // vector_tag_base remains CModel-only diagnostic metadata and is not part
     // of the hardware packet.  The caller may provide it when adapting back.
-    C2cDmaInstruction to_legacy(std::uint64_t vector_tag_base = 0) const
+    C2cDmaInstruction to_dma(std::uint64_t vector_tag_base = 0) const
     {
         validate();
         auto instruction = direction == C2cDmaDirection::Ddr4ToC2c

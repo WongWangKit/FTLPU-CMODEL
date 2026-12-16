@@ -7,9 +7,6 @@ function(ftlpu_generate_hardware_config input_json output_header)
     get_filename_component(input_json "${input_json}" ABSOLUTE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input_json}")
     file(READ "${input_json}" FTLPU_HW_JSON)
-    # Exact target-file identity, including topology/ICU/program timing fields.
-    # Reformatting the file also requires a coordinated rebuild.
-    file(SHA256 "${input_json}" FTLPU_HW_FINGERPRINT)
 
     macro(ftlpu_json_get output)
         string(JSON ${output} ERROR_VARIABLE FTLPU_JSON_ERROR
@@ -21,6 +18,20 @@ function(ftlpu_generate_hardware_config input_json output_header)
                 "${FTLPU_JSON_ERROR}")
         endif()
     endmacro()
+
+    set(FTLPU_HW_ROUTING_ENABLED 0)
+    set(FTLPU_HW_ROUTING_CONTROL_LATENCY 1)
+    string(JSON ROUTING_ENABLED ERROR_VARIABLE ROUTING_ERROR GET "${FTLPU_HW_JSON}" routing enabled)
+    if(NOT ROUTING_ERROR AND ROUTING_ENABLED)
+        set(FTLPU_HW_ROUTING_ENABLED 1)
+    endif()
+    string(JSON ROUTING_LATENCY ERROR_VARIABLE ROUTING_ERROR GET "${FTLPU_HW_JSON}" routing control_latency_cycles)
+    if(NOT ROUTING_ERROR)
+        if(NOT ROUTING_LATENCY MATCHES "^[1-9][0-9]*$" OR ROUTING_LATENCY GREATER 1024)
+            message(FATAL_ERROR "invalid routing.control_latency_cycles")
+        endif()
+        set(FTLPU_HW_ROUTING_CONTROL_LATENCY ${ROUTING_LATENCY})
+    endif()
 
     ftlpu_json_get(FTLPU_HW_SCHEMA_VERSION schema_version)
     if(NOT FTLPU_HW_SCHEMA_VERSION EQUAL 2)
@@ -61,8 +72,6 @@ function(ftlpu_generate_hardware_config input_json output_header)
         FTLPU_HW_ACTIVE_MXMS GREATER FTLPU_HW_PHYSICAL_MXMS))
         message(FATAL_ERROR "enabled MXM count exceeds physical instances")
     endif()
-    ftlpu_json_get(FTLPU_HW_VXM_COLUMNS vxm alus)
-
     # An older target without this object explicitly lacks the protocol.
     set(FTLPU_HW_COMMON_BARRIER_ENCODING_VERSION 0)
     set(FTLPU_HW_COMMON_BARRIER_CAPACITY 0)
@@ -79,13 +88,7 @@ function(ftlpu_generate_hardware_config input_json output_header)
             endif()
             set(FTLPU_HW_COMMON_TRANSPORT_OVERLAP_VERSION ${FTLPU_HW_OVERLAP_VALUE})
         endif()
-        # ICU sizing is independent of BARR. A sized native profile may
-        # explicitly declare the same absent capability as an omitted ICU.
-        if(FTLPU_HW_COMMON_BARRIER_ENCODING_VERSION STREQUAL "0" AND
-           FTLPU_HW_COMMON_BARRIER_CAPACITY STREQUAL "0" AND
-           FTLPU_HW_COMMON_TRANSPORT_OVERLAP_VERSION STREQUAL "0")
-            # No BARR RAM, encoding, or overlap protocol.
-        elseif(NOT FTLPU_HW_COMMON_BARRIER_ENCODING_VERSION STREQUAL "1" OR
+        if(NOT FTLPU_HW_COMMON_BARRIER_ENCODING_VERSION EQUAL 1 OR
            NOT FTLPU_HW_COMMON_BARRIER_CAPACITY MATCHES "^[1-9][0-9]*$" OR
            FTLPU_HW_COMMON_BARRIER_CAPACITY GREATER 1024)
             message(FATAL_ERROR "unsupported ICU common barrier capability")
@@ -125,7 +128,7 @@ function(ftlpu_generate_hardware_config input_json output_header)
     endif()
 
     # A transport beat is independent of the on-chip vector/row width.
-    # Legacy targets omit c2c and retain the original 32-byte link beat.
+    # The C2C link transfers 32 bytes per beat when c2c is omitted.
     math(EXPR FTLPU_HW_VECTOR_BYTES
         "${FTLPU_HW_TILES_PER_SLICE} * ${FTLPU_HW_LANES_PER_TILE} * ${FTLPU_HW_MEM_BYTES_PER_LANE}")
     string(JSON FTLPU_HW_C2C_OBJECT ERROR_VARIABLE FTLPU_C2C_ERROR GET "${FTLPU_HW_JSON}" c2c)
@@ -142,9 +145,8 @@ function(ftlpu_generate_hardware_config input_json output_header)
         message(FATAL_ERROR "c2c.beat_bytes must be positive and fit within one physical vector")
     endif()
 
-    # Optional timing/capacity fields do not change opcode encodings. The
-    # target JSON hash still binds compiled images to the selected profile;
-    # Q is also carried explicitly by the software's external-memory model.
+    # Simulation timing knobs are optional for older target files. They are
+    # independent of the executable ISA/ABI.
     macro(ftlpu_timing_parameter output default_value section field)
         string(JSON FTLPU_TIMING_TYPE ERROR_VARIABLE FTLPU_SECTION_ERROR
             TYPE "${FTLPU_HW_JSON}" ${section})
@@ -169,20 +171,10 @@ function(ftlpu_generate_hardware_config input_json output_header)
         endif()
     endmacro()
     ftlpu_timing_parameter(FTLPU_DMA_FIFO_DEPTH 16 external_memory dma_fifo_depth_vectors)
-    ftlpu_timing_parameter(FTLPU_DDR_REQUEST_QUEUE_DEPTH 256 external_memory ddr_request_queue_depth)
     ftlpu_timing_parameter(FTLPU_PROGRAM_BUS_BYTES 32 program_load bus_bytes_per_cycle)
     ftlpu_timing_parameter(FTLPU_PROGRAM_ROUTE_LATENCY 1 program_load route_latency_cycles)
     ftlpu_timing_parameter(FTLPU_PROGRAM_WRITE_II 1 program_load imem_write_ii_cycles)
     ftlpu_timing_parameter(FTLPU_PROGRAM_COMMIT_LATENCY 1 program_load imem_write_commit_latency_cycles)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_CONFIG_FIFO_DEPTH 16 program_load config_fifo_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_OUTSTANDING_DEPTH 16 program_load outstanding_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_RESPONSE_FIFO_DEPTH 16 program_load response_fifo_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_WORD_FIFO_DEPTH 8 program_load word_fifo_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_INGRESS_FIFO_DEPTH 2 program_load ingress_fifo_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_RELAY_BUFFER_DEPTH 2 program_load relay_buffer_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_MEM_GROUPS_PER_RELAY 2 program_load mem_groups_per_relay)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_PRIME_FIFO_DEPTH 32 program_load prime_fifo_depth)
-    ftlpu_timing_parameter(FTLPU_PROGRAM_REASSEMBLY_BYTES 64 program_load reassembly_bytes)
 
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/FTLPUIcuGeometry.cmake")
 
@@ -196,8 +188,7 @@ function(ftlpu_generate_hardware_config input_json output_header)
         FTLPU_HW_MEM_BYTES_PER_LANE
         FTLPU_HW_SR_REGISTERS
         FTLPU_HW_SR_BYTES_PER_STREAM
-        FTLPU_HW_MXM_ACCUM_CONTEXTS
-        FTLPU_HW_VXM_COLUMNS)
+        FTLPU_HW_MXM_ACCUM_CONTEXTS)
     foreach(field IN LISTS FTLPU_POSITIVE_INTEGER_FIELDS)
         if(NOT "${${field}}" MATCHES "^[1-9][0-9]*$")
             message(FATAL_ERROR "${field} must be a positive integer")
@@ -221,11 +212,6 @@ function(ftlpu_generate_hardware_config input_json output_header)
         message(FATAL_ERROR
             "mxm.accum_contexts exceeds the supported 256 contexts")
     endif()
-    if(NOT FTLPU_HW_VXM_COLUMNS EQUAL 16)
-        message(FATAL_ERROR
-            "The develop VXM requires vxm.alus = 16 (two mirrored eight-stage chains)")
-    endif()
-
     # MEM addresses occupy a contiguous power-of-two field in the ISA.
     set(FTLPU_ROWS_POWER_OF_TWO 1)
     while(FTLPU_ROWS_POWER_OF_TWO LESS FTLPU_HW_MEM_ROWS_PER_BANK)
@@ -238,35 +224,143 @@ function(ftlpu_generate_hardware_config input_json output_header)
             "mem.rows_per_bank must be a power of two in [64, 32768]")
     endif()
 
-    string(JSON FTLPU_HW_MXM_MODE_COUNT ERROR_VARIABLE FTLPU_JSON_ERROR
-        LENGTH "${FTLPU_HW_JSON}" mxm supported_modes)
-    if(FTLPU_JSON_ERROR OR FTLPU_HW_MXM_MODE_COUNT EQUAL 0)
-        message(FATAL_ERROR "mxm.supported_modes must be a non-empty array")
-    endif()
-    foreach(mode WS_VECTOR WS_BLOCK IS_VECTOR IS_BLOCK)
-        set(FTLPU_HW_MXM_SUPPORTS_${mode} false)
-    endforeach()
-    math(EXPR FTLPU_HW_MXM_MODE_LAST "${FTLPU_HW_MXM_MODE_COUNT} - 1")
-    foreach(index RANGE 0 ${FTLPU_HW_MXM_MODE_LAST})
-        ftlpu_json_get(FTLPU_HW_MXM_MODE mxm supported_modes ${index})
-        if(NOT FTLPU_HW_MXM_MODE MATCHES "^(ws|is)-(vector|block)$")
-            message(FATAL_ERROR "Unsupported MXM mode '${FTLPU_HW_MXM_MODE}'; rebuild using WS/IS modes")
+    # Each target carries the implementation and timing of its compiled units.
+    # Verify fixed ISA fields before exporting their values to the C++ model.
+    function(ftlpu_fixed_field output type expected)
+        ftlpu_json_get(value ${ARGN})
+        string(JSON kind TYPE "${FTLPU_HW_JSON}" ${ARGN})
+        string(JOIN "." path ${ARGN})
+        if(NOT kind STREQUAL type)
+            message(FATAL_ERROR "${path} must be a JSON ${type}")
         endif()
-        string(TOUPPER "${FTLPU_HW_MXM_MODE}" mode)
-        string(REPLACE "-" "_" mode "${mode}")
-        if(FTLPU_HW_MXM_SUPPORTS_${mode})
-            message(FATAL_ERROR "Duplicate MXM mode '${FTLPU_HW_MXM_MODE}'")
+        if(type STREQUAL "ARRAY")
+            string(JSON same EQUAL "${value}" "${expected}")
+        else()
+            string(COMPARE EQUAL "${value}" "${expected}" same)
         endif()
-        set(FTLPU_HW_MXM_SUPPORTS_${mode} true)
-    endforeach()
-    ftlpu_json_get(FTLPU_HW_MXM_IS_COLUMNS mxm is_columns)
-    if(FTLPU_HW_MXM_IS_COLUMNS LESS 1 OR FTLPU_HW_MXM_IS_COLUMNS GREATER FTLPU_HW_TILES_PER_SLICE)
-        message(FATAL_ERROR "mxm.is_columns must be within the physical supercell column count")
+        if(NOT same)
+            message(FATAL_ERROR "${path} must be ${expected} for the compiled implementation")
+        endif()
+        if(NOT output STREQUAL "_")
+            set(${output} "${value}" PARENT_SCOPE)
+        endif()
+    endfunction()
+
+    ftlpu_fixed_field(FTLPU_SXM_IMPLEMENTATION STRING "ftlpu::SxmSlice" sxm implementation)
+    ftlpu_json_get(FTLPU_SXM_ARCHITECTURE sxm transpose_architecture)
+    if(NOT FTLPU_SXM_ARCHITECTURE STREQUAL "mem-buffered" AND NOT FTLPU_SXM_ARCHITECTURE STREQUAL "fifo")
+        message(FATAL_ERROR "sxm.transpose_architecture must be mem-buffered or fifo")
     endif()
-    math(EXPR FTLPU_HW_MXM_IS_COLUMN_REMAINDER "${FTLPU_HW_TILES_PER_SLICE} % ${FTLPU_HW_MXM_IS_COLUMNS}")
-    if(NOT FTLPU_HW_MXM_IS_COLUMN_REMAINDER EQUAL 0)
-        message(FATAL_ERROR "mxm.is_columns must divide the supercell row count (topology.tiles_per_slice)")
+    ftlpu_fixed_field(_ STRING "ftlpu::SxmMemBuffered" sxm transpose mem-buffered implementation)
+    ftlpu_fixed_field(_ STRING "ftlpu::SxmFifoTranspose" sxm transpose fifo implementation)
+    ftlpu_fixed_field(_ NUMBER 16 sxm transpose fifo element_bits)
+    math(EXPR fifo_step "${FTLPU_HW_LANES_PER_TILE} - 1")
+    ftlpu_fixed_field(FTLPU_SXM_FIFO_STEP NUMBER "${fifo_step}" sxm transpose fifo delay_step_cycles)
+    ftlpu_fixed_field(FTLPU_SXM_TRANSPOSE_STORAGE STRING shift_register sxm transpose_storage)
+    ftlpu_fixed_field(FTLPU_SXM_TRANSPOSE_ARRAYS NUMBER 1 sxm transpose_arrays_per_superlane)
+    ftlpu_fixed_field(FTLPU_SXM_ROTATE_MUX_INPUTS NUMBER 2 sxm rotate_mux_inputs)
+    ftlpu_fixed_field(FTLPU_SXM_BYTE_PLANES NUMBER 2 sxm byte_planes)
+    ftlpu_fixed_field(_ NUMBER 96 sxm native_word_bits)
+    ftlpu_fixed_field(_ NUMBER 1 sxm rotate_issue_interval)
+    ftlpu_timing_parameter(FTLPU_SXM_ROTATE_MUX_LEVELS_PER_CYCLE 1 sxm rotate_mux_levels_per_cycle)
+
+    ftlpu_fixed_field(FTLPU_MEM_IMPLEMENTATION STRING "ftlpu::MemArrayModel::Bank" mem implementation)
+    ftlpu_fixed_field(FTLPU_MEM_GATHER_DEPTH NUMBER 8 mem gather_address_depth)
+    ftlpu_fixed_field(_ NUMBER 32 mem command_bits)
+    ftlpu_fixed_field(_ NUMBER 30 mem delay3_bit)
+    ftlpu_fixed_field(_ NUMBER 31 mem write_tap_bit)
+    ftlpu_fixed_field(_ ARRAY "[1,3]" mem hops)
+    ftlpu_fixed_field(_ NUMBER 1 mem read_cycles)
+    ftlpu_fixed_field(_ NUMBER 1 mem ports_per_bank)
+
+    ftlpu_fixed_field(FTLPU_VXM_IMPLEMENTATION STRING "ftlpu::rtl::VxmTile" vxm implementation)
+    ftlpu_fixed_field(_ STRING gradual_underflow vxm subnormals fp32)
+    ftlpu_fixed_field(_ STRING flush_to_zero vxm subnormals fp16)
+    ftlpu_fixed_field(_ STRING flush_to_zero vxm subnormals bf16)
+    ftlpu_fixed_field(FTLPU_HW_VXM_COLUMNS NUMBER 16 vxm alus)
+    ftlpu_fixed_field(_ NUMBER "${FTLPU_HW_LANES_PER_TILE}" vxm lanes)
+    ftlpu_fixed_field(_ ARRAY "[6,5,7,6,7,5,7,6]" vxm local_instruction_bits)
+    ftlpu_fixed_field(_ NUMBER 15 vxm global_config_bits)
+    ftlpu_fixed_field(FTLPU_VXM_BASIC_CYCLES NUMBER 1 vxm basic_cycles)
+    ftlpu_fixed_field(FTLPU_VXM_MULTIPLY_CYCLES NUMBER 2 vxm multiply_cycles)
+    ftlpu_fixed_field(FTLPU_VXM_SPECIAL_CYCLES NUMBER 8 vxm special_cycles)
+    ftlpu_fixed_field(FTLPU_VXM_LUT_ENTRIES NUMBER 64 vxm lut_entries)
+    ftlpu_fixed_field(FTLPU_VXM_LUT_FUNCTIONS NUMBER 4 vxm lut_functions)
+    ftlpu_fixed_field(_ BOOLEAN ON vxm lut_private_per_lane)
+    ftlpu_fixed_field(_ NUMBER 2 vxm fp32_input_beats)
+    ftlpu_fixed_field(_ NUMBER 0 throughput vxm_fma_enabled)
+
+    # MXM ingress latencies include the sampling edge and first supercell write.
+    ftlpu_fixed_field(FTLPU_MXM_IMPLEMENTATION STRING "ftlpu::rtl::MxmCore" mxm implementation)
+    ftlpu_fixed_field(_ ARRAY [=[["ws-vector"]]=] mxm supported_modes)
+    ftlpu_fixed_field(_ STRING bf16 mxm input)
+    ftlpu_fixed_field(_ STRING fp32 mxm partial)
+    ftlpu_fixed_field(_ NUMBER 64 mxm dot_bits)
+    ftlpu_fixed_field(FTLPU_MXM_DOT_STAGES NUMBER 9 mxm dot_stages)
+    ftlpu_fixed_field(FTLPU_MXM_PARTIAL_ADD_STAGES NUMBER 3 mxm partial_add_stages)
+    ftlpu_fixed_field(FTLPU_MXM_INSTRUCTION_HOP NUMBER 3 mxm instruction_hop)
+    ftlpu_fixed_field(FTLPU_MXM_RESULT_HOP NUMBER 1 mxm result_hop)
+    ftlpu_fixed_field(FTLPU_HW_MXM_DEQUANT_STAGES NUMBER 5 mxm dequant_stages)
+    ftlpu_fixed_field(FTLPU_HW_MXM_BF16_DIRECT_STAGES NUMBER 3 mxm bf16_direct_stages)
+    ftlpu_fixed_field(FTLPU_HW_MXM_BANKS_PER_RESULT_GROUP NUMBER 2 mxm banks_per_result_group)
+    ftlpu_fixed_field(FTLPU_HW_MXM_ACCUMULATOR_READ_TO_WRITE_CYCLES NUMBER 5 mxm accumulator_read_to_write_cycles)
+    ftlpu_fixed_field(FTLPU_HW_MXM_WEIGHT_BUFFERS NUMBER 2 throughput mxm_weight_buffers)
+    ftlpu_fixed_field(_ NUMBER 1 throughput mxm_local_dequant_enabled)
+    ftlpu_fixed_field(_ NUMBER 1 throughput mxm_weight_activation_overlap_enabled)
+    ftlpu_fixed_field(FTLPU_HW_MXM_PARAMETER_BUFFERS NUMBER 2 mxm weight_ingress parameter_buffers)
+    ftlpu_fixed_field(FTLPU_HW_MXM_STREAM_COUNT NUMBER 32 mxm weight_ingress stream_count)
+    ftlpu_fixed_field(_ ARRAY [=[["int8","fp4_e2m1","fp8_e4m3fn","bf16"]]=] mxm weight_ingress weight_formats)
+    ftlpu_fixed_field(_ ARRAY [=[["bf16","fp32","ue8m0","nvfp4"]]=] mxm weight_ingress scale_formats)
+
+    ftlpu_json_get(ingress mxm weight_ingress)
+    string(JSON kind TYPE "${ingress}" zero_point_enable)
+    if(NOT kind STREQUAL "BOOLEAN")
+        message(FATAL_ERROR "weight_ingress.zero_point_enable must be a JSON boolean")
     endif()
+    string(JSON zero_enabled GET "${ingress}" zero_point_enable)
+    if(zero_enabled)
+        set(FTLPU_HW_MXM_ZERO_POINT_ENABLE true)
+    else()
+        set(FTLPU_HW_MXM_ZERO_POINT_ENABLE false)
+    endif()
+
+    # IDs are per direction. The scale/zero layout reuses these five slots
+    # according to scale_mode. The two direct bytes are ordered low, high.
+    macro(ftlpu_mxm_stream_ids field count)
+        if(${count} GREATER 1)
+            string(JSON kind TYPE "${ingress}" ${field})
+            if(NOT kind STREQUAL "ARRAY")
+                message(FATAL_ERROR "weight_ingress.${field} must be an array")
+            endif()
+            string(JSON size LENGTH "${ingress}" ${field})
+            if(NOT size EQUAL ${count})
+                message(FATAL_ERROR "weight_ingress.${field} requires ${count} stream IDs")
+            endif()
+        endif()
+        math(EXPR last "${count} - 1")
+        set(ids "")
+        foreach(index RANGE 0 ${last})
+            set(path ${field})
+            if(${count} GREATER 1)
+                list(APPEND path ${index})
+            endif()
+            string(JSON kind TYPE "${ingress}" ${path})
+            string(JSON id GET "${ingress}" ${path})
+            if(NOT kind STREQUAL "NUMBER" OR NOT id MATCHES "^[0-9]+$"
+               OR id GREATER_EQUAL FTLPU_HW_MXM_STREAM_COUNT OR id IN_LIST used_streams)
+                message(FATAL_ERROR "weight_ingress.${field} requires distinct stream IDs in [0,31], got ${id}")
+            endif()
+            list(APPEND ids ${id})
+            list(APPEND used_streams ${id})
+        endforeach()
+        string(TOUPPER "${field}" key)
+        list(JOIN ids ", " FTLPU_HW_MXM_${key})
+    endmacro()
+
+    set(used_streams "")
+    ftlpu_mxm_stream_ids(quantized_weight_stream 1)
+    ftlpu_mxm_stream_ids(parameter_streams 5)
+    ftlpu_mxm_stream_ids(bf16_direct_streams 2)
 
     # Schema v2 makes the physical stream network part of the shared target
     # description.  Paths are only JSON authoring sugar: generated C++ always
@@ -549,13 +643,6 @@ function(ftlpu_generate_hardware_config input_json output_header)
     if(NOT FTLPU_STREAM_MEM_GROUP_REMAINDER EQUAL 0)
         message(FATAL_ERROR "mem.slices_per_hemisphere must divide evenly into stream MEM groups")
     endif()
-    math(EXPR FTLPU_PROGRAM_EXPECTED_RELAYS
-        "(${FTLPU_HW_MEM_SLICES} / ${FTLPU_STREAM_MEM_SLICES_PER_GROUP} + ${FTLPU_PROGRAM_MEM_GROUPS_PER_RELAY} - 1) / ${FTLPU_PROGRAM_MEM_GROUPS_PER_RELAY}")
-    ftlpu_timing_parameter(FTLPU_PROGRAM_RELAYS_PER_HEMISPHERE ${FTLPU_PROGRAM_EXPECTED_RELAYS} program_load relays_per_hemisphere)
-    if(NOT FTLPU_PROGRAM_RELAYS_PER_HEMISPHERE EQUAL FTLPU_PROGRAM_EXPECTED_RELAYS)
-        message(FATAL_ERROR "program_load.relays_per_hemisphere must match the topology-derived count ${FTLPU_PROGRAM_EXPECTED_RELAYS}")
-    endif()
-
     math(EXPR FTLPU_STREAM_EXPECTED_MEM_BOUNDARIES
         "${FTLPU_HW_MEM_SLICES} / ${FTLPU_STREAM_MEM_SLICES_PER_GROUP} + 1")
     ftlpu_json_length(FTLPU_STREAM_MEM_BOUNDARY_COUNT

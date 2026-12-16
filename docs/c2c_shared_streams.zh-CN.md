@@ -11,7 +11,7 @@ host -> DDR4 -> C2C DMA -> C2C RX -> 普通 west SR -> MEM Write -> SRAM
 ```
 
 每个物理 `(hemisphere, slice, bank)` 只有一个 MEM ICU、一个本地 i-MEM、
-一个 FIFO 和一个程序计数器。普通 `READ_3D`、`WRITE_3D`、`WRITE_TAP_3D`
+一个 FIFO 和一个程序计数器。native 模式下，普通 MEM 读、写和 tap 指令
 与 `MEM_WRITE_SYNC` 共用这一条程序流；不存在 C2C sidecar MEM queue 或第二个
 命令上下文。`MEM_WRITE_SYNC` 在 i-MEM 中占连续两个 96-bit 字：第一个字是同步
 header，第二个字是原生 MEM write template。

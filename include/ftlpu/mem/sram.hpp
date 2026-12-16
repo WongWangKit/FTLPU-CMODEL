@@ -26,6 +26,7 @@ public:
     static constexpr std::size_t kCapacityBytes = kRows * kBytesPerRow;
 
     Sram();
+    Sram(std::size_t tiles, std::size_t depth);
     ~Sram();
     Sram(Sram&&) noexcept;
     Sram& operator=(Sram&&) noexcept;
@@ -37,7 +38,6 @@ public:
     void clear();
     std::uint8_t byte(std::size_t row, std::size_t byte_offset) const;
     void set_byte(std::size_t row, std::size_t byte_offset, std::uint8_t value);
-    void validate_segment(std::size_t tile, std::size_t row) const;
     StreamPayloadTileSegment read_segment(std::size_t tile, std::size_t row) const;
     void write_segment(
         std::size_t tile,
@@ -46,32 +46,15 @@ public:
 
 private:
     static constexpr std::size_t kPageBytes = 4096;
-    static constexpr std::size_t kPageCount =
-        (kCapacityBytes + kPageBytes - 1) / kPageBytes;
     using Page = std::array<std::uint8_t, kPageBytes>;
 
     void check_row(std::size_t row) const;
-    static std::size_t tile_byte_offset(std::size_t tile);
+    std::size_t tile_byte_offset(std::size_t tile) const;
     std::size_t flat_index(std::size_t row, std::size_t byte_offset) const;
     Page& ensure_page(std::size_t page);
 
-    std::array<std::unique_ptr<Page>, kPageCount> pages_{};
-    std::size_t active_rows_{hw::kSramDepthRows};
-};
-
-class SramArray {
-public:
-    SramArray();
-
-    void set_active_rows(std::size_t rows);
-    void clear();
-
-    Sram& bank(std::size_t mem_slice, std::size_t bank);
-
-    const Sram& bank(std::size_t mem_slice, std::size_t bank) const;
-
-private:
-    std::vector<std::array<Sram, hw::kMemBanksPerSlice>> slices_{};
+    std::size_t tiles_, depth_, active_rows_;
+    std::vector<std::unique_ptr<Page>> pages_;
 };
 
 } // namespace ftlpu

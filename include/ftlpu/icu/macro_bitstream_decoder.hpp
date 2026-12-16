@@ -1,8 +1,8 @@
 #pragma once
 
 #include "ftlpu/core/instruction_codec.hpp"
-#include "ftlpu/core/clone_ptr.hpp"
-#include "ftlpu/icu/sxm_macro_instruction.hpp"
+#include "ftlpu/icu/macro_task_binding.hpp"
+#include "ftlpu/icu/active_macro_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,13 +27,10 @@ enum class IcuQueueMode : std::uint8_t {
     Reserved3 = 3,
 };
 
-enum class IcuMacroQueueKind : std::uint8_t {
-    Mem,
-    MxmLoad,
-    MxmCompute,
-    MxmDequant,
-    Vxm, SxmTranspose, SxmPermute, C2cDma, C2cTx, C2cRx,
-};
+inline constexpr bool supports_packed_macro(IcuMacroQueueKind kind) noexcept {
+    return kind == IcuMacroQueueKind::Mem
+        || (hw::config::kSxmUseFifo && kind == IcuMacroQueueKind::SxmTranspose);
+}
 
 template <std::size_t Bits>
 struct IcuRawImemWord {
@@ -53,10 +50,8 @@ struct IcuRawImemWord {
 };
 
 using IcuRawImemWord96 = IcuRawImemWord<96>;
-using IcuRawImemWord128 = IcuRawImemWord<128>;
 
-// All counters are cycle-accurate frontend counters. The legacy fields remain
-// at the top so existing performance consumers keep source compatibility.
+// Per-queue frontend counters sampled on each modeled clock edge.
 struct IcuMacroDecoderStatistics {
     std::size_t fetched_words{0};
     std::size_t decoded_contexts{0};
@@ -69,23 +64,11 @@ struct IcuMacroDecoderStatistics {
     std::size_t reservoir_empty_cycles{0};
     std::size_t reservoir_full_cycles{0};
     std::size_t reservoir_occupancy_bit_samples{0};
-    std::size_t response_fifo_occupancy_samples{0};
-    std::size_t response_fifo_peak_occupancy{0};
-    std::size_t response_fifo_full_cycles{0};
-    std::size_t response_fifo_writes{0};
-    std::size_t response_fifo_reads{0};
-    std::size_t word_fifo_occupancy_samples{0};
-    std::size_t word_fifo_peak_occupancy{0};
-    std::size_t word_fifo_full_cycles{0};
-    std::size_t word_fifo_writes{0};
-    std::size_t word_fifo_reads{0};
     std::size_t decoder_active_cycles{0};
     std::size_t decoder_starvation_cycles{0};
     std::size_t decoder_ddb_stall_cycles{0};
     std::size_t descriptor_count{0};
     std::size_t mem_descriptor_count{0};
-    std::size_t mxm_descriptor_count{0};
-    std::size_t sxm_descriptor_count{0};
     std::size_t descriptor_decode_cycles{0};
     std::size_t max_descriptor_decode_cycles{0};
     std::size_t ddb_entries_committed{0};
@@ -153,21 +136,6 @@ public:
     using RawWord = IcuRawImemWord<WordBits>;
     using DecodedContext = DecodedIcuMacroContext<FuncInstruction>;
 
-    struct ImemReadPortSignals {
-        bool imem_read_req_valid_o{false};
-        bool imem_read_req_ready_i{false};
-        std::size_t imem_read_req_address_o{0};
-        bool imem_read_req_last_o{false};
-        bool imem_read_req_fire{false};
-        bool imem_read_rsp_valid_i{false};
-        bool imem_read_rsp_ready_o{false};
-        std::optional<RawWord> imem_read_rsp_data_i{};
-        bool imem_read_rsp_last_i{false};
-        bool imem_read_rsp_fire{false};
-    };
-
-    const ImemReadPortSignals& imem_read_port_signals() const noexcept { return imem_read_ports_; }
-
     static_assert(ImemReadLatency > 0);
     static_assert(ImemRequestInitiationInterval > 0);
     static_assert(ReservoirWords >= 2);
@@ -185,25 +153,25 @@ public:
     static constexpr std::size_t ddb_depth = DdbDepth;
     static constexpr std::size_t admission_lookahead = AdmissionLookahead;
     static constexpr std::size_t context_expand_width = 1;
-    static constexpr std::size_t response_fifo_depth =
-        hw::kIcuLocalImemResponseDepth;
-    static constexpr std::size_t word_fifo_depth =
-        hw::kIcuMacroWordFifoDepth;
 
     IcuMacroV1Decoder(IcuMacroQueueKind kind, std::vector<RawWord> image)
-        : kind_(kind),
-          image_(std::make_shared<const std::vector<RawWord>>(
-              std::move(image))),
+        : kind_(kind), image_(std::move(image)),
           ddb_storage_(std::make_unique<
               std::array<DdbSlot, DdbDepth>>())
     {
         validate_kind();
-        if (image_->empty())
+        if (image_.empty())
             throw StaticScheduleError(
                 "Macro raw i-MEM image has no control word");
     }
+    void configure_task_bindings(MacroTaskParameters parameters,std::vector<MacroTaskBinding> bindings) {
+        if(statistics_.cycles)throw std::logic_error("binding parameters after macro fetch");
+        validate_macro_task_bindings(bindings);
+        task_parameters_=parameters;task_bindings_=std::move(bindings);task_binding_enabled_=true;
+    }
+    std::uint64_t binding_cycles() const {return binding_cycles_;}
 
-    // Compatibility path for decoder unit tests: an unbounded current cycle
+    // For decoder tests, an unbounded current cycle
     // disables the timing gate while retaining one-context-per-cycle output.
     std::optional<DecodedContext> tick(bool context_available)
     {
@@ -234,7 +202,7 @@ public:
 
     bool done() const noexcept
     {
-        return disabled_ || (state_ == State::Done && ddb_size_ == 0);
+        return disabled_ || (state_ == State::Done && ddb_size_ == 0 && !binding_descriptor_);
     }
 
     // A request reserves reservoir credit at issue. Its unbackpressurable
@@ -242,7 +210,7 @@ public:
     // admission stay frozen. No new request is issued until RUN resumes.
     void hold_cycle()
     {
-        advance_fetch_frontend();
+        commit_ready_fetch();
         age_pending_fetches();
     }
 
@@ -252,21 +220,15 @@ public:
     {
         return control_latched_
             && (disabled_
-                || state_ == State::Done
+                || (state_ == State::Done && !binding_descriptor_)
                 || ddb_size_ == DdbDepth);
     }
 
     bool has_pending_cycle_zero() const
     {
-        return has_pending_at_or_before(0);
-    }
-
-    bool has_pending_at_or_before(std::size_t cycle) const
-    {
         if (ddb_size_ == 0) return false;
         const auto& payload = (*ddb_storage_)[ddb_read_pointer_].payload;
-        return payload.read(ddb_field_layout().next_start_cycle, 32)
-            <= cycle;
+        return payload.read(ddb_field_layout().next_start_cycle, 32) == 0;
     }
 
     bool control_latched() const noexcept { return control_latched_; }
@@ -316,7 +278,7 @@ private:
     static constexpr unsigned kCompactOperandDeltaBits = 14;
     static constexpr std::size_t kExtendedTemplatePayloadBits = 6 * 32 + 2;
     static constexpr std::size_t kTemplatePayloadWords =
-        (kExtendedTemplatePayloadBits + (std::is_same_v<FuncInstruction, SxmInstruction> ? isa::sxm_macro_native_bits(false) : 0) + 63) / 64;
+        (kExtendedTemplatePayloadBits + 63) / 64;
     static constexpr unsigned kMemAddressBits = static_cast<unsigned>(
         std::bit_width(hw::kSramDepthRows - 1));
 
@@ -369,7 +331,7 @@ private:
         std::bit_width(DdbRunCapacity - 1);
     static constexpr std::size_t kMaxDdbScheduleBits = 193;
     static constexpr std::size_t kMaxDdbPayloadBits =
-        (std::is_same_v<FuncInstruction, SxmInstruction> ? isa::sxm_macro_native_bits(false) : 49) + kMaxDdbScheduleBits + 32 + 13 + 2 * kDdbIndexBits
+        49 + kMaxDdbScheduleBits + 32 + 13 + 2 * kDdbIndexBits
         + 64 * (DdbRunCapacity - 1);
     static constexpr std::size_t kMaxDdbPayloadWords =
         (kMaxDdbPayloadBits + 63) / 64;
@@ -400,7 +362,6 @@ private:
         std::size_t outer_interval{0};
         std::size_t inner_stride{absent};
         std::size_t outer_stride{absent};
-        std::size_t induction_enable{absent};
         std::size_t next_start_cycle{0};
         std::size_t next_operand{0};
         std::size_t run_count_minus_one{0};
@@ -606,10 +567,6 @@ private:
         std::size_t remaining_cycles{ImemReadLatency};
     };
 
-    struct FetchedWord {
-        std::size_t address{0};
-    };
-
     static std::int64_t signed_value(std::uint64_t raw, unsigned width)
     {
         if (width == 0 || width > 64)
@@ -637,23 +594,12 @@ private:
             if (kind_ != IcuMacroQueueKind::Mem)
                 throw std::invalid_argument(
                     "MEM Macro decoder has a non-MEM queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (kind_ != IcuMacroQueueKind::MxmLoad
-                && kind_ != IcuMacroQueueKind::MxmCompute)
-                throw std::invalid_argument(
-                    "MXM control Macro decoder has an invalid queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            if (kind_ != IcuMacroQueueKind::MxmDequant)
-                throw std::invalid_argument(
-                    "MXM dequant Macro decoder has an invalid queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            if (kind_ != IcuMacroQueueKind::SxmTranspose && kind_ != IcuMacroQueueKind::SxmPermute)
-                throw std::invalid_argument("SXM Macro decoder queue kind mismatch");
         } else {
-            throw std::invalid_argument(
-                "Macro v1 is unsupported for this ICU instruction type");
+            if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+                if (kind_ == IcuMacroQueueKind::SxmTranspose && supports_packed_macro(kind_))
+                    return;
+            }
+            throw std::invalid_argument("Macro v1 is unsupported for this ICU instruction type or queue");
         }
     }
 
@@ -661,11 +607,8 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return kMemAddressBits;
-        case IcuMacroQueueKind::MxmLoad: return 2;
-        case IcuMacroQueueKind::MxmCompute: return 13;
-        case IcuMacroQueueKind::MxmDequant:
-        case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute: return 0;
+        case IcuMacroQueueKind::SxmTranspose: return 0;
+        default: break;
         }
         throw std::logic_error("unknown Macro queue kind");
     }
@@ -674,22 +617,10 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return 32;
-        case IcuMacroQueueKind::MxmLoad: return 29;
-        case IcuMacroQueueKind::MxmDequant: return 16;
-        case IcuMacroQueueKind::MxmCompute: return 49;
-        case IcuMacroQueueKind::SxmTranspose: return isa::sxm_macro_native_bits(true);
-        case IcuMacroQueueKind::SxmPermute: return isa::sxm_macro_native_bits(false);
+        case IcuMacroQueueKind::SxmTranspose: return isa::kSxmStreamOperandBits;
+        default: break;
         }
         throw std::logic_error("unknown Macro queue kind");
-    }
-
-    unsigned packed_native_instruction_bits(std::uint64_t opcode) const
-    {
-        if (kind_ == IcuMacroQueueKind::MxmLoad)
-            return static_cast<MxmControlOpcode>(opcode & 0x3u)
-                    == MxmControlOpcode::IS
-                ? 29 : 16;
-        return native_instruction_bits();
     }
 
     DdbFieldLayout ddb_field_layout() const noexcept
@@ -705,15 +636,9 @@ private:
         result.inner_interval = cursor; cursor += 32;
         result.outer_count = cursor; cursor += 32;
         result.outer_interval = cursor; cursor += 32;
-        if (kind_ != IcuMacroQueueKind::MxmDequant
-            && kind_ != IcuMacroQueueKind::SxmTranspose && kind_ != IcuMacroQueueKind::SxmPermute) {
+        if (operand_bits() != 0) {
             result.inner_stride = cursor; cursor += 32;
             result.outer_stride = cursor; cursor += 32;
-        }
-        if (kind_ == IcuMacroQueueKind::MxmLoad
-            || kind_ == IcuMacroQueueKind::MxmCompute) {
-            // Queue kind fixes which non-None induction target this bit means.
-            result.induction_enable = cursor++;
         }
         result.summary.schedule_bits = cursor - schedule_begin;
 
@@ -744,12 +669,8 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::encode_mem_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            return isa::encode_mxm_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::encode_mxm_dequant_instruction(instruction);
+        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+            return isa::encode_sxm_stream_operand(instruction);
         }
         throw std::logic_error(
             "Macro v1 native encode is unsupported for this instruction type");
@@ -766,16 +687,9 @@ private:
 
         const auto layout = ddb_field_layout();
         DdbSlot result;
-        if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            auto offset = layout.instruction;
-            isa::write_sxm_macro_native(descriptor.descriptor_template.instruction,
-                kind_ == IcuMacroQueueKind::SxmTranspose, [&](std::uint64_t value, unsigned width) {
-                    result.payload.write(offset,width,value); offset += width;
-                });
-        } else {
-            result.payload.write(layout.instruction, layout.summary.instruction_bits,
-                encode_native(descriptor.descriptor_template.instruction));
-        }
+        result.payload.write(layout.instruction,
+            layout.summary.instruction_bits,
+            encode_native(descriptor.descriptor_template.instruction));
 
         const auto& schedule = descriptor.descriptor_template.schedule;
         const auto write32 = [&](std::size_t offset, std::uint64_t value) {
@@ -796,10 +710,6 @@ private:
             || schedule.outer_stride != 0) {
             throw std::logic_error(
                 "zero-width DDB stride fields received a non-zero stride");
-        }
-        if (layout.induction_enable != DdbFieldLayout::absent) {
-            result.payload.write(layout.induction_enable, 1,
-                schedule.induction_target != IcuInductionTarget::None);
         }
         result.payload.write(layout.next_start_cycle, 32,
             descriptor.next_start_cycle);
@@ -853,23 +763,10 @@ private:
         case IcuMacroQueueKind::Mem:
             result.induction_target = IcuInductionTarget::MemAddress;
             break;
-        case IcuMacroQueueKind::MxmLoad:
-            result.induction_target = payload.read(
-                layout.induction_enable, 1) != 0
-                ? IcuInductionTarget::MxmWeightColumn
-                : IcuInductionTarget::None;
-            break;
-        case IcuMacroQueueKind::MxmCompute:
-            result.induction_target = payload.read(
-                layout.induction_enable, 1) != 0
-                ? IcuInductionTarget::MxmAccumulatorAddress
-                : IcuInductionTarget::None;
-            break;
         case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute:
-        case IcuMacroQueueKind::MxmDequant:
             result.induction_target = IcuInductionTarget::None;
             break;
+        default: throw std::logic_error("unknown Macro queue kind");
         }
         return result;
     }
@@ -919,24 +816,26 @@ private:
         ++statistics_.cycles;
         waiting_for_bits_ = false;
         decoder_active_this_cycle_ = false;
-        advance_fetch_frontend();
+        commit_ready_fetch();
 
         auto admitted = expand_and_admit(
             current_cycle, active_occupancy, active_capacity,
             earliest_active_release_cycle);
         // Delta apply (D1) runs before stream decode (D0), allowing delta_q to
         // pop and refill in one cycle without a bypass into the apply datapath.
-        apply_delta_queue();
-        parser_step();
+        if(binding_descriptor_)tick_binding();
+        else {
+            apply_delta_queue();
+            if(!binding_descriptor_)parser_step();
+        }
         begin_fetch_if_possible();
         age_pending_fetches();
 
         if (waiting_for_bits_) {
             ++statistics_.bit_wait_cycles;
             ++statistics_.decoder_starvation_cycles;
-            if (pending_fetches_.empty() && response_fifo_.empty()
-                && word_fifo_.empty()
-                && next_fetch_address_ == image_->size())
+            if (pending_fetches_.empty()
+                && next_fetch_address_ == image_.size())
                 throw StaticScheduleError(
                     "truncated Macro v1 raw i-MEM image");
         }
@@ -944,7 +843,7 @@ private:
             ++statistics_.reservoir_empty_cycles;
         statistics_.reservoir_occupancy_bit_samples +=
             reservoir_.available_bits();
-        if (!reservoir_.can_refill(0))
+        if (!reservoir_.can_refill(pending_payload_fetch_count()))
             ++statistics_.reservoir_full_cycles;
         if (ddb_size_ == DdbDepth) ++statistics_.ddb_full_cycles;
         statistics_.ddb_occupancy_samples += ddb_size_;
@@ -958,16 +857,14 @@ private:
         return admitted;
     }
 
-    bool word_fifo_head_ready() const
+    void commit_ready_fetch()
     {
-        if (word_fifo_.empty()) return false;
-        return word_fifo_.front().address == 0
-            || reservoir_.can_refill(0);
-    }
-
-    void consume_fetched_word(std::size_t address)
-    {
-        const auto& word = (*image_)[address];
+        if (pending_fetches_.empty()
+            || pending_fetches_.front().remaining_cycles != 0)
+            return;
+        const auto address = pending_fetches_.front().address;
+        const auto& word = image_[address];
+        pending_fetches_.pop_front();
         ++statistics_.fetched_words;
 
         if (address == 0) {
@@ -1007,62 +904,6 @@ private:
             reservoir_.available_bits());
     }
 
-    // Three explicit sequential boundaries: two-cycle SRAM request pipeline,
-    // local-iMEM response FIFO, and Macro word FIFO.  Ordering below permits
-    // full+dequeue replacement but never an empty enqueue-to-dequeue bypass.
-    void advance_fetch_frontend()
-    {
-        const bool consume_word=word_fifo_head_ready();
-        imem_read_ports_ = {};
-        const bool response_valid = !response_fifo_.empty();
-        const bool response_ready = word_fifo_.size() < word_fifo_depth
-            || consume_word;
-        imem_read_ports_.imem_read_rsp_valid_i = response_valid;
-        imem_read_ports_.imem_read_rsp_ready_o = response_ready;
-        imem_read_ports_.imem_read_rsp_fire =
-            response_valid && response_ready;
-        if (response_valid) {
-            const auto address = response_fifo_.front().address;
-            imem_read_ports_.imem_read_rsp_data_i = (*image_)[address];
-            imem_read_ports_.imem_read_rsp_last_i =
-                address + 1 == image_->size();
-        }
-        if (consume_word) {
-            const auto address=word_fifo_.front().address;
-            word_fifo_.pop_front();
-            consume_fetched_word(address);
-            ++statistics_.word_fifo_reads;
-        }
-
-        const bool move_response=imem_read_ports_.imem_read_rsp_fire;
-        if (move_response) {
-            word_fifo_.push_back(response_fifo_.front());
-            response_fifo_.pop_front();
-            ++statistics_.response_fifo_reads;
-            ++statistics_.word_fifo_writes;
-        }
-
-        if (!pending_fetches_.empty()
-            && pending_fetches_.front().remaining_cycles == 0
-            && response_fifo_.size() < response_fifo_depth) {
-            response_fifo_.push_back(
-                FetchedWord{pending_fetches_.front().address});
-            pending_fetches_.pop_front();
-            ++statistics_.response_fifo_writes;
-        }
-        statistics_.response_fifo_occupancy_samples+=response_fifo_.size();
-        statistics_.word_fifo_occupancy_samples+=word_fifo_.size();
-        statistics_.response_fifo_peak_occupancy=std::max(
-            statistics_.response_fifo_peak_occupancy,
-            response_fifo_.size());
-        statistics_.word_fifo_peak_occupancy=std::max(
-            statistics_.word_fifo_peak_occupancy,word_fifo_.size());
-        statistics_.response_fifo_full_cycles+=
-            response_fifo_.size()==response_fifo_depth;
-        statistics_.word_fifo_full_cycles+=
-            word_fifo_.size()==word_fifo_depth;
-    }
-
     std::size_t pending_payload_fetch_count() const noexcept
     {
         return outstanding_payload_fetches_;
@@ -1070,15 +911,19 @@ private:
 
     void begin_fetch_if_possible()
     {
-        auto& p=imem_read_ports_;
-        p.imem_read_req_valid_o = !fetch_issue_cooldown_ && !disabled_
-            && state_ != State::Done && next_fetch_address_ < image_->size()
-            && (!next_fetch_address_ || control_latched_);
-        p.imem_read_req_ready_i = pending_fetches_.size()+response_fifo_.size() < response_fifo_depth;
-        p.imem_read_req_address_o = next_fetch_address_;
-        p.imem_read_req_last_o = p.imem_read_req_valid_o && next_fetch_address_+1 == image_->size();
-        p.imem_read_req_fire = p.imem_read_req_valid_o && p.imem_read_req_ready_i;
-        if (!p.imem_read_req_fire) return;
+        if (fetch_issue_cooldown_ != 0 || disabled_
+            || state_ == State::Done
+            || next_fetch_address_ == image_.size())
+            return;
+        if (next_fetch_address_ != 0) {
+            // The control word is deliberately non-speculative. Once it has
+            // enabled Macro mode, every payload request reserves one future
+            // reservoir word because the i-MEM response cannot backpressure.
+            if (!control_latched_
+                || !reservoir_.can_refill(
+                    pending_payload_fetch_count()))
+                return;
+        }
         pending_fetches_.push_back(PendingFetch{
             next_fetch_address_, ImemReadLatency});
         if (next_fetch_address_ != 0)
@@ -1139,7 +984,7 @@ private:
             || state_ == State::Done)
             return;
         const bool record_completes_descriptor = state_ == State::Record
-            && (building_descriptor_.run_count + 1 == DdbRunCapacity
+            && (task_binding_enabled_ || building_descriptor_.run_count + 1 == DdbRunCapacity
                 || run_remaining_ == 1);
         if (record_completes_descriptor && ddb_size_ == DdbDepth) {
             ++statistics_.decoder_ddb_stall_cycles;
@@ -1233,10 +1078,6 @@ private:
         ++statistics_.descriptor_count;
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>)
             ++statistics_.mem_descriptor_count;
-        else if (kind_==IcuMacroQueueKind::SxmTranspose || kind_==IcuMacroQueueKind::SxmPermute)
-            ++statistics_.sxm_descriptor_count;
-        else
-            ++statistics_.mxm_descriptor_count;
         run_decode_start_cycle_ = statistics_.cycles;
         if (*long_run == 0) {
             run_remaining_ = 1;
@@ -1303,24 +1144,12 @@ private:
                 plan.mem_preserve = bit_field(*header, 10, 1) != 0;
                 plan.payload_bits = compact_schedule_bits(plan.shape);
             }
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            header_bits = plan.extended ? 1 : 3;
-            const auto header = peek_bits(header_bits);
-            if (!header) return;
-            if (!plan.extended) plan.shape = static_cast<Shape>(bit_field(*header,1,2));
-            plan.payload_bits = native_instruction_bits() + (plan.extended
-                ? kExtendedTemplatePayloadBits : compact_schedule_bits(plan.shape));
         } else {
-            const auto opcode_header = peek_bits(3);
-            if (!opcode_header.has_value()) return;
-            const auto native_bits = packed_native_instruction_bits(
-                bit_field(*opcode_header, 1, 2));
+            const auto native_bits = native_instruction_bits();
             header_bits = 1 + native_bits + (plan.extended ? 0 : 4);
             const auto header = peek_bits(header_bits);
             if (!header.has_value()) return;
             plan.native = bit_field(*header, 1, native_bits);
-            if (kind_ == IcuMacroQueueKind::MxmLoad)
-                plan.native = isa::unpack_mxm_load_template(plan.native);
             if (plan.extended) {
                 plan.payload_bits = kExtendedTemplatePayloadBits;
             } else {
@@ -1389,16 +1218,6 @@ private:
                 decoded = read_compact_schedule(
                     cursor, template_plan_.shape, result.schedule);
             }
-        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            result.instruction = isa::read_sxm_macro_native(
-                kind_ == IcuMacroQueueKind::SxmTranspose, [&](unsigned width) {
-                    auto value = cursor.read(width);
-                    if (!value) throw StaticScheduleError("truncated SXM Macro template");
-                    return *value;
-                });
-            result.schedule = IcuMacroSchedule{};
-            decoded = template_plan_.extended ? read_extended_schedule(cursor,result.schedule)
-                : read_compact_schedule(cursor,template_plan_.shape,result.schedule);
         } else {
             result.instruction = decode_native(template_plan_.native);
             if (template_plan_.extended) {
@@ -1485,13 +1304,8 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::decode_mem_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                          MxmControlInstruction>) {
-            return isa::decode_mxm_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::decode_mxm_dequant_instruction(
-                static_cast<std::uint16_t>(native));
+        } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
+            return isa::decode_sxm_stream_operand(SxmOpcode::LocalTransposeToStream, native);
         } else {
             throw std::logic_error(
                 "Macro v1 native decode is unsupported for this instruction type");
@@ -1664,13 +1478,14 @@ private:
         ++decoded_count_;
         --run_remaining_;
 
-        if (descriptor.run_count == DdbRunCapacity
+        if (task_binding_enabled_ || descriptor.run_count == DdbRunCapacity
             || run_remaining_ == 0) {
             if (ddb_size_ == DdbDepth)
                 throw std::logic_error(
                     "Macro parser completed a descriptor while the DDB was full");
             descriptor.completes_run = run_remaining_ == 0;
-            commit_descriptor(pack_ddb_slot(building_descriptor_));
+            if(task_binding_enabled_) {binding_descriptor_=building_descriptor_;binding_index_=0;}
+            else commit_descriptor(pack_ddb_slot(building_descriptor_));
             if (run_remaining_ != 0) {
                 begin_descriptor_chunk();
             }
@@ -1691,7 +1506,7 @@ private:
     {
         if (!delta_queue_.has_value()) return;
         const bool completes_descriptor =
-            building_descriptor_.run_count + 1 == DdbRunCapacity
+            task_binding_enabled_ || building_descriptor_.run_count + 1 == DdbRunCapacity
             || run_remaining_ == 1;
         if (completes_descriptor && ddb_size_ == DdbDepth) {
             ++statistics_.decoder_ddb_stall_cycles;
@@ -1708,6 +1523,31 @@ private:
                     "Macro Delta apply outran the stream decoder");
             advance_after_run();
         }
+    }
+
+    void tick_binding() {
+        ++binding_cycles_;
+        auto &d=*binding_descriptor_;
+        if(binding_index_<task_bindings_.size()) {
+            const auto &b=task_bindings_[binding_index_++];
+            if(b.record!=d.first_record_index)return;
+            auto &s=d.descriptor_template.schedule;
+            switch(b.target) {
+            case MacroBindingTarget::InnerCount: s.inner_count=macro_task_binding_value(b,task_parameters_,s.inner_count);break;
+            case MacroBindingTarget::OuterCount: s.outer_count=macro_task_binding_value(b,task_parameters_,s.outer_count);break;
+            case MacroBindingTarget::Operand:
+                if(!operand_bits())throw StaticScheduleError("operand binding on zero-width macro operand");
+                d.next_operand=macro_task_binding_value(b,task_parameters_,static_cast<std::uint64_t>(d.next_operand));break;
+            default: throw StaticScheduleError("unsupported macro task field");
+            }
+            return;
+        }
+        if(ddb_size_==DdbDepth)return;
+        auto instruction=d.descriptor_template.instruction;
+        set_operand(instruction,static_cast<std::size_t>(d.next_operand));
+        auto schedule=d.descriptor_template.schedule;schedule.start_cycle=d.next_start_cycle;
+        (void)IcuActiveMacroContextCodec256<FuncInstruction>::pack_initial(schedule,instruction);
+        commit_descriptor(pack_ddb_slot(d));binding_descriptor_.reset();
     }
 
     void validate_current_state() const
@@ -1783,7 +1623,8 @@ private:
         auto result = DecodedContext{
             slot.sidecar.first_record_index + next_context_index,
             unpack_ddb_schedule(payload, start_cycle),
-            unpack_ddb_native(payload),
+            decode_native(payload.read(layout.instruction,
+                layout.summary.instruction_bits)),
             ignore_timing ? 0 : current_cycle};
         set_operand(result.instruction, static_cast<std::size_t>(
             payload.read(layout.next_operand,
@@ -1837,34 +1678,14 @@ private:
         return result;
     }
 
-    FuncInstruction unpack_ddb_native(const PackedDdbEntry& payload) const
-    {
-        const auto layout = ddb_field_layout();
-        if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            auto offset = layout.instruction;
-            return isa::read_sxm_macro_native(kind_ == IcuMacroQueueKind::SxmTranspose,
-                [&](unsigned width) { auto value=payload.read(offset,width); offset+=width; return value; });
-        } else return decode_native(payload.read(layout.instruction,layout.summary.instruction_bits));
-    }
-
     void set_operand(FuncInstruction& instruction, std::size_t operand) const
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             instruction.address = operand;
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            const bool decode_load =
-                instruction.opcode == MxmControlOpcode::IS
-                && instruction.decode_operation
-                    == MxmIsOperation::LoadActivation;
-            if (kind_ == IcuMacroQueueKind::MxmLoad && !decode_load)
-                instruction.weight_column = operand;
-            else if (kind_ == IcuMacroQueueKind::MxmCompute)
-                instruction.accumulator_address = operand;
         } else {
             if (operand != 0)
                 throw StaticScheduleError(
-                    "MXM dequant Macro has an operand");
+                    "operand supplied to a Macro without an induction operand");
         }
     }
 
@@ -1886,58 +1707,26 @@ private:
                 != IcuInductionTarget::MemAddress)
                 throw StaticScheduleError(
                     "decoded MEM Macro has an invalid induction target");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (kind_ == IcuMacroQueueKind::MxmLoad) {
-                const bool decode_load = context.instruction.opcode
-                        == MxmControlOpcode::IS
-                    && context.instruction.decode_operation
-                        == MxmIsOperation::LoadActivation;
-                if ((context.instruction.opcode != MxmControlOpcode::IW
-                        && !decode_load)
-                    || (decode_load
-                            ? schedule.induction_target
-                                    != IcuInductionTarget::None
-                                || schedule.inner_stride != 0
-                                || schedule.outer_stride != 0
-                            : schedule.induction_target
-                                      != IcuInductionTarget::None
-                                && schedule.induction_target
-                                      != IcuInductionTarget::MxmWeightColumn))
-                    throw StaticScheduleError(
-                        "decoded MXM load Macro is invalid");
-            } else if ((context.instruction.opcode
-                            != MxmControlOpcode::Compute
-                        && context.instruction.opcode
-                            != MxmControlOpcode::AccumulatorRead
-                        && !(context.instruction.opcode
-                                == MxmControlOpcode::IS
-                            && context.instruction.decode_operation
-                                == MxmIsOperation::StreamCompute))
-                || (schedule.induction_target
-                        != IcuInductionTarget::None
-                    && schedule.induction_target
-                        != IcuInductionTarget::MxmAccumulatorAddress)) {
-                throw StaticScheduleError(
-                    "decoded MXM compute Macro is invalid");
-            }
         } else {
             if (schedule.induction_target != IcuInductionTarget::None
                 || schedule.inner_stride != 0
                 || schedule.outer_stride != 0)
                 throw StaticScheduleError(
-                    "decoded MXM dequant Macro is invalid");
+                    "decoded Macro requires fixed operands");
         }
     }
 
     IcuMacroQueueKind kind_;
-    std::shared_ptr<const std::vector<RawWord>> image_;
+    MacroTaskParameters task_parameters_{};
+    std::vector<MacroTaskBinding> task_bindings_;
+    std::optional<DecodedDescriptor> binding_descriptor_;
+    std::size_t binding_index_{};
+    std::uint64_t binding_cycles_{};
+    bool task_binding_enabled_{};
+    std::vector<RawWord> image_;
     std::deque<PendingFetch> pending_fetches_{};
-    std::deque<FetchedWord> response_fifo_{};
-    std::deque<FetchedWord> word_fifo_{};
     std::size_t outstanding_payload_fetches_{0};
     std::size_t fetch_issue_cooldown_{0};
-    ImemReadPortSignals imem_read_ports_{};
     std::size_t next_fetch_address_{0};
     Reservoir reservoir_{};
     State state_{State::WaitingForControl};
@@ -1962,7 +1751,7 @@ private:
     DecodedDescriptor building_descriptor_{};
     // Heap allocation is a host-model detail that keeps thousands of dormant
     // ICU queue objects small; the modeled hardware remains a fixed DDB RAM.
-    ClonePtr<std::array<DdbSlot, DdbDepth>> ddb_storage_{};
+    std::unique_ptr<std::array<DdbSlot, DdbDepth>> ddb_storage_{};
     std::size_t ddb_read_pointer_{0};
     std::size_t ddb_write_pointer_{0};
     std::size_t ddb_size_{0};

@@ -1,4 +1,4 @@
-#include "ftlpu/icu/sxm_macro_instruction.hpp"
+#include "ftlpu/sxm/native_packet.hpp"
 #include "ftlpu/mem/mem_array.hpp"
 #include "ftlpu/sxm/slice.hpp"
 
@@ -9,13 +9,6 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
-}
-ftlpu::SxmInstruction::StreamList streams(std::size_t base)
-{
-    ftlpu::SxmInstruction::StreamList result;
-    for (std::size_t i = 0; i < 2 * ftlpu::hw::kLanesPerTile; ++i)
-        result.push_back({base + i});
-    return result;
 }
 }
 
@@ -30,47 +23,90 @@ int main() try
         require(ports.output_column(slice, StreamDirection::West) == group,
             "reverse MEM grouping changed with physical tile count");
     }
-    SxmInstruction::PermuteMap map{};
-    SxmSlice::StreamVector<int> input{};
-    for (std::size_t i = 0; i < map.size(); ++i) {
-        map[i] = map.size() - 1 - i;
-        input[i / hw::kLanesPerTile][i % hw::kLanesPerTile] = static_cast<int>(i);
+    // The highest legal distance must survive both the short P packet and the
+    // registered exchange, with the same one-cycle SL skew on different targets.
+    const auto rotate = SxmInstruction::VectorRotate({0}, {1}, hw::kTileRows-1, 1);
+    const auto shortPacket=isa::encode_sxm_packet(rotate);
+    const auto single=isa::decode_sxm_packet(shortPacket);
+    require(shortPacket.size()==1 && single.shift_distance==rotate.shift_distance,"native rotate");
+    SxmSlice sxm(SxmStreamPortMap::SameDirection(0,1));
+    StreamRegisterFabric fabric(2);
+    auto inject = [&](std::size_t sl) {
+        StreamTileSegment segment{};
+        for (std::size_t lane=0; lane<hw::kLanesPerTile; ++lane)
+            segment[lane] = StreamCell::Valid(static_cast<std::uint8_t>(lane+sl),lane==0,sl+41);
+        fabric.stage_segment(0, sl, StreamId::East(0), segment);
+    };
+    fabric.begin_cycle(); inject(0); fabric.commit_cycle();
+    sxm.issue(single);
+    constexpr auto drain = sxm_config::rotate_latency + hw::kTileRows;
+    for (std::size_t t=0; t<drain; ++t) {
+        require(!sxm.idle(),"rotation declared idle before final SL output");
+        fabric.begin_cycle(); sxm.evaluate(fabric);
+        if (t+1<hw::kTileRows) inject(t+1);
+        fabric.commit_cycle();
+        for (std::size_t sl=0; sl<hw::kTileRows; ++sl) {
+            const auto src=(sl+1)%hw::kTileRows;
+            for (std::size_t lane=0; lane<hw::kLanesPerTile; ++lane) {
+                const auto cell=fabric.cell(1,sl,lane,StreamId::East(1));
+                require(cell.valid==(t==sxm_config::rotate_latency+sl),"rotation SL phase");
+                if (cell.valid) require(cell.data==lane+src && cell.last==(lane==0)
+                    && cell.vector_tag==41+src,"rotation data or sideband");
+            }
+        }
     }
-    auto instruction = SxmInstruction::Permute(streams(0), streams(16), map);
-    instruction.output_tile = hw::kTileRows - 1;
-    using Codec = IcuSxmActiveMacroContextCodec<false>;
-    IcuMacroSchedule schedule{0,3,2,0,2,13,0,IcuInductionTarget::None};
-    const auto packet = Codec::pack_initial(schedule,instruction);
-    auto decoded = Codec::unpack(packet);
-    require(decoded.instruction.permute_map == map
-            && decoded.instruction.output_tile == hw::kTileRows - 1,
-        "SXM Macro lost high lane indices or last tile");
-    const auto permuted = SxmSlice::permute(input, decoded.instruction.permute_map);
-    for (std::size_t i = 0; i < map.size(); ++i)
-        require(permuted[i / hw::kLanesPerTile][i % hw::kLanesPerTile]
-                    == static_cast<int>(map[i]), "SXM physical permutation mismatch");
-    instruction.output_tile = SxmInstruction::kAllOutputTiles;
-    decoded = Codec::unpack(Codec::pack_initial(schedule,instruction));
-    require(decoded.instruction.output_tile == SxmInstruction::kAllOutputTiles,
-        "SXM all-tiles sentinel did not round trip");
-    const auto raw = isa::decode_sxm_instruction(isa::encode_sxm_instruction(instruction));
-    require(raw.permute_map == map && raw.output_tile == instruction.output_tile,
-        "legacy SXM codec lost widened permutation or sentinel");
-    instruction.permute_map.back() = SxmInstruction::kTotalLanes;
-    bool rejected = false;
-    try { (void)Codec::pack_initial(schedule,instruction); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "SXM accepted an out-of-range source lane");
-    if constexpr (hw::kPhysicalVectorBytes == 32)
-        require(Codec::bit_count==384,"LPU32 permute context exceeds 384 bits");
+    require(sxm.idle(),"rotate did not drain");
+    sxm.issue(single);
+    fabric.begin_cycle(); inject(0); fabric.commit_cycle();
+    for (std::size_t t=0; t<hw::kTileRows; ++t) {
+        fabric.begin_cycle(); sxm.evaluate(fabric);
+        if (t+1<hw::kTileRows) inject(t+1);
+        fabric.commit_cycle();
+    }
+    require(!sxm.idle(),"rotation missing from first mux register");
+    sxm.reset();
+    require(sxm.idle(),"reset retained a live rotate");
+    for (std::size_t t=0; t<drain; ++t) {
+        fabric.begin_cycle(); sxm.evaluate(fabric); fabric.commit_cycle();
+        for (std::size_t sl=0; sl<hw::kTileRows; ++sl)
+            require(!fabric.cell(1,sl,0,StreamId::East(1)).valid,"stale mux output after reset");
+    }
+    auto reject_packet = [](const auto& packet) {
+        try { (void)isa::decode_sxm_packet(packet); }
+        catch (const std::logic_error&) { return; }
+        throw std::runtime_error("unsupported SXM packet accepted");
+    };
+    for (auto header : {8u, 12u, 16u}) {
+        auto packet = shortPacket;
+        packet.front().lanes[0] = header;
+        reject_packet(packet);
+    }
+    auto packet = shortPacket;
+    packet.clear();
+    reject_packet(packet);
+    packet = shortPacket;
+    packet.push_back({});
+    reject_packet(packet);
+    packet = shortPacket;
+    packet.front().lanes[2] = 1;
+    reject_packet(packet);
+    packet = shortPacket;
+    packet.front().lanes[1] |= 1u << isa::kSxmStreamOperandBits;
+    reject_packet(packet);
+    const auto transpose = SxmInstruction::LocalTranspose({16}, {32});
+    const auto native = isa::encode_sxm_packet(transpose);
+    const auto decoded = isa::decode_sxm_packet(native);
+    require(native.size() == 1 && native.front().lanes[0] == 0 && shortPacket.front().lanes[0] == 4
+        && decoded.opcode == transpose.opcode && decoded.src_streams == transpose.src_streams
+        && decoded.dst_streams == transpose.dst_streams, "native SXM stream encoding changed");
     if constexpr (hw::kPhysicalVectorBytes == 64) {
         require(hw::kMemSliceColumns == 52 && hw::kMemSlicesPerGroup == 4
             && hw::kMemGroups == 13 && hw::kSystemStreamRegisterColumns == 16,
             "8-tile target changed the MEM/SR topology");
     }
     std::cout << "geometry_encoding_test passed: tiles=" << hw::kTileRows
-        << " mem_group=" << hw::kMemSlicesPerGroup << " lanes=" << map.size()
-        << " sxm_words=" << Codec::word_count << '\n';
+        << " mem_group=" << hw::kMemSlicesPerGroup << " lanes=" << hw::kPhysicalVectorBytes
+        << " sxm_words=" << native.size() << '\n';
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

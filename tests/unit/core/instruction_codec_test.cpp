@@ -1,4 +1,5 @@
 #include "ftlpu/core/instruction_codec.hpp"
+#include "ftlpu/vxm/program.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -15,44 +16,6 @@ bool same_mem(const ftlpu::MemInstruction& lhs, const ftlpu::MemInstruction& rhs
         && lhs.stream == rhs.stream
         && lhs.map_stream == rhs.map_stream
         && lhs.preserve_stream == rhs.preserve_stream;
-}
-
-bool same_mxm(const ftlpu::MxmControlInstruction& lhs, const ftlpu::MxmControlInstruction& rhs)
-{
-    return lhs.opcode == rhs.opcode
-        && lhs.weight_buffer == rhs.weight_buffer
-        && lhs.weight_stream_base == rhs.weight_stream_base
-        && lhs.stream_base == rhs.stream_base
-        && lhs.activation_stream_base == rhs.activation_stream_base
-        && lhs.weight_column == rhs.weight_column
-        && lhs.weight_load_mode == rhs.weight_load_mode
-        && lhs.weight_input_mode == rhs.weight_input_mode
-        && lhs.weight_inner_column == rhs.weight_inner_column
-        && lhs.accumulator_address == rhs.accumulator_address
-        && lhs.accumulator_row_stride == rhs.accumulator_row_stride
-        && lhs.accumulator_destination == rhs.accumulator_destination
-        && lhs.accumulator_clear == rhs.accumulator_clear
-        && lhs.data_format == rhs.data_format
-        && lhs.accumulator_output_format == rhs.accumulator_output_format
-        && lhs.decode_operation == rhs.decode_operation
-        && lhs.is_mode == rhs.is_mode;
-}
-
-bool same_vxm(const ftlpu::VxmLaneAluInstruction& lhs, const ftlpu::VxmLaneAluInstruction& rhs)
-{
-    return lhs.operation == rhs.operation
-        && lhs.lhs.kind == rhs.lhs.kind
-        && lhs.lhs.immediate == rhs.lhs.immediate
-        && lhs.rhs.kind == rhs.rhs.kind
-        && lhs.rhs.immediate == rhs.rhs.immediate
-        && lhs.precision == rhs.precision
-        && lhs.output_type == rhs.output_type
-        && lhs.output_stream == rhs.output_stream
-        && lhs.accumulator_reset == rhs.accumulator_reset
-        && lhs.accumulator_write == rhs.accumulator_write
-        && lhs.accumulator_emit == rhs.accumulator_emit
-        && lhs.repeat_count == rhs.repeat_count
-        && lhs.local_scalar_write == rhs.local_scalar_write;
 }
 
 bool require(bool condition, const std::string& message)
@@ -115,238 +78,22 @@ bool verify_mem_codec()
         "MEM codec should reject address bits above the modeled row depth");
 }
 
-bool verify_mxm_codec()
-{
-    constexpr auto last = ftlpu::hw::kMxmSupercellsPerPlane - 1;
-    const ftlpu::MxmControlInstruction instructions[] {
-        ftlpu::MxmControlInstruction::IW(1, last,
-            ftlpu::MxmWeightInputMode::Int8DequantBf16, 8),
-        ftlpu::MxmControlInstruction::IWColumn(1, last - 1, 7,
-            ftlpu::MxmWeightInputMode::Int8DequantBf16, 15),
-        ftlpu::MxmControlInstruction::IWDirect16(0, 1, 16),
-        ftlpu::MxmControlInstruction::IWColumnDirect16(0, last, 4, 30),
-        ftlpu::MxmControlInstruction::Compute(
-            1,
-            30,
-            20,
-            ftlpu::hw::kMxmAccumulatorRows - 1,
-            48,
-            ftlpu::MxmAccumulatorDestination::Sram),
-        ftlpu::MxmControlInstruction::Compute(
-            0,
-            4,
-            8,
-            ftlpu::hw::kMxmAccumulatorRows / 2,
-            1,
-            ftlpu::MxmAccumulatorDestination::Stream,
-            ftlpu::MxmDataFormat::BFloat16),
-        ftlpu::MxmControlInstruction::AccumulatorRead(
-            ftlpu::hw::kMxmAccumulatorRows - 1, 16, false),
-        ftlpu::MxmControlInstruction::AccumulatorRead(
-            0,
-            0,
-            true,
-            ftlpu::MxmAccumulatorOutputFormat::BFloat16,
-            ftlpu::MxmAccumulatorDestination::Sram),
-        ftlpu::MxmControlInstruction::IsLoadActivation(
-            1,
-            4,
-            ftlpu::MxmDataFormat::BFloat16,
-            ftlpu::MxmIsMode::Vector),
-        ftlpu::MxmControlInstruction::IsStreamCompute(
-            1,
-            8,
-            ftlpu::MxmDataFormat::BFloat16,
-            ftlpu::hw::kMxmAccumulatorRows / 3,
-            last - 1,
-            ftlpu::MxmAccumulatorDestination::Sram,
-            false,
-            ftlpu::MxmIsMode::Vector),
-        ftlpu::MxmControlInstruction::IsLoadActivation(
-            0,
-            30,
-            ftlpu::MxmDataFormat::BFloat16,
-            ftlpu::MxmIsMode::Block),
-        ftlpu::MxmControlInstruction::IsStreamCompute(
-            0,
-            4,
-            ftlpu::MxmDataFormat::BFloat16,
-            ftlpu::hw::kMxmAccumulatorRows / 4,
-            0,
-            ftlpu::MxmAccumulatorDestination::Stream,
-            true,
-            ftlpu::MxmIsMode::Block),
-    };
-
-    for (const auto& instruction : instructions) {
-        const auto encoded = ftlpu::isa::encode_mxm_instruction(instruction);
-        const auto decoded = ftlpu::isa::decode_mxm_instruction(encoded);
-        if (!require(same_mxm(instruction, decoded), "MXM instruction codec round-trip failed")) {
-            return false;
-        }
-    }
-
-    if (!require(
-            ftlpu::isa::encode_mxm_instruction(
-                ftlpu::MxmControlInstruction::IW(1, last))
-                == (4u | (last << 3)),
-            "MXM base-zero IW encoding changed")) {
-        return false;
-    }
-    if (!require(
-            (ftlpu::isa::encode_mxm_instruction(
-                 ftlpu::MxmControlInstruction::IW(1, last,
-                     ftlpu::MxmWeightInputMode::Int8DequantBf16, 8))
-                >> 10)
-                    == 8,
-            "MXM IW weight stream base was not encoded")) {
-        return false;
-    }
-    const auto direct_iw = ftlpu::isa::encode_mxm_instruction(
-        ftlpu::MxmControlInstruction::IWDirect16(1, last));
-    if (!require(
-            (direct_iw & (std::uint64_t {1} << 9)) != 0,
-            "MXM Direct16 IW input-mode bit was not encoded")) {
-        return false;
-    }
-    const auto dequant = ftlpu::MxmDequantInstruction::Scale(0.125f);
-    const auto encoded_dequant =
-        ftlpu::isa::encode_mxm_dequant_instruction(dequant);
-    const auto decoded_dequant =
-        ftlpu::isa::decode_mxm_dequant_instruction(encoded_dequant);
-    if (!require(
-            decoded_dequant.scale_bf16 == dequant.scale_bf16,
-            "MXM Dequant scale immediate codec round-trip failed")) {
-        return false;
-    }
-    const auto bf16_compute = ftlpu::isa::encode_mxm_instruction(
-        ftlpu::MxmControlInstruction::Compute(
-            0,
-            0,
-            0,
-            0,
-            1,
-            ftlpu::MxmAccumulatorDestination::Stream,
-            ftlpu::MxmDataFormat::BFloat16));
-    if (!require(
-            (bf16_compute & (std::uint64_t {1} << 45)) != 0,
-            "MXM BF16 Compute format bit was not encoded")) {
-        return false;
-    }
-    if (!require(
-            (bf16_compute & (std::uint64_t {1} << 46)) == 0,
-            "MXM Compute must keep reserved bit 46 clear")) {
-        return false;
-    }
-    const auto bf16_output_compute =
-        ftlpu::MxmControlInstruction::Compute(
-            0,
-            0,
-            0,
-            0,
-            1,
-            ftlpu::MxmAccumulatorDestination::Stream,
-            ftlpu::MxmDataFormat::BFloat16,
-            true,
-            ftlpu::MxmAccumulatorOutputFormat::BFloat16);
-    const auto encoded_bf16_output =
-        ftlpu::isa::encode_mxm_instruction(bf16_output_compute);
-    const auto decoded_bf16_output =
-        ftlpu::isa::decode_mxm_instruction(encoded_bf16_output);
-    if (!require(
-            (encoded_bf16_output & (std::uint64_t {1} << 48)) != 0
-                && decoded_bf16_output.accumulator_output_format
-                    == ftlpu::MxmAccumulatorOutputFormat::BFloat16,
-            "MXM accumulator BF16 output codec round-trip failed")) {
-        return false;
-    }
-    const auto retain_compute = ftlpu::isa::encode_mxm_instruction(
-        ftlpu::MxmControlInstruction::Compute(
-            0,
-            0,
-            0,
-            0,
-            1,
-            ftlpu::MxmAccumulatorDestination::Stream,
-            ftlpu::MxmDataFormat::BFloat16,
-            false));
-    if (!require(
-            (retain_compute & (std::uint64_t {1} << 47)) != 0,
-            "MXM Compute retain-accumulator bit was not encoded")) {
-        return false;
-    }
-    const auto vector_read = ftlpu::isa::encode_mxm_instruction(
-        ftlpu::MxmControlInstruction::AccumulatorRead(
-            ftlpu::hw::kMxmAccumulatorRows - 1, 16, false));
-    if (!require(
-            (vector_read & (std::uint64_t {1} << 46)) == 0,
-            "MXM AccumulatorRead must keep reserved bit 46 clear")) {
-        return false;
-    }
-    const auto sram_read = ftlpu::isa::encode_mxm_instruction(
-        ftlpu::MxmControlInstruction::AccumulatorRead(
-            0,
-            0,
-            true,
-            ftlpu::MxmAccumulatorOutputFormat::BFloat16,
-            ftlpu::MxmAccumulatorDestination::Sram));
-    const auto decoded_sram_read =
-        ftlpu::isa::decode_mxm_instruction(sram_read);
-    if (!require(
-            (sram_read & (std::uint64_t {1} << 44)) == 0
-                && (sram_read & (std::uint64_t {1} << 48)) != 0
-                && decoded_sram_read.accumulator_destination
-                    == ftlpu::MxmAccumulatorDestination::Sram
-                && decoded_sram_read.accumulator_output_format
-                    == ftlpu::MxmAccumulatorOutputFormat::BFloat16,
-            "MXM SRAM AccumulatorRead fields were not encoded")) {
-        return false;
-    }
-    return require_throws(
-        [] {
-            ftlpu::isa::encode_mxm_instruction(ftlpu::MxmControlInstruction::IW(32));
-        },
-        "MXM codec should reject weight buffers outside the two-buffer set")
-        && require_throws(
-            [] {
-                auto invalid = ftlpu::MxmControlInstruction::IW(0, 0);
-                invalid.weight_inner_column = 1;
-                ftlpu::isa::encode_mxm_instruction(invalid);
-            },
-            "MXM codec should reject an inner column in full-supercell mode");
-}
-
 bool verify_vxm_codec()
 {
-    static_assert(ftlpu::VxmCompactInstructionCodec::kEncodedBits == 96);
-    for (auto depth : {ftlpu::VxmChainDepth::Two,
-                      ftlpu::VxmChainDepth::Four, ftlpu::VxmChainDepth::Eight}) {
-        auto instruction = ftlpu::VxmLaneAluInstruction{};
-        instruction.operation = ftlpu::VxmAluOpcode::Multiply;
-        instruction.lhs = ftlpu::VxmLaneOperand::Previous();
-        instruction.rhs = ftlpu::VxmLaneOperand::Imm(0.125f);
-        instruction.precision = ftlpu::VxmAluPrecision::Float32;
-        instruction.output_type = ftlpu::VxmCastTarget::BFloat16;
-        instruction.repeat_count = 7;
-        const auto packet = ftlpu::isa::encode_vxm_instruction(1, depth, instruction);
-        const auto decoded = ftlpu::isa::decode_vxm_instruction(1, packet);
-        if (!require(decoded.chain_depth == depth
-                && same_vxm(instruction, decoded.instruction),
-                "VXM chain config did not round trip")) return false;
-    }
-    auto logarithm = ftlpu::VxmLaneAluInstruction{};
-    logarithm.operation = ftlpu::VxmSpecialAluOpcode::Log;
-    const auto packet = ftlpu::isa::encode_vxm_instruction(
-        3, ftlpu::VxmChainDepth::Eight, logarithm);
-    if (!require(same_vxm(logarithm,
-            ftlpu::isa::decode_vxm_instruction(3, packet).instruction),
-            "VXM Log opcode did not round trip")) return false;
-    return require_throws([] {
-        auto invalid = ftlpu::VxmLaneAluInstruction{};
-        invalid.lhs = ftlpu::VxmLaneOperand::Imm(1.0f);
-        invalid.rhs = ftlpu::VxmLaneOperand::Imm(2.0f);
-        ftlpu::isa::encode_vxm_instruction(0, ftlpu::VxmChainDepth::Two, invalid);
-    }, "VXM codec accepted distinct immediates");
+    ftlpu::VxmCommand log;
+    auto& config = log.resident.config;
+    config.global.chain = 1;
+    config.active = {true, true, true, true};
+    config.words[3] = 0x26;
+    const ftlpu::VxmProgram program{{{2, log, false}}};
+    const auto image = ftlpu::encode_vxm_program_image(program);
+    const auto [decoded, rows] = ftlpu::decode_vxm_program_image(image);
+    if (!require(rows == 1 && ftlpu::encode_vxm_program_image(decoded) == image,
+                 "native VXM Log roundtrip failed"))
+        return false;
+    config.words[3] = 0x27;
+    return require_throws([&] { ftlpu::validate_vxm_command(log); },
+                   "VXM codec accepted noncanonical Log");
 }
 
 bool verify_icu_command_codec()
@@ -378,32 +125,19 @@ bool verify_icu_command_codec()
 
 bool verify_sxm_codec()
 {
-    auto src = ftlpu::SxmInstruction::StreamList {};
-    auto dst = ftlpu::SxmInstruction::StreamList {};
-    for (std::size_t stream = 0; stream < 16; ++stream) {
-        src.push_back(ftlpu::SxmStreamId {stream});
-        dst.push_back(ftlpu::SxmStreamId {32 + stream});
+    using namespace ftlpu;
+    for (auto planes : {1u, 2u}) {
+        for (const auto& op : {SxmInstruction::LocalTranspose({0},{32},planes),
+                               SxmInstruction::VectorRotate({32},{4},hw::kTileRows-1,planes)}) {
+            const auto raw = isa::encode_sxm_instruction(op);
+            const auto decoded = isa::decode_sxm_instruction(raw);
+            if (!require(decoded.opcode == op.opcode && decoded.src_streams == op.src_streams
+                    && decoded.dst_streams == op.dst_streams && decoded.shift_distance == op.shift_distance,
+                    "SXM stream codec round-trip failed")) return false;
+        }
     }
-    auto map = ftlpu::SxmInstruction::PermuteMap {};
-    for (std::size_t lane = 0; lane < map.size(); ++lane) {
-        map[lane] = map.size() - lane - 1;
-    }
-    auto instruction =
-        ftlpu::SxmInstruction::Permute(std::move(src), std::move(dst), map);
-    instruction.output_row = 5;
-    instruction.input_row = 3;
-    instruction.output_tile = ftlpu::hw::kTileRows / 2;
-    const auto decoded =
-        ftlpu::isa::decode_sxm_instruction(ftlpu::isa::encode_sxm_instruction(instruction));
-    return require(
-        decoded.opcode == instruction.opcode
-            && decoded.src_streams == instruction.src_streams
-            && decoded.dst_streams == instruction.dst_streams
-            && decoded.permute_map == instruction.permute_map
-            && decoded.output_row == instruction.output_row
-            && decoded.input_row == instruction.input_row
-            && decoded.output_tile == instruction.output_tile,
-        "SXM instruction codec round-trip failed");
+    return require_throws([] { (void)isa::decode_sxm_instruction({{2u, 0u}}); },
+        "SXM codec accepted reserved opcode 2");
 }
 
 } // namespace
@@ -412,9 +146,6 @@ int main()
 try
 {
     if (!verify_mem_codec()) {
-        return 1;
-    }
-    if (!verify_mxm_codec()) {
         return 1;
     }
     if (!verify_vxm_codec()) {

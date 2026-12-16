@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub 有效合并检查"
+  short_description: "检查真实接入和实现唯一性，追踪相邻提交，防止新代码未生效或被后续覆盖回旧版"
+  default_prompt: "请使用 $github-merge-audit 检查指定目标版本是否只保留一套实际接入的实现，并逐次审计最近 5 次主线提交是否将新实现改回旧版，分别报告当前状态与历史回退记录。"

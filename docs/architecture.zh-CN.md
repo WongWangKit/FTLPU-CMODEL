@@ -1,6 +1,6 @@
 # FTLPU-CMODEL 架构说明
 
-本文描述 `4x8_fp16` 分支的当前实现。公开 Groq LPU/TSP 资料只作为架构参考；
+本文以默认的 LPU32 配置为例。公开 Groq LPU/TSP 资料只作为架构参考。
 本文中的字段宽度、时序规则和功能行为均属于本 CModel。
 
 ## 1. 当前配置
@@ -19,16 +19,16 @@
 | Stream-register column | 每侧 16 个（`sreg0..sreg15`） |
 | 每 lane stream | 32 条 eastward + 32 条 westward |
 | Stream-register 位宽 | 1 byte |
-| SRAM 容量 | 每 slice 两个 256 KiB 单口 bank，全芯片 52 MiB |
+| SRAM 容量 | 每 slice 两个 64 KiB 单口 bank，全芯片 13 MiB |
 | MXM | 共 4 个，每侧 2 个 |
-| MXM 阵列 | 32 x 32 FP16/BF16 乘法、FP32 累加 |
+| MXM 阵列 | 32 × 32 BF16 乘法、FP32 累加 |
 | VXM | 中心 1 个 slice，每 lane 16 个 ALU |
 | SXM | 每侧 1 个四-tile slice |
 
 SRAM 几何参数由硬件 target JSON 选择。默认配置中，每个 MEM slice 拥有两个独立的
-`8192 x 32-byte = 256 KiB` 单口 bank。每个 row 横跨 4 个 tile；指令波到达某个
+`2048 x 32-byte = 64 KiB` 单口 bank。每个 row 横跨 4 个 tile；指令波到达某个
 tile 时，该 tile 只访问自己的 8-byte segment。两个 hemisphere 共 104 个同构
-slice，总容量为 `104 x 2 x 256 KiB = 52 MiB`。bank 由 ICU queue 身份选择，
+slice，总容量为 `104 x 2 x 64 KiB = 13 MiB`。bank 由 ICU queue 身份选择，
 MEM 指令携带 bank-local row address。
 
 ## 2. 完整芯片拓扑
@@ -73,8 +73,7 @@ MXM2/MXM3 <-> SXM.W <-> C2C.W <-> MEM.W(52) <-> VXM <-> MEM.E(52) <-> C2C.E <-> 
 
 ## 3. 时钟与控制流
 
-MEM、MXM control 和 SXM Transpose 指令从南侧 tile0 进入，每拍向北推进一个
-tile。workload 必须在每个 tile 对齐数据和控制，测试不能直接操作运行中的某个 tile。
+MXM 输入指令每 3 拍推进一个 Superlane，MEM 读指令用 `delay3` 与之对齐。后端与结果每拍推进一个 Superlane。各 tile 的指令和数据须同拍到达。
 
 一次 `TspSliceSystem::tick()` 完成：
 
@@ -91,202 +90,114 @@ tile。workload 必须在每个 tile 对齐数据和控制，测试不能直接�
 
 ### 组织方式
 
+独立端口 `CModel::mem` 与整机 `TspSliceSystem` 共用 `MemArrayModel::Bank` 的 SRAM、
+指令传播和执行逻辑。接口和示例见 [MEM 端口说明](rtl_alignment.md#mem)。
+
 每个 hemisphere 有 52 个 MEM slice column，每个 slice 有两条独立指令队列，
 分别控制 bank0 和 bank1。相邻四个
 slice 组成一个 group，位于两个 stream-register boundary 之间。全部 52 个 slice
-都是同构 SRAM，不再有专用 accumulator group。
+均使用同构 SRAM。MXM 累加器位于各自的后端。
 
 每个 bank 是单端口：同一 bank 同拍只能执行一次 Read 或 Write；bank0 和 bank1
-可以同拍工作，包括访问相同的 bank-local row 编号。原双端口 `ReadWrite` 指令已移除。
+可以同拍工作，包括访问相同的 bank-local row 编号。
 
 ### 指令
 
 - `Read(address, stream)` 读取 tile-local 8-byte SRAM segment，写入一条 stream；
 - `Write(address, stream)` 消费一条 8-byte stream segment 并写入 SRAM；
-- `Gather`/`Scatter` 已编码，但因为尚未实现 address-stream datapath，执行时会拒绝。
+- `WriteTap` 观察有效输入，保留其继续传播的资格。
+- `DiagonalRead`、`DiagonalWrite` 在对齐行组内逐 SL 循环递增行号。
+- `Gather` 从路由地址 FIFO 取得向量行号。`Scatter` 仅有编码，逐 lane 写入尚未实现。
 
 一条指令波最终经过四个 tile，因此完整指令波以四个错拍的 8-byte segment 搬运
 一个 32-byte 物理向量 row。
 
 ### 地址
 
-参考的公开风格软件地址为：
-
-```text
-[39:27] chip
-[26]    hemisphere
-[25:20] slice
-[19]    bank
-[18:17] 保留
-[16:4]  bank 内 row offset
-[3:0]   软件 byte offset
-```
-
-`MemInstruction::address` 只保存对应软件位 `[16:4]` 的 13-bit bank-local row，
-默认范围为 `0..8191`；queue 选择软件位 `[19]`。测试的初始化/结果 API 另外指定
-bank、tile 和 lane byte。
+`MemInstruction::address` 是 Bank 内的行号，由 `mem.rows_per_bank` 限定。
+默认 LPU32 使用 `0..2047`。队列选择 Bank。
+[原生 MEM 字](mem_instructions.md) 为行号预留 15 位，[Macro 初始地址](icu_macro_scheduler.zh-CN.md) 的位宽由 Bank 深度计算。
 
 ## 5. MXM
 
-每个 `Mxm` 包含：
+`TspSliceSystem` 和 `ftlpu::CModel` 共用 `rtl::MxmCore`，包括五条独立指令流、逐行权重入口、BF16 Supercell 阵列和 FP32 累加后端。详见 [指令编码](mxm_instructions.md) 和 [时序约定](mxm_scheduling_contract.md)。
 
-- `4 x 4` supercell 阵列；
-- 每个 supercell 一个 `8 x 8` 原始 16-bit weight block；
-- 每个 supercell 两个对等 weight buffer；
-- 从南向北传播的 control slice；
-- activation flow 和 FP32 output state。
-
-### 权重装载
-
-`IW(buffer, column)` 把一个显式 supercell-column block 写入指定 buffer。
-两位 `column` 字段选择 `0..3`，装载顺序不会隐式改变最终 layout。不存在 `LW`。
-
-默认一个 IW pulse 消费 8 条 INT8 east stream：
-
-```text
-每个 lane 8 个 INT8 值 x 每值 1 条 byte stream = 8 条 stream
-```
-
-每个 MXM 新增一条独立 Dequant 指令队列，由该队列提供 BF16 scale immediate。
-Dequant 与对应 IW 同拍发射并从南到北同步传播；每个 tile 在写 weight buffer 前执行
-`BF16(INT8 * BF16(scale))`。Dequant pulse 缺失或与 IW 错拍都会报执行错误。
-
-本地 MXM0 保留 `E0..E15`，MXM1 保留 `E16..E31`；默认 INT8 load 使用各自半区的前
-8 条 stream。连续四个 IW pulse 填满一个 32-column weight tile。`IWColumn` 默认只
-消费 1 条 INT8 stream；Direct16 兼容模式消费 2 条 stream。向空闲 buffer 执行 IW
-时，另一个 buffer 仍可支持在途 Compute。
-
-W8 权重可以采用按输出列的对称 scale：
-
-```text
-scale[n] = max_k(abs(W[k,n])) / 127
-```
-
-严格按输出列缩放时使用 8 组 `IWColumn`/Dequant；一次完整 `8 x 8` IW 会把一个
-scale immediate 广播到本拍装入的 8 列。`IWDirect16` 和 `IWColumnDirect16` 保留
-直接写入 FP16/BF16 原始位的兼容路径。
-
-### Compute
-
-`Compute(buffer, activation_stream_base, output_stream_base, ..., data_format)`
-是一拍 control pulse。buffer、stream base 和 FP16/BF16 格式会随 activation 波传播。
-每个 tile 从 2 条 byte stream 消费一个 `1 x 8` activation；一拍产生一行
-`1 x 32` 结果，每个 supercell 执行 64 次 MAC。连续 pulse 注入连续输出行，
-Stream destination 通过四条 west byte stream 输出一行 FP32。
-
-activation 向东穿过四个 supercell column，partial sum 向北传播并按 FP32 累加。
-不存在独立 MXM output 指令，也不存在软件输出队列。
-
-全部 MXM runtime state 由整系统持有；整系统测试不使用独立 GEMM engine 或 runtime
-helper。
+以本行入口采样为 L1，INT8、FP4、FP8 经反量化在 L5 写入首列，原始 BF16 从 E6/E7 直装在 L3 写入。两条路径共用写口。Load 指令选择 Matrix 或 Column 以及目标权重 Buffer。
 
 ## 6. VXM
 
-当前 VXM 移植自 develop 的 `803bc8f`。每 lane 有 16 个物理 ALU，组成两条镜像
-八级数据通路。8 条 ICU queue 配置逻辑 C0..C7；Ci 与 C(i+8) 共享三项 FIFO、
-一拍 decoder、Next/Current Config Register 和 repeat counter，但数据与流水状态独立。
-每个 superlane 的所有 lane 接收相同配置。
+端口入口 `CModel::vxm` 和整机入口 `VxmSlice` 共用 `rtl::VxmTile` 和 `rtl::VxmAlu`。
+每个 Superlane 配一套 Tile 和驻留控制器。Q0 至 Q7 同时配置 C0 至 C7 和镜像 C8 至 C15。
+两侧各自保存数据、累加器和输出状态。
 
-硬件支持 2/4/8 级链，Previous、Original、Auxiliary、Accumulator、Feedback、
-immediate 及固定 FP16/BF16 stream group 是实际硬件 operand selector。ALU 列间
-不再插入独立调度的普通 SR。输入 bundle 在所需 group 就绪后发射；输入 group mux
-选择来源 hemisphere，output block mux 选择目标 hemisphere，未消费的外部 stream
-通过一拍 passive bridge 穿过 VXM。
-
-96-bit compact config 包含 operation、operand selector、precision、cast、
-accumulator flags、chain depth、repeat count 和一个 FP32 immediate；逻辑 stage
-由队列确定，不含显式源/结果 SR 号。RUN_2D 保留两个相对 launch 循环，不把 config
-内部 repeat 展开成逐拍 FU 指令。
+算术程序使用 `VxmProgram`。每个 run 指定起拍、驻留配置、立即数和可选的逐 token 重复。
+支持 2、4、8 级链。链头所在 block b 从 4b 和 4b+2 起始的两对 SR 读取左右操作数。
+链尾所在 block b 从 2b 起始的一对 SR 写出。FP16 和 BF16 各一拍，FP32 在同一对 SR
+上分低、高两拍传输。未消费的外部流通过被动桥转发。
 
 支持 Bypass、Add、Subtract、Multiply、Negate、Max、Exp、Reciprocal、Rsqrt、Log。
-特殊操作采用可配置 LUT；Log 位于 reciprocal/rsqrt 能力级。FMA/FMS 仍不支持。
-RMSNorm、Softmax、SwiGLU 与量化由指令图实现。
-
-本结构要求 `vxm.alus = 16`。原显式 SR VALU 实现在 `valu` 分支的 `bc84188` 保留。
-两种 config 虽同为 96-bit，字段和执行语义不同；原 Software 生成的显式 SR 二进制
-不能作为链指令运行，必须重新 lowering 到当前 ISA。
+四种特殊函数均使用 64 行 LUT。算术镜像使用 `ProgramStorage::NativeVxm` 和 NVX1。
+发射时序见[原生 VXM 接口](native_vxm_system.zh-CN.md)。
+控制队列保留同步和 Top-K。
 
 ## 7. SXM
 
-系统包含两个独立 SXM，每个 hemisphere 一个。SXM 只转换 east stream；west stream
-只经过对称寄存器 hop。
+系统的每个 hemisphere 有一个独立的 SXM 和 T、P 两条 ICU 队列。通过 `sxm.transpose_architecture` 选择 `mem-buffered` 或 `fifo`。
+两者都允许从两个方向的 SR 取数，8 位和 16 位元素分别使用一条和两条相邻的字节流。
 
-每个 SXM 有四个 tile row。Transpose 指令每拍从南向北推进一个 tile，使每个 tile
-捕获与自身匹配的对角波前。FP16 low/high byte 作为两个 plane，tile-local Transpose
-完成一个 `8 x 8` block 的行列交换。Transpose 和 Permute 只有一种物理宽度：
-16 条 byte stream 输入、16 条 byte stream 输出，一拍携带全部 8 行 FP16 数据；
-不再支持原来的 2-stream 串行模式。
+- T 队列的 `LocalTranspose` 可直接接 MXM 直出。每个 SL 只有一份 L×L 移位寄存器阵列。
+  数据从底边向上或从右边向左逐拍移位，装入下一块时沿同一方向移出上一块。
+  LPU32 每 8 拍可启动一块，首列在 8 拍后输出。
+- P 队列的 `VectorRotate` 每拍可发射一次。分级 2 选 1 MUX 在 SL 之间循环移动整段数据，
+  保持段内 lane 顺序。LPU32 默认输入对齐 3 拍，交换 2 拍，SL0 在发射后第 5 拍输出。
 
-Transpose 输出先打一拍，再由 Permute 消费。Permute 在 4 个 superlane、32 个 lane
-之间重排完整 block。当前实现使用一个 transpose buffer；相同 destination 的 block
-可按 `II=4` 流水。
-
-每个 hemisphere 有两条 SXM ICU queue：Transpose 和 Permute 各一条。没有 SXM
-指令时，east stream 以普通一拍 link 从 `sreg14` pass 到 `sreg15`。
+`mem-buffered` 将中间数据保存在 MEM。编译器安排普通写入、对角线读、旋转和对角线写。
+`fifo` 允许 T 队列发出 `FifoTranspose`，使用连续两条字节 SR、逐 SL 延迟和交换网络完成整矩阵转置。
+在 LPU32 上，32×32 矩阵的首段延迟和发射间隔均为 32 拍。
+不同 SL 数量的延迟计算和存储规模见 [SXM 时序约定](sxm_scheduling_contract.md)。
 
 ## 8. ICU 与 ISA
 
-ICU 共拥有 134 条独立 queue：
+参考配置的队列分组如下。
 
 | Queue 类别 | 数量 |
 | --- | ---: |
-| MEM | 104 |
-| MXM load | 4 |
-| MXM Dequant | 4 |
-| MXM compute | 4 |
-| VXM 紧凑控制 | 8 |
+| MEM | 208 |
+| MXM 程序 | 4 个单元，每个有 Compute、Load、Parameter、Dequant、Backend 五条指令流 |
+| VXM | 1 条驻留程序队列和 8 条控制队列，Top-K 使用队列 0 |
 | SXM Transpose/Permute | 4 |
 | C2C TX/RX/DMA | 6 |
 
-已实现的 queue command：
+`NOP N` 使本地队列等待 N 拍。宿主将 MEM、SXM 和 VXM 控制队列的 `Repeat n,d` 展开成
+间隔 d 拍的 n 条副本及所需的 NOP。MEM 可指定有符号行步长。二维排程见 [Repeat2D](icu_repeat_2d.zh-CN.md)。
 
-- `NOP N`：该 queue 延迟 N 拍；
-- `Repeat n,d`：以间隔 d 重复上一条指令 n 次；
-- MEM Repeat 可附带 signed address stride。
-
-`Sync`、`Notify`、`Ifetch` 和低功耗配置尚未实现。
+同步、通知和事件等待见[队列控制](queue_control_shared_pool.zh-CN.md)。
 
 当前紧凑 codec 覆盖：
 
-- 32-bit MEM 指令；
-- 32-bit MXM control 指令；
-- 16-bit MXM Dequant BF16 scale immediate；
-- 96-bit VXM 紧凑指令（64-bit control + 32-bit immediate）；
-- 32-bit ICU NOP/Repeat command。
+- MEM 原生队列的 96 位字中包含 32 位 [MEM 指令](mem_instructions.md)。
+- 以 32 位字存储的 [NMX2 程序](fu_instruction_frontends.zh-CN.md)
+- VXM 算术程序使用 32 位 NVX1 存储字，Top-K 与同步控制使用 96 位 ICU 队列。
 
-SXM 指令使用固定的 13 x 32-bit packet 编码，包含 header、16 个输入/输出
-stream selector、tile 内 lane map 和完整跨 tile permute map。字段范围和保留位由
-`tests/unit/core/instruction_codec_test.cpp` 验证。
+`LocalTranspose`、`FifoTranspose` 和 `VectorRotate` 各占一个 96 位 native i-MEM 字。
+源、目的 SR 和字节平面数由指令给出，P 另含 shift。见
+[`native_packet.hpp`](../include/ftlpu/sxm/native_packet.hpp)。
 
 ## 9. 调度模式
 
 ### W8A16 权重与 Activation 共存
 
-原始 INT8 权重从 MEM 沿 east stream 直接进入 MXM 本地反量化模块；scale 由独立
-Dequant queue 提供，默认权重装载路径不再使用 VXM。
-
-| 活跃操作 | INT8 IW stream | 空闲半区 |
-| --- | --- | --- |
-| 装载本地 MXM0 | `E0..E7` | `E16..E31` |
-| 装载本地 MXM1 | `E16..E23` | `E0..E15` |
-| 没有 IW | 无 | 通常为 `E0..E1` |
-
-两个本地 MXM 可以同拍装载，总计使用 16 条 east stream。activation 可以使用未占用
-范围，但仍需遵守 stream collision 规则。Direct16 兼容 load 仍会占满一个 16-stream
-半区。
+INT8 量化权重默认从 E0 输入，参数按需读取 E1 至 E5。激活值可选用独立的相邻两条字节流，例如 E8/E9。编译器须按各自采样沿安排 MEM 读取。
 
 ### 权重乒乓
 
-projection reduction 中，Compute 使用 buffer `k mod 2`，MEM、Dequant 和 IW 同时把
+projection reduction 中，Compute 使用 buffer `k mod 2`，MEM、Dequant 和 Load 同时把
 reduction `k+1` 准备到另一个 buffer。SRAM slice、stream ID、MXM Dequant queue 和
 load queue 都是显式调度资源。
 
 ### Accumulator 生命周期
 
-每个 MXM 内置一个 `(block_count * 32) x 32 FP32` accumulator SRAM，
-行宽 128 byte。共享硬件 JSON 中的 `mxm.accum_contexts` 默认配置为 256 个完整
-32x32 部分和 block（共 1 MiB）。Compute 每次写一个 8 列 segment；只有最终
-结果输出并清零后，地址才可复用。
+RTL LPU32 的每个结果组有 1024 个逻辑地址。地址 `a` 对应 Bank `a % 2`、行 `a / 2`。以 Backend 发射为 L，AccStore 在 L+1 读、L+3 采样新部分和、L+6 写回原地址。AccOut 输出结果，不修改 SRAM。
 
 ### 单端口 MEM
 
@@ -297,65 +208,22 @@ load queue 都是显式调度资源。
 
 ### W8A16 Projection
 
-`w8a16_projection_test` 计算：
-
-```text
-A[128,576] fp16 x W[576,1536] int8 -> C[128,1536] fp32
-```
-
-权重采用按输出列的 W8 对称 scale。VXM 反量化权重，MXM0/1 计算相邻 output block，
-两个 MXM 本地 accumulator 累加 18 个 K tile。全部 196,608 个输出与考虑 FP16
-舍入的 scalar golden model 比较。
+原生投影回归覆盖 INT8 权重、BF16 scale 和激活、FP32 累加，见[算子验证范围](native_compatibility.zh-CN.md)。
 
 ### RMSNorm
 
-`rmsnorm_test` 完全通过 MEM 和 VXM 计算 `[32,32]` FP16 RMSNorm。ALU0 每拍对一个
-hidden column 求平方，ALU1 通过 feedback 在 32 个物理 lane 中并行累加
-`sum(x^2)`。随后 VXM 计算 inverse RMS 并将其保留在 ALU 中。MEM 让每个 `x`
-vector 比对应的 `gamma` 早一拍到达，两个 multiply ALU 可以直接消费，不再需要
-Pass stage。该测试不使用 MXM 或 MEM accumulator。
+`kernel.native.rmsnorm` 通过原生 VXM 完成平方、累加、求均值、加 epsilon、Rsqrt 和逐特征缩放。
 
-### SmolLM2 Attention
+### Attention
 
-`smollm2_attention_test` 验证一个物理 attention tile：
-
-```text
-MEM Q/K -> VXM 两 pass Q/K RoPE -> MEM/MXM QK score
--> scaled 三-pass softmax -> SXM probability transpose -> MXM P x V
-```
-
-该 tile 包含 8 个 token、4 个 head，head dimension 为 8。ICU MEM 指令把
-half-split RoPE 的配对元素和 BF16 cosine/sine 表送入 VXM；四路乘法先生成两个
-带符号乘积，再经 MEM/VXM 第二个 pass 相加并写回旋转后的 Q/K。测试会先逐 bit
-检查 Q/K RoPE 中间结果，再检查 QK、softmax 和 P x V，并使用 SmolLM2 的
-`rope_theta=100000`。layer harness 还会把绝对 token position base 传给每个物理
-tile：prefill 分块使用位置 `0..127`，decode 的最后 8-token 窗口使用位置
-`121..128`，因此 RoPE 不会在 tile 边界重新从零开始。
-
-各 phase 时序、MXM 利用率和后续 overlap 机会见
-[attention_pipeline_optimization.md](attention_pipeline_optimization.md)。
+`kernel.native.attention` 和 `kernel.native.decode_attention` 使用原生投影、VXM Softmax 和外部提供的量化 K/V。
 
 ### Decoder Layer Decode
 
-`decoder_layer_decode_test` 从已经物化的 128-token K/V cache 开始，让 token 128
-完整经过一个 tile-scale decoder layer：
+`kernel.native.layer` 依次执行 RMSNorm、Q 投影、Attention、输出投影、残差、RMSNorm、FFN 和残差。
+该测试直接使用外部 K/V，未包含 RoPE 和缓存更新。
 
-```text
-RMSNorm -> Q/K/V -> RoPE -> append K/V
-        -> QK -> softmax -> P x V -> O -> residual
-        -> RMSNorm -> Gate/Up -> SwiGLU -> Down -> residual
-```
-
-测试采用 hidden/head dimension 32、intermediate dimension 64，使每条矩阵边界
-恰好对应一个 MXM tile。所有 GEMV、QK 和 P x V 都通过系统 MEM/MXM 路径发射。
-Decode Q 使用两条 stream 的 `IWColumn` 写入一个 weight column，随后把 cache 中
-的 129 条 K 连续送入 MXM。非线性组合遵循 RMSNorm、VXM、attention 和 SwiGLU
-独立测试已经验证的 FP16 边界。扩展到 SmolLM2 的 576/1536/9-head 配置时，只需
-把相同 tile 映射平铺到四个 MXM。
-
-MXM 统一为 WS-vector、WS-block、IS-vector、IS-block，移除 Linear1x16。
-原 native4 对应 IS-block；IS-vector 使用相同的逐列并行归约，但每列每拍只输入一个权重向量。
-IS 活动列数通过 `mxm.is_columns` 配置。详见 [MXM 模式](mxm_modes.md)。
+当前模型规模和验证范围见[原生算子与模型回归](native_compatibility.zh-CN.md)。
 
 ### 多 executable 边界
 
@@ -367,34 +235,9 @@ cycle-0 边界。它会 reset ICU queue、MEM 指令与 stream 状态、MXM data
 
 ## 11. 日志与调度图
 
-长回归默认关闭日志，因为逐拍 stream dump 会主导运行时间。
-`TspSliceSystem::LogSinks` 可分别记录 ICU、MEM、MXM、VXM、SXM 和 system。
+`TspSliceSystem::LogSinks` 可开启按模块的逐拍记录。示例排程覆盖 [MEM 对角读写](figures/sxm-lpu32-mem-buffered.svg) 和 [FIFO 转置](figures/sxm-lpu32-fifo.svg)。
 
-调度 CSV 使用以下环境变量：
+## 12. 验证边界
 
-- `FTLPU_SCHEDULE_TRACE=<path>`
-- `FTLPU_SCHEDULE_TRACE_ONLY=1`
-- `FTLPU_SCHEDULE_REPORT=1`
-
-详细图由 `scripts/render_schedule_trace.py` 和
-`scripts/render_swiglu_schedule_trace.py` 生成。Accumulator 颜色为：
-
-- 紫色：partial sum 保留在 MXM accumulator；
-- 红色：最终结果送流并清零 slot。
-
-## 12. 已知限制
-
-- 模型不与私有 Groq 硬件或 ISA bit-accurate；
-- Gather/Scatter 尚无 address-stream 执行 datapath；
-- 离线 schedule 仍在 integration test 内构造，没有独立编译器或可复用 program
-  文件格式；
-- 资源分配仍使用 workload-specific SRAM slice 和 stream ID，没有通用 allocator；
-- 模拟器每拍仍扫描较多 inactive state，长 workload 运行较慢。
-
-## 13. 后续工程方向
-
-1. 提取可复用的 offline program 和 resource-calendar scheduler；
-2. 增加 SRAM/stream 生命周期分配与冲突诊断；
-3. 基于现有 ISA codec 增加 program serialization；
-4. 用 data-ready event 替代全局 phase barrier，继续流水 attention；
-5. 对 queue NOP span 和整系统 idle interval 增加 fast-forward。
+原生算子由宿主负责分块、布局和相邻算子的输入准备。测试张量规模见[算子与联合回归](native_compatibility.zh-CN.md)。
+程序镜像、SRAM 容量和队列边界由[整机执行路径](fu_instruction_frontends.zh-CN.md)及机型 JSON 定义。RTL 对拍需独立运行。

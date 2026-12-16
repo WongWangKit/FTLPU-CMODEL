@@ -1,6 +1,6 @@
 # 公共分页屏障 CModel 协议
 
-新程序使用[按队列执行的伪控制协议](queue_control_v39.zh-CN.md)。下文继续描述 v37/v38 全局 BARR，旧文件不重新解释为 QCTL。
+全局 BARR 与[按队列执行的 QCTL](queue_control_shared_pool.zh-CN.md) 分别控制全片暂停与局部等待。
 
 更新日期：2026-10-27。当前目标 `icu.common_transport_overlap_version=1` 支持
 DDR→C2C→MEM→SRAM 与计算重叠；v37/未启用重叠程序仍保留串行语义。
@@ -52,11 +52,11 @@ Native PC、NOP/循环计数及 Macro 坐标和地址保持。已发出的 i-MEM
 accumulator/weight/activation 和未待输出的 SXM transpose 存储可保持。存在
 在途数据时直接失败，必须由最终链接器在 C 之前安排有成本的排空窗口；不会先
 冻结再等 C 之后的指令排空。启用重叠后，使用明确来源区分计算和搬运，C 当拍
-合法的 transport 可以仍在 MEM/SR 内，继续进入 HOLD；旧串行程序仍检查全片排空。
+合法的 transport 可以仍在 MEM/SR 内，继续进入 HOLD；串行程序仍检查全片排空。
 
 重叠运行时分别使用 `common_compute_resources_drained()` 与
 `common_transport_resources_drained()`，不把无关计算 idle 当作页面提交条件。
-旧串行路径保留 `common_barrier_resources_drained()`。一条 MEM 在物理周期 P 发射，其最后 tile 在
+串行路径保留 `common_barrier_resources_drained()`。一条 MEM 在物理周期 P 发射，其最后 tile 在
 P+tile_rows-1 提交，最早在下一 dispatch 边沿恢复。存在额外 SR 路径或其他
 搬运时必须检查实际排空状态，不能仅凭该最小延迟推断安全。
 

@@ -1,0 +1,11 @@
+start,end,resource,detail
+16,17,MEM.E.Read,slice=9/10 rows=0 E1/E2 delay3
+18,50,MEM.E.Read,slice=8 E0 INT8 delay3
+28,29,MXM.E0.Parameter,BF16 scale buffer=0
+32,33,MXM.E0.Load,Matrix buffer=0
+32,64,MXM.E0.Dequant,INT8 parameter_buffer=0
+66,98,MEM.E.Read,slice=0/1 E0/E1 activation delay3
+80,112,MXM.E0.Compute,BF16 identity projection
+103,135,MXM.E0.Backend,DirectOut BF16 W16/W17
+110,111,SXM.E.FifoTranspose,W16/W17 to W2/W3 first output at 142
+156,188,MEM.E.Write,slice=0/1 result=72 W2/W3

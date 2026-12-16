@@ -20,13 +20,20 @@ void require(bool condition, const char* message)
 int main()
 try {
     using namespace ftlpu;
-    using Queue = DistributedIcuQueue<MemInstruction, 128, 32, 8>;
+    using Queue = DistributedIcuQueue<MemInstruction, 96, 32, 8>;
+    auto prime = [](auto& q) {
+        for (unsigned n = 0; !q.raw_macro_ready(); ++n) {
+            require(n < 1024, "MEM macro priming stalled");
+            q.prefetch_raw_macro();
+        }
+    };
     Queue queue;
     queue.push_macro(IcuMacroSchedule {
         3, 3, 2, 1, 2, 8, 16,
         IcuInductionTarget::MemAddress,
     }, MemInstruction::Read(100, 0));
 
+    prime(queue);
     std::vector<std::pair<std::size_t, std::size_t>> issues;
     for (std::size_t cycle = 0; cycle < 16; ++cycle) {
         if (const auto instruction = queue.tick())
@@ -38,39 +45,30 @@ try {
         "ICU macro emitted incorrect cycles or addresses");
     require(queue.done(), "ICU macro queue did not complete");
 
-    Queue sequential;
-    sequential.push_macro({3,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(100,0));
-    sequential.push_macro({12,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(200,1));
+    Queue interleaved;
+    interleaved.push_macro(IcuMacroSchedule {
+        3, 3, 4, 1, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(100, 0));
+    interleaved.push_macro(IcuMacroSchedule {
+        4, 3, 4, 1, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(200, 1));
+    prime(interleaved);
     issues.clear();
-    for(std::size_t cycle=0;cycle<=20;++cycle)
-        if(auto instruction=sequential.tick())issues.emplace_back(cycle,instruction->address);
-    require(issues==std::vector<std::pair<std::size_t,std::size_t>>{
-        {3,100},{7,101},{11,102},{12,200},{16,201},{20,202}},"sequential Macro boundary changed");
-    require(sequential.done(),"sequential queue failed to drain");
-    for(std::size_t next : {3u,4u,11u}) {
-        bool rejected=false;
-        try {
-            Queue invalid;
-            invalid.push_macro({3,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(100,0));
-            invalid.push_macro({next,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(200,1));
-            for(std::size_t cycle=0;cycle<30;++cycle)invalid.tick();
-        }catch(const StaticScheduleError&){rejected=true;}
-        require(rejected,"different Macros interleaved on one ICU queue");
+    for (std::size_t cycle = 0; cycle < 13; ++cycle) {
+        if (const auto instruction = interleaved.tick())
+            issues.emplace_back(cycle, instruction->address);
     }
+    require(issues == std::vector<std::pair<std::size_t, std::size_t>> {
+        {3, 100}, {4, 200}, {7, 101},
+        {8, 201}, {11, 102}, {12, 202}},
+        "ICU did not interleave independent macro descriptors");
+    require(interleaved.done(), "interleaved macro queue did not complete");
+    require(interleaved.peak_active_macros() == 2,
+        "interleaved macro peak-context count is incorrect");
 
-    // Context depth follows the selected CModel product profile;
-    // DEV RTL defaults do not select this merge-stage capacity.
-    static_assert(InstructionControlUnit::MxmIcu::macro_context_depth == hw::kIcuMxmMacroContextDepth);
-    static_assert(
-        InstructionControlUnit::MxmIcu::macro_issue_compare_width == hw::kIcuMxmMacroContextDepth);
-    static_assert(
-        InstructionControlUnit::MxmIcu::macro_issue_cycle_bits == 32);
-    static_assert(
-        InstructionControlUnit::MxmIcu::macro_context_bits == 256);
-    static_assert(
-        InstructionControlUnit::MxmIcu::macro_context_words == 8);
     static_assert(hw::kIcuMemMacroContextBits == 256);
-    static_assert(hw::kIcuMxmMacroContextBits == 256);
 
     using MemContextCodec = IcuActiveMacroContextCodec256<MemInstruction>;
     const IcuMacroSchedule wideCountSchedule {
@@ -112,20 +110,6 @@ try {
     require(maximumCountContext.inner_count == 65536,
         "Active Context did not preserve the maximum 16-bit count");
 
-    using MxmContextCodec =
-        IcuActiveMacroContextCodec256<MxmControlInstruction>;
-    const auto mxmPacked = MxmContextCodec::pack_initial(
-        IcuMacroSchedule {5, 3, 2, 1, 2, 10, -2,
-            IcuInductionTarget::MxmAccumulatorAddress},
-        MxmControlInstruction::Compute(0, 0, 0, hw::kMxmAccumulatorRows / 2));
-    const auto mxmState = MxmContextCodec::unpack(mxmPacked);
-    require(mxmState.induction_target
-                == IcuInductionTarget::MxmAccumulatorAddress
-            && mxmState.inner_operand_step == 1
-            && mxmState.row_transition_step == -4
-            && mxmState.final_issue_cycle == 19,
-        "MXM Active Context lost its target or signed operand steps");
-
     bool countWidthEnforced = false;
     try {
         static_cast<void>(MemContextCodec::pack_initial(
@@ -159,20 +143,88 @@ try {
             1, 1, 0, 1, 1, 0,
             IcuInductionTarget::MemAddress,
         }, MemInstruction::Read(0, 0));
-    } catch (const std::overflow_error&) {
+    } catch (const StaticScheduleError&) {
         cycleWidthEnforced = true;
     }
     require(cycleWidthEnforced,
         "Macro scheduler accepted a cycle outside its 32-bit compare key");
 
-    // A one-slot frontend can retire and refill sequential Macro contexts.
-    using OneContextQueue = DistributedIcuQueue<MemInstruction,128,32,8,1,1>;
-    OneContextQueue one;
-    one.push_macro({3,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(100,0));
-    one.push_macro({20,3,4,1,1,1,0,IcuInductionTarget::MemAddress},MemInstruction::Read(200,0));
-    std::size_t count=0;
-    for(std::size_t cycle=0;cycle<32;++cycle)if(one.tick())++count;
-    require(count==6 && one.done() && one.peak_active_macros()==1,"single-slot Macro refill failed");
+    using Flat40Queue =
+        DistributedIcuQueue<MemInstruction, 96, 256, 64, 1, 40>;
+    Flat40Queue flat40;
+    // Leave time for each extended descriptor to cross the bitstream
+    // decoder while all forty contexts still hold their second issue.
+    constexpr std::size_t first = 32, spacing = 16;
+    for (std::size_t context = 0; context < 41; ++context) {
+        flat40.push_macro(IcuMacroSchedule {
+            first + context * spacing, 2, 1000, 1, 1, 1, 0,
+            IcuInductionTarget::MemAddress,
+        }, MemInstruction::Read(500 + context, 0));
+    }
+    prime(flat40);
+    for (std::size_t cycle = 0; cycle <= first + 39 * spacing; ++cycle)
+        static_cast<void>(flat40.tick());
+    require(flat40.peak_active_macros() == 40,
+        "flat Macro scheduler did not populate all 40 physical entries");
+    bool flat40Overflow = false;
+    try {
+        while (flat40.cycle() <= first + 40 * spacing)
+            static_cast<void>(flat40.tick());
+    } catch (const StaticScheduleError&) {
+        flat40Overflow = true;
+    }
+    require(flat40Overflow,
+        "flat Macro scheduler accepted a 41st live context");
+
+    Queue collision;
+    collision.push_macro(IcuMacroSchedule {
+        3, 1, 1, 0, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(300, 0));
+    collision.push_macro(IcuMacroSchedule {
+        3, 1, 1, 0, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(400, 0));
+    bool collisionDetected = false;
+    try {
+        prime(collision);
+        for (std::size_t cycle = 0; cycle <= 3; ++cycle)
+            static_cast<void>(collision.tick());
+    } catch (const StaticScheduleError&) {
+        collisionDetected = true;
+    }
+    require(collisionDetected,
+        "flat Macro scheduler did not reject a multi-match cycle");
+    bool lateDetected = false;
+    try {
+        static_cast<void>(collision.tick());
+    } catch (const StaticScheduleError&) {
+        lateDetected = true;
+    }
+    require(lateDetected,
+        "flat Macro scheduler dynamically delayed a missed issue cycle");
+
+    using OneContextQueue =
+        DistributedIcuQueue<MemInstruction, 96, 32, 8, 1, 1>;
+    OneContextQueue constrained;
+    constrained.push_macro(IcuMacroSchedule {
+        3, 3, 4, 1, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(100, 0));
+    constrained.push_macro(IcuMacroSchedule {
+        4, 3, 4, 1, 1, 1, 0,
+        IcuInductionTarget::MemAddress,
+    }, MemInstruction::Read(200, 1));
+    bool contextOverflow = false;
+    try {
+        prime(constrained);
+        for (std::size_t cycle = 0; cycle < 6; ++cycle)
+            (void)constrained.tick();
+    } catch (const StaticScheduleError&) {
+        contextOverflow = true;
+    }
+    require(contextOverflow,
+        "finite ICU Macro context capacity was not enforced");
 
     std::cout << "icu_macro_schedule_test passed\n";
     return 0;

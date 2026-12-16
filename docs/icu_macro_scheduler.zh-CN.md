@@ -1,73 +1,25 @@
-# ICU Macro ISA（当前实现）
+# ICU Macro 调度与预取
 
-更新：2026-11-13。本文描述当前编译器与 CModel 的正式执行路径。
+MEM 使用 96 位 i-MEM。宿主通过 `enqueue_mem_macro`、[多维排程](icu_mem_stream_nd.zh-CN.md) 或
+[单队列多操作排程](icu_mem_slice_program.zh-CN.md) 生成描述符。
+`encode_mem_macro_image` 将描述符写成 Macro v1 位流，低位在前，字段可以跨字。
+程序装载器可从 DDR 装载该格式，或由宿主调用 `write_mem_raw_macro_imem` 和 `configure_mem_raw_macro_imem`。
+`fifo` 机型的 SXM T 队列也支持 Macro v1，T 指令使用固定的流操作数。P 队列使用 native 字。
 
-## 指令与队列
+## 物理前端
 
-| ICU 队列 | 当前编码 | 物理 iMEM word | LPU32 Macro context |
-| --- | --- | --- | --- |
-| MEM，每 slice / bank 独立 | packed Macro + 同步/传输控制 | 96 bit | 256 bit |
-| MXM Load / Compute / Dequant，彼此独立 | packed Macro | 128 bit | 256 bit |
-| SXM Transpose | packed Macro | 96 bit | 256 bit |
-| SXM Permute，与 Transpose 独立 | packed Macro | 96 bit | 384 bit |
-| VXM C0…C7 | 顺序 CONFIG，一字一条 | 96 bit | 不使用 Macro context |
-| C2C 与 common barrier | 原有传输/同步控制 | 96 bit | 不使用计算 Macro |
+[译码器](../include/ftlpu/icu/macro_bitstream_decoder.hpp) 读取控制字、差分字典、首条绝对状态、重复段和指令模板。
+MEM 初始行地址位宽为 `bit_width(rows_per_bank - 1)`。例如 2048 行占 11 位，8192 行占 13 位。
+SXM T 不携带地址递增字段。译码结果进入有容量限制的 DDB。
+`prime_raw_macro_frontends()` 同步预填充 MEM 和已启用的 T 队列，预取期间程序时钟保持。
 
-已移除独立的 Repeat2D、MEM/MXM 2D/3D 短包及长包、MEM WRITE_READ_2D、
-STREAM_ND、MEM slice program、SXM tile program 和 SXM/VXM RUN_2D/RUN_3D。
-旧产物需要重新编译；没有运行时将这些旧包转换为 Macro 的兼容执行器。
-底层测试使用的单次 FU / Repeat1D helper 不代表编译器计算队列的另一种部署格式。
-MEM_READ_SYNC、MEM_WRITE_SYNC、SYNC 等传输/同步语义保留。
+每个 [active context](../include/ftlpu/icu/active_macro_context.hpp) 占 256 位，记录原生操作、循环、时间和地址状态。
+[队列](../include/ftlpu/icu/distributed_queue.hpp) 比较所有有效槽的下一发射时刻。一个队列每拍最多发射一条。
+同拍多个命中、错过发射周期及无法按期分配上下文都会抛出 `StaticScheduleError`。
+`macro_queue_frontend_statistics()` 返回实际装入的 MEM 和 SXM T 队列统计。
 
-## 编译与压缩
+## 整机接口
 
-C++ Schedule 中的多维仿射域是编译器的数学表示，不是硬件 2D/3D ISA。
-`MacroCommandMaterializer` 直接从这些域产生 `ftlpu.command.macro`：合并可展平轴，
-按时间顺序划分剩余轴，解析 blocked 地址、weight-buffer 切换和末次 accumulator 行为。
-无需先展开全部 FU 指令再反向压缩。MEM 读写对成为显式读 Macro 和写 Macro。
-
-Macro 包含 FU 模板、起始周期、inner/outer 次数与周期步长，以及适用 FU 的操作数归纳。
-这些是 Macro 自身的压缩字段，不是重新引入的 RUN_2D 或 READ_3D 指令。
-物理编码使用 compact/extended 描述符、delta 字典及 run；最终重定位后再打包为 iMEM bitstream。
-容器中的 semantic descriptor 数、物理 word 数和实际 FU issue 数分别统计，不能混为指令大小。
-
-默认 `--icu-compression raw-macro`，`macro` 为同义参数。
-`none`、`control` 和旧 `--mem-slice-program` 模式不再支持。
-VXM 保持顺序 CONFIG，不再套用通用循环包。
-
-## SXM Macro
-
-两个独立 decoder 分别只产生 Transpose 或 Permute FU 指令。
-LPU32 Transpose FU 模板为 16 bit（源/目标 stream base 与输入 row selector）；
-Permute 模板为 179 bit（另含输出 selector 与完整 32-lane map）。
-保留既有 wide transpose / local transpose / broadcast 的 FU 语义和合法 stream 范围。
-Macro 不隐式旋转 permute map：map 变化由编译器生成不同模板，必须计入取指与解析开销。
-
-SXM 使用与 MEM/MXM 相同的有界前端：固定 3-word reservoir、64-bit decode window、
-8-entry DDB，按 target 中既定 fetch latency / request II 取指。
-LPU32 SXM iMEM 每队列 2048 × 96 bit，context slot 数仍为 4；没有扩大容量或提高取指带宽。
-更宽 target 的 Permute context 按既有几何上限检查。
-
-## 排程与同步约束
-
-同一 ICU 队列只执行一条 Macro。后一条的首次 FU issue 必须晚于前一条末次 FU issue；
-不能利用前一条内部空闲周期交错执行另一条 Macro。编译、打包和 CModel 都检查此约束。
-前端可预取/预译码后续描述符；多个已缓存 context 不等于多个交错执行的 Macro。
-超过物理窗口、带宽、iMEM 或 context 位宽时明确报错，不自动放宽硬件。
-
-DDR/C2C 仍经 common barrier 与 MEM 同步传输控制协同；Macro 计算队列在 barrier 处同步。
-执行导出的 ICU CSV 包括同步控制以及真正装载的 packed image；runtime pipeline 由实际 FU issue 产生。
-
-## 验证与复现
-
-关键回归覆盖 packed bitstream 往返与真实译码、FU 逐周期等价、SXM stream/map 字段、
-重定位、同步分页、iMEM 容量、队列禁止交错、wide transpose 数值和原生 RoPE 数值。
-`direct_raw_macro_cli_test` 覆盖默认/显式 Macro、Command/StableHLO 入口与小 FFN 数值。
-
-```powershell
-ctest --test-dir build-macro-only --output-on-failure
-```
-
-CModel 单独构建后执行 `ctest --test-dir build-macro-only --output-on-failure`。
-模型回归仍需同时检查完整输出、时延、runtime pipeline 和实际 ICU program。
-本次 DeepSeek SWA 回归仅覆盖 seq32 的 attention 前端与 SWA core，不包含 mHC、输出投影或 FFN。
+MXM 使用 NMX2 的五条指令流，VXM 运算使用 NVX1 驻留程序。详见[指令前端](fu_instruction_frontends.zh-CN.md)。
+`unit.icu.macro_schedule` 检查 40 个在途上下文及第 41 个超容量请求。
+`unit.icu.raw_macro_decoder` 独立检查位域、差分、绑定和反压。两者与整机共用所选机型。

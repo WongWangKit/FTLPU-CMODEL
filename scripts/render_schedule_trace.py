@@ -27,26 +27,16 @@ class Window:
     title: str
 
 
-DEFAULT_WINDOWS = (
-    Window(0, 204, "Q projection: first reduction block"),
-    Window(3348, 3432, "Q RoPE: FP32 rotate, FP16 cast, and MEM writeback"),
-    Window(32320, 32490, "V projection: FP16 cast -> packed 16-stream MEM layout"),
-    Window(33148, 33792, "QK: four MXMs, independent query blocks"),
-    Window(37440, 37880, "Softmax: pipelined P1 max, P2 exp/sum, and P3 normalize/cast"),
-    Window(52288, 52692, "Post-softmax P layout: packed x16 blocks at II=4"),
-    Window(52692, 52980, "P x V: passive cross-hemisphere streams, V IW, and direct P replay"),
-    Window(63108, 63420, "o_proj: first four-MXM reduction wave"),
-)
-
-
 COLORS = {
     "MEM.Read": "#8fc8a7",
     "MEM.Write": "#f0ca78",
-    "MEM.Accumulate.Sram": "#c5a3d9",
-    "MEM.Accumulate.Stream": "#e16b6f",
-    "SXM.Transpose": "#71c3bc",
-    "SXM.Permute": "#4ca9a0",
-    "SXM.Tail": "#c7e5e1",
+    "MEM.WriteTap": "#f0ca78",
+    "MEM.DiagonalRead": "#59b69a",
+    "MEM.DiagonalWrite": "#efac5c",
+    "MEM.Gather": "#40a17b",
+    "SXM.LocalTranspose": "#71c3bc",
+    "SXM.FifoTranspose": "#86b8ed",
+    "SXM.VectorRotate": "#ac98da",
     "VXM": "#ed996d",
     "MXM.Load": "#91b7e5",
     "MXM.Compute": "#6f9fd8",
@@ -68,17 +58,17 @@ def parse_args() -> argparse.Namespace:
         metavar="START:END:TITLE",
         help="Cycle window to render; may be repeated.",
     )
-    parser.add_argument("--title", default="SmolLM2 Attention: Exact ICU Schedule Windows")
+    parser.add_argument("--title", default="FTLPU instruction schedule")
     parser.add_argument(
         "--subtitle",
-        default="Bars are tile0 instruction issue intervals; MXM/SXM drain tails are omitted. Hover for cycle, resource, slice/stream/address, and repeat details.",
+        default="Bars show issue intervals on SL0. Hover for the cycle, resource and instruction details.",
     )
     return parser.parse_args()
 
 
 def parse_windows(values: list[str]) -> tuple[Window, ...]:
     if not values:
-        return DEFAULT_WINDOWS
+        return ()
     windows = []
     for value in values:
         fields = value.split(":", 2)
@@ -92,8 +82,8 @@ def parse_windows(values: list[str]) -> tuple[Window, ...]:
 
 
 def load_events(path: Path, windows: tuple[Window, ...]) -> list[Event]:
-    low = min(window.start for window in windows)
-    high = max(window.end for window in windows)
+    low = min((window.start for window in windows), default=0)
+    high = max((window.end for window in windows), default=float("inf"))
     events = []
     with path.open(newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
@@ -109,8 +99,6 @@ def load_events(path: Path, windows: tuple[Window, ...]) -> list[Event]:
 def resource_key(resource: str) -> tuple[int, int, int, str]:
     hemisphere = 0 if ".E" in resource else 1 if ".W" in resource else 2
     if resource.startswith("MEM"):
-        if resource.endswith("Accumulate"):
-            return (3, hemisphere, 3, resource)
         op = 0 if resource.endswith("Read") else 1
         return (0, hemisphere, op, resource)
     if resource.startswith("SXM"):
@@ -121,7 +109,7 @@ def resource_key(resource: str) -> tuple[int, int, int, str]:
         alu = int(match.group(1)) if match else 20
         return (2, 0, alu, resource)
     if resource.startswith("MXM"):
-        op = 0 if resource.endswith("Load") else 1 if resource.endswith("Compute") else 2
+        op = {"Parameter": 0, "Load": 1, "Dequant": 2, "Compute": 3, "Backend": 4}.get(resource.rsplit(".", 1)[-1], 5)
         return (3, hemisphere, op, resource)
     if resource.startswith("ACC"):
         return (4, hemisphere, 0, resource)
@@ -131,51 +119,37 @@ def resource_key(resource: str) -> tuple[int, int, int, str]:
 def event_color(event: Event) -> str:
     resource = event.resource
     if resource.startswith("MEM"):
-        if resource.endswith(".Accumulate"):
-            destination = "Stream" if accumulator_stream_destination(event.detail) else "Sram"
-            return COLORS["MEM.Accumulate." + destination]
-        return COLORS["MEM." + resource.rsplit(".", 1)[-1]]
+        return COLORS.get("MEM." + resource.rsplit(".", 1)[-1], COLORS["MEM.Read"])
     if resource.startswith("SXM"):
-        return COLORS["SXM." + resource.rsplit(".", 1)[-1]]
+        return COLORS.get("SXM." + resource.rsplit(".", 1)[-1], COLORS["SXM.LocalTranspose"])
     if resource.startswith("VXM"):
         return COLORS["VXM"]
-    if resource.startswith("ACC"):
+    if resource.startswith("ACC") or resource.endswith(".Backend"):
         if accumulator_stream_destination(event.detail):
             return COLORS["ACC.Stream"]
-        if "final sum ready" in event.detail:
+        if "accstore" in event.detail.lower():
             return COLORS["ACC.Ready"]
         return COLORS["ACC.Partial"]
-    if resource.endswith(".Load"):
+    if resource.endswith((".Load", ".Dequant", ".Parameter")):
         return COLORS["MXM.Load"]
     if resource.endswith(".Compute"):
-        if accumulator_stream_destination(event.detail):
-            return COLORS["ACC.Stream"]
-        if "final sum ready" in event.detail:
-            return COLORS["ACC.Ready"]
-        if "dst=sram" in event.detail:
-            return COLORS["ACC.Partial"]
         return COLORS["MXM.Compute"]
     return COLORS["MXM.Tail"]
 
 
 def accumulator_stream_destination(detail: str) -> bool:
-    return "dst=stream+clear" in detail or "-> stream + clear" in detail
+    return bool(re.search(r"\b(?:AccOut|DirectOut)\b", detail, re.I)) or "dst=stream" in detail or "-> stream" in detail
 
 
 def detail_class(event: Event) -> str:
-    if event.resource.startswith("ACC"):
-        if accumulator_stream_destination(event.detail):
-            return "accumulator -> stream + clear"
-        if "final sum ready" in event.detail:
-            return "final sum ready in SRAM"
-        return "partial sum retained in SRAM"
+    if event.resource.startswith("ACC") or event.resource.endswith(".Backend"):
+        return event.detail
     if event.resource.startswith("MEM"):
         if event.resource.endswith(".Read"):
             return "continuous reads"
         if event.resource.endswith(".Write"):
             return "continuous writes"
-        destination = "stream + clear" if accumulator_stream_destination(event.detail) else "SRAM"
-        return f"continuous accumulates -> {destination}"
+        return event.detail
     if event.resource.endswith(".Load"):
         return re.sub(r" column=\d+", "", event.detail)
     return event.detail
@@ -215,8 +189,8 @@ def render(
     events: list[Event],
     windows: tuple[Window, ...],
     output: Path,
-    title: str = "SmolLM2 Attention: Exact ICU Schedule Windows",
-    subtitle: str = "Bars are tile0 instruction issue intervals; MXM/SXM drain tails are omitted. Hover for cycle, resource, slice/stream/address, and repeat details.",
+    title: str = "FTLPU instruction schedule",
+    subtitle: str = "Bars show issue intervals on SL0. Hover for the cycle, resource and instruction details.",
 ) -> None:
     width = 1800
     left = 245
@@ -252,11 +226,11 @@ def render(
         f'<text x="42" y="43" class="title">{esc(title)}</text>',
         f'<text x="42" y="69" class="sub">{esc(subtitle)}</text>',
         '<rect x="42" y="82" width="18" height="12" rx="2" fill="#c5a3d9" stroke="#52606c" stroke-width="0.7"/>',
-        '<text x="68" y="93" class="sub">Accumulator -&gt; SRAM (keep partial sum)</text>',
+        '<text x="68" y="93" class="sub">Store -&gt; SRAM</text>',
         '<rect x="340" y="82" width="18" height="12" rx="2" fill="#e16b6f" stroke="#52606c" stroke-width="0.7"/>',
-        '<text x="366" y="93" class="sub">Accumulator -&gt; stream + clear (final sum)</text>',
+        '<text x="366" y="93" class="sub">DirectOut / AccOut -&gt; stream</text>',
         '<rect x="690" y="82" width="18" height="12" rx="2" fill="#8f6bad" stroke="#52606c" stroke-width="0.7"/>',
-        '<text x="716" y="93" class="sub">Accumulator final sum retained in SRAM</text>',
+        '<text x="716" y="93" class="sub">AccStore -&gt; same SRAM address</text>',
     ]
 
     for window, selected, resources, y0, panel_height in panel_data:
@@ -315,7 +289,12 @@ def render(
 def main() -> None:
     args = parse_args()
     windows = parse_windows(args.window)
-    render(load_events(args.input, windows), windows, args.output, args.title, args.subtitle)
+    events = load_events(args.input, windows)
+    if not events:
+        raise ValueError("no events in the selected schedule")
+    if not windows:
+        windows = (Window(min(e.start for e in events), max(e.end for e in events), args.input.stem),)
+    render(events, windows, args.output, args.title, args.subtitle)
 
 
 if __name__ == "__main__":

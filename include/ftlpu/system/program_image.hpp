@@ -3,7 +3,7 @@
 #include <limits>
 #include <tuple>
 namespace ftlpu {
-enum class ProgramStorage { Imem, TransportImem, Qctl, Barr, QueueEvents, BarrierEvents };
+enum class ProgramStorage { Imem, TransportImem, Qctl, Barr, QueueEvents, BarrierEvents, RoutingDescriptors, NativeMxm, NativeVxm };
 // Lengths describe physical words, excluding the final DMA vector padding.
 struct ProgramImage {
     std::uint64_t source_address{0};
@@ -19,9 +19,9 @@ struct ProgramImage {
         switch(storage) {
         case ProgramStorage::Qctl: return 12;
         case ProgramStorage::Barr: return 8;
-        case ProgramStorage::QueueEvents: case ProgramStorage::BarrierEvents: return 4;
-        default: return kind==IcuMacroQueueKind::MxmLoad || kind==IcuMacroQueueKind::MxmCompute
-            || kind==IcuMacroQueueKind::MxmDequant ? 16 : 12;
+        case ProgramStorage::QueueEvents: case ProgramStorage::BarrierEvents: case ProgramStorage::RoutingDescriptors:
+        case ProgramStorage::NativeMxm: case ProgramStorage::NativeVxm: return 4;
+        default: return 12;
         }
     }
     std::size_t word_count() const noexcept {return byte_count/word_bytes();}

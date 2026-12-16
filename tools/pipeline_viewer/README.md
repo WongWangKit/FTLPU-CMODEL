@@ -1,50 +1,22 @@
 # FTLPU Pipeline Viewer
 
-The pipeline viewer is a dependency-free Canvas waveform workspace for runtime
-schedule traces. Open `index.html` in a browser and load the CSV emitted by
-`write_schedule_trace_csv()`.
-
-When serving the repository over HTTP, a trace can also be opened directly:
+Open `index.html` to see the LPU32 MEM diagonal schedule. Use the file picker to load the [FIFO schedule](../../docs/traces/sxm-lpu32-fifo.csv) or another CSV.
+If the repository is served over HTTP, the link below selects the FIFO example.
 
 ```text
-http://127.0.0.1:8765/tools/pipeline_viewer/?trace=/docs/traces/smollm2_attention_schedule.csv
+http://127.0.0.1:8765/tools/pipeline_viewer/?trace=/docs/traces/sxm-lpu32-fifo.csv
 ```
-
-Supported input columns:
 
 ```csv
 start,end,resource,detail
-0,32,"MEM.E.Read","slice=0 addr=0 stream=E0"
-32,64,"MXM.E0.Compute","Compute buffer=0 act=E0 out=W0"
+103,135,MXM.E0.Backend,DirectOut BF16 W16/W17
+110,111,SXM.E.FifoTranspose,W16/W17 to W2/W3 first output at 142
+156,188,MEM.E.Write,slice=0/1 result=72 W2/W3
 ```
 
-Controls:
+The examples show half-open SL0 issue intervals for two separate runs of the [system test](../../tests/subsystem/sxm/mem_vector_rotate_test.cpp).
+Render SVG from the repository root. Add `--window 100:190:Transpose` to focus on a cycle range.
 
-- Mouse wheel: zoom around the pointer.
-- Drag: pan the visible cycle window.
-- Shift + wheel: horizontal pan.
-- Ctrl/Alt + wheel: vertical resource scrolling.
-- A/B buttons followed by a click: place measurement cursors.
-- Overview click: recenter the visible window.
-- Overview drag or wheel: pan horizontally; hold Shift for fine control.
-- Focus the overview and use Left/Right; hold Shift for smaller steps.
-- Search and unit selector: filter resources and instruction details.
-
-The viewer automatically enables level-of-detail sampling in wide views and
-returns to exact per-event drawing as you zoom in. The status strip reports the
-LOD draw count; hit testing and event inspection always use the full trace.
-
-Runtime tests already generate traces such as:
-
-```text
-build-ftlpu-vs2026/compiler/ftlpu_lower/
-  smollm2_135m_ffn_seq128_pipeline/ffn.runtime.csv
-  smollm2_attention_pipeline/attention.runtime.csv
-  smollm2_decoder_layer_binary_runtime/decoder_layer.runtime.csv
+```sh
+python scripts/render_schedule_trace.py docs/traces/sxm-lpu32-fifo.csv build/sxm.svg
 ```
-
-The viewer renders only visible rows and cycle intervals, so long schedules do
-not require an ultra-wide SVG. Per-resource time indexes and a cached, bounded
-overview keep full-layer traces with hundreds of thousands of events
-interactive. Existing SVG/PNG renderers remain useful for documentation
-snapshots.

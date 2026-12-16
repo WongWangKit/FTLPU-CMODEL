@@ -11,35 +11,25 @@ file(READ "${SOURCE_DIR}/config/ftlpu-lpu32.json" original)
 ftlpu_generate_hardware_config("${SOURCE_DIR}/config/ftlpu-lpu32.json" "${test_dir}/default.hpp")
 file(READ "${test_dir}/default.hpp" expected)
 
-# Pre-profile JSON omitted every storage/frontend field. Its complete generated
-# parameter set must remain identical to the explicit default profile. The
-# raw configuration fingerprint must differ: it identifies the actual input.
-set(legacy "${original}")
+# ICU storage/frontend defaults remain independent of the module definitions.
+set(omitted "${original}")
 string(JSON count LENGTH "${original}" icu)
 math(EXPR last "${count} - 1")
 foreach(index RANGE 0 ${last})
     string(JSON key MEMBER "${original}" icu ${index})
     if(NOT key MATCHES "^(common_|queue_control_)")
-        string(JSON legacy REMOVE "${legacy}" icu ${key})
+        string(JSON omitted REMOVE "${omitted}" icu ${key})
     endif()
 endforeach()
-file(WRITE "${test_dir}/legacy.json" "${legacy}")
-ftlpu_generate_hardware_config("${test_dir}/legacy.json" "${test_dir}/legacy.hpp")
-file(READ "${test_dir}/legacy.hpp" actual)
-file(SHA256 "${SOURCE_DIR}/config/ftlpu-lpu32.json" original_hash)
-file(SHA256 "${test_dir}/legacy.json" legacy_hash)
-string(FIND "${expected}" "${original_hash}" original_hash_position)
-string(FIND "${actual}" "${legacy_hash}" legacy_hash_position)
-if(original_hash_position LESS 0 OR legacy_hash_position LESS 0 OR original_hash STREQUAL legacy_hash)
-    message(FATAL_ERROR "configuration input fingerprint is missing or aliased")
-endif()
-string(REPLACE "${original_hash}" "CONFIG_INPUT_HASH" expected "${expected}")
-string(REPLACE "${legacy_hash}" "CONFIG_INPUT_HASH" actual "${actual}")
+file(WRITE "${test_dir}/omitted.json" "${omitted}")
+ftlpu_generate_hardware_config("${test_dir}/omitted.json" "${test_dir}/omitted.hpp")
+file(READ "${test_dir}/omitted.hpp" actual)
 if(NOT actual STREQUAL expected)
-    message(FATAL_ERROR "explicit ICU defaults changed the legacy hardware profile")
+    message(FATAL_ERROR "omitted ICU fields and explicit defaults generated different profiles")
 endif()
 
-set(changed "${original}")
+string(JSON changed SET "${original}" sxm rotate_mux_levels_per_cycle 2)
+string(JSON changed SET "${changed}" sxm transpose_architecture "\"fifo\"")
 foreach(pair IN ITEMS "mem_imem_depth|512" "mxm_imem_depth|256"
     "c2c_imem_depth|256" "mem_iq_depth|8" "mxm_iq_depth|8"
     "mem_macro_contexts|16" "mxm_macro_contexts|24" "fetch_latency_cycles|2"
@@ -51,10 +41,33 @@ foreach(pair IN ITEMS "mem_imem_depth|512" "mxm_imem_depth|256"
     list(GET parts 1 value)
     string(JSON changed SET "${changed}" icu ${key} ${value})
 endforeach()
+set(ingress mxm weight_ingress)
+string(JSON changed SET "${changed}" ${ingress} quantized_weight_stream 12)
+string(JSON changed SET "${changed}" ${ingress} parameter_streams "[13,14,15,16,17]")
+string(JSON changed SET "${changed}" ${ingress} bf16_direct_streams "[18,19]")
+string(JSON changed SET "${changed}" ${ingress} zero_point_enable false)
 file(WRITE "${test_dir}/changed.json" "${changed}")
 ftlpu_generate_hardware_config("${test_dir}/changed.json" "${test_dir}/include/ftlpu/core/hardware_config.hpp")
 file(READ "${test_dir}/include/ftlpu/core/hardware_config.hpp" actual)
-foreach(expected IN ITEMS "kIcuMemImemDepth = 512;" "kIcuMxmImemDepth = 256;"
+foreach(expected IN ITEMS "kMxmDequantStages = 5;" "kMxmBf16DirectStages = 3;"
+    "kSxmImplementation = \"ftlpu::SxmSlice\";"
+    "kSxmTransposeArchitecture = \"fifo\";" "kSxmFifoStep = 7;"
+    "kMemImplementation = \"ftlpu::MemArrayModel::Bank\";"
+    "kMxmImplementation = \"ftlpu::rtl::MxmCore\";"
+    "kVxmImplementation = \"ftlpu::rtl::VxmTile\";"
+    "kSxmBytePlanes = 2;" "kMemGatherAddressDepth = 8;"
+    "kMxmDotStages = 9;" "kMxmPartialAddStages = 3;"
+    "kMxmInstructionHop = 3;" "kMxmResultHop = 1;"
+    "kVxmBasicCycles = 1;" "kVxmMultiplyCycles = 2;" "kVxmSpecialCycles = 8;"
+    "kVxmLutFunctions = 4;" "kVxmLutEntries = 64;"
+    "kSxmTransposeStorage = \"shift_register\";" "kSxmTransposeArraysPerSuperlane = 1;"
+    "kSxmRotateMuxInputs = 2;"
+    "kSxmRotateMuxLevelsPerCycle = 2;"
+    "kMxmWeightStreamCount = 32;" "kMxmWeightBuffers = 2;" "kMxmParameterBuffers = 2;"
+    "kMxmQuantizedWeightStream = 12;" "kMxmParameterStreams{13, 14, 15, 16, 17};"
+    "kMxmBf16DirectStreams{18, 19};" "kMxmZeroPointEnable = false;"
+    "kMxmBanksPerResultGroup = 2;" "kMxmAccumulatorReadToWriteCycles = 5;"
+    "kIcuMxmInstructionBits = 32;" "kIcuMemImemDepth = 512;" "kIcuMxmImemDepth = 256;"
     "kIcuC2cImemDepth = 256;" "kIcuMemIqDepth = 8;" "kIcuMxmIqDepth = 8;"
     "kIcuMemMacroContextDepth = 16;" "kIcuMxmMacroContextDepth = 24;"
     "kIcuFetchLatencyCycles = 2;" "kIcuMacroImemRequestInitiationIntervalCycles = 2;"
@@ -62,41 +75,89 @@ foreach(expected IN ITEMS "kIcuMemImemDepth = 512;" "kIcuMxmImemDepth = 256;"
     "kIcuMacroDdbDepth = 4;" "kIcuMacroAdmissionLookahead = 6;" "kIcuMacroDdbRunCapacity = 4;")
     string(FIND "${actual}" "${expected}" position)
     if(position LESS 0)
-        message(FATAL_ERROR "ICU override did not reach generated header: ${expected}")
-    endif()
-endforeach()
-
-# A native target can have explicit iMEM sizing while keeping BARR absent.
-file(READ "${SOURCE_DIR}/config/ftlpu-lpu16-decode.json" native)
-string(JSON native SET "${native}" icu "{\"common_barrier_encoding_version\":0,\"common_barrier_capacity\":0,\"mem_imem_depth\":32}")
-file(WRITE "${test_dir}/native.json" "${native}")
-ftlpu_generate_hardware_config("${test_dir}/native.json" "${test_dir}/native.hpp")
-file(READ "${test_dir}/native.hpp" header)
-foreach(s IN ITEMS "kCommonBarrierEncodingVersion = 0;" "kCommonBarrierCapacity = 0;" "kIcuMemImemDepth = 32;")
-    string(FIND "${header}" "${s}" pos)
-    if(pos LESS 0)
-        message(FATAL_ERROR "native geometry changed capability: ${s}")
+        message(FATAL_ERROR "Hardware override did not reach generated header: ${expected}")
     endif()
 endforeach()
 
 # Invalid types, representability, capacities and ISA layouts must fail during
 # configuration instead of quietly falling back or building a different model.
+function(expect_config_rejection invalid field)
+    file(WRITE "${test_dir}/invalid.json" "${invalid}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${SOURCE_DIR}"
+        "-DINPUT_JSON=${test_dir}/invalid.json" "-DOUTPUT_HEADER=${test_dir}/invalid.hpp"
+        -P "${CMAKE_CURRENT_LIST_FILE}" RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE error)
+    if(result EQUAL 0 OR NOT error MATCHES "${field}")
+        message(FATAL_ERROR "Expected rejection of ${field}, got: ${error}")
+    endif()
+endfunction()
+
+foreach(fu IN ITEMS sxm mem mxm vxm)
+    string(JSON invalid SET "${original}" ${fu} implementation "\"other\"")
+    expect_config_rejection("${invalid}" "${fu}.implementation")
+    string(JSON invalid REMOVE "${original}" ${fu} implementation)
+    expect_config_rejection("${invalid}" "${fu}.implementation")
+endforeach()
+foreach(field IN ITEMS mxm_local_dequant_enabled mxm_weight_activation_overlap_enabled vxm_fma_enabled)
+    string(JSON flag GET "${original}" throughput ${field})
+    math(EXPR flipped "1-${flag}")
+    string(JSON invalid SET "${original}" throughput ${field} ${flipped})
+    expect_config_rejection("${invalid}" "throughput.${field}")
+endforeach()
+file(READ "${SOURCE_DIR}/config/ftlpu-rtl-lpu32.json" native)
+foreach(pair IN ITEMS "sxm|byte_planes|1" "mem|hops|[1,2]" "mem|gather_address_depth|0"
+    "mxm|dot_stages|8" "vxm|special_cycles|7" "vxm|lut_entries|\"64\""
+    "vxm|lut_private_per_lane|false")
+    string(REPLACE "|" ";" parts "${pair}")
+    list(GET parts 0 fu)
+    list(GET parts 1 field)
+    list(GET parts 2 value)
+    string(JSON invalid SET "${native}" ${fu} ${field} "${value}")
+    expect_config_rejection("${invalid}" "${fu}.${field}")
+endforeach()
+
 foreach(pair IN ITEMS "mem_iq_depth|0" "mem_imem_depth|-1"
     "mxm_imem_depth|2147483648" "fetch_latency_cycles|1.5"
     "macro_ddb_depth|true" "macro_ddb_depth|\"8\"" "mem_macro_contexts|null"
     "macro_reservoir_words|1" "macro_decode_window_bits|65"
-    "mem_instruction_bits|128" "mem_macro_context_bits|128" "mem_iq_depth|131073"
-    "common_barrier_encoding_version|0" "common_barrier_capacity|0")
+    "mxm_instruction_bits|128" "mem_instruction_bits|128" "mem_macro_context_bits|128" "mem_iq_depth|131073")
     string(REPLACE "|" ";" parts "${pair}")
     list(GET parts 0 key)
     list(GET parts 1 value)
     string(JSON invalid SET "${original}" icu ${key} ${value})
-    file(WRITE "${test_dir}/invalid.json" "${invalid}")
-    execute_process(COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${SOURCE_DIR}"
-        "-DINPUT_JSON=${test_dir}/invalid.json" "-DOUTPUT_HEADER=${test_dir}/invalid.hpp"
-        -P "${CMAKE_CURRENT_LIST_FILE}" RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
-    if(result EQUAL 0)
-        message(FATAL_ERROR "icu.${key} accepted ${value}")
-    endif()
+    expect_config_rejection("${invalid}" "${key}")
 endforeach()
-message(STATUS "ICU configuration passed: legacy defaults, custom profile and invalid geometry")
+string(JSON invalid SET "${original}" sxm transpose fifo delay_step_cycles 8)
+expect_config_rejection("${invalid}" "sxm.transpose.fifo.delay_step_cycles")
+string(JSON invalid SET "${original}" vxm subnormals fp32 "\"flush_to_zero\"")
+expect_config_rejection("${invalid}" "vxm.subnormals.fp32")
+foreach(pair IN ITEMS "transpose_architecture|\"wide\"" "rotate_mux_inputs|4" "transpose_arrays_per_superlane|2" "transpose_storage|\"indexed\""
+    "rotate_mux_levels_per_cycle|0" "rotate_mux_levels_per_cycle|1.5" "rotate_mux_levels_per_cycle|true")
+    string(REPLACE "|" ";" parts "${pair}")
+    list(GET parts 0 key)
+    list(GET parts 1 value)
+    string(JSON invalid SET "${original}" sxm ${key} ${value})
+    expect_config_rejection("${invalid}" "${key}")
+endforeach()
+foreach(field IN ITEMS dequant_stages bf16_direct_stages banks_per_result_group accumulator_read_to_write_cycles)
+    string(JSON invalid SET "${original}" mxm ${field} 4)
+    expect_config_rejection("${invalid}" "${field}")
+endforeach()
+string(JSON invalid SET "${original}" mxm supported_modes 1 "\"is-vector\"")
+expect_config_rejection("${invalid}" "supported_modes")
+
+foreach(pair IN ITEMS "stream_count|64" "parameter_buffers|1" "zero_point_enable|1"
+    "quantized_weight_stream|32" "quantized_weight_stream|-1" "quantized_weight_stream|\"0\""
+    "parameter_streams|[1,2,3,4]" "parameter_streams|[0,1,2,3,4]" "parameter_streams|[1,2,3,3,5]"
+    "bf16_direct_streams|[5,6]" "bf16_direct_streams|[6,6]" "bf16_direct_streams|[6,32]"
+    "weight_formats|[\"int8\",\"fp4_e2m1\",\"bf16\",\"fp8_e4m3fn\"]"
+    "scale_formats|[\"bf16\",\"fp32\",\"ue8m0\"]")
+    string(REPLACE "|" ";" parts "${pair}")
+    list(GET parts 0 key)
+    list(GET parts 1 value)
+    string(JSON invalid SET "${original}" ${ingress} ${key} "${value}")
+    expect_config_rejection("${invalid}" "${key}")
+endforeach()
+string(JSON invalid SET "${original}" throughput mxm_weight_buffers 1)
+expect_config_rejection("${invalid}" "mxm_weight_buffers")
+
+message(STATUS "ICU configuration passed: omitted fields, custom profile and invalid geometry")

@@ -20,22 +20,31 @@ Ddr4Config ddr_config()
     Ddr4Config config;
     config.read_latency_cycles = 2;
     config.read_latency_jitter_cycles = 0;
-    config.beat_bytes=std::min<std::size_t>(32,hw::kPhysicalVectorBytes);
-    config.peak_bandwidth_bytes_per_second = config.lpu_clock_hz * config.beat_bytes;
+    config.peak_bandwidth_bytes_per_second = config.lpu_clock_hz * 32;
     return config;
 }
 
-std::vector<std::uint8_t> image_bytes(bool mem, std::size_t words)
+template<class Words>
+std::vector<std::uint8_t> program_bytes(const Words& words)
 {
-    // Independent golden physical fixtures, also used by raw decoder tests.
-    const std::vector<std::uint32_t> lanes = mem
-        ? std::vector<std::uint32_t>{0x27,0,0,0x02000021,0x180,0x00303200,0x400,0,0}
-        : std::vector<std::uint32_t>{0x17,0,0,0,0x28,0x04000008,0,0};
-    std::vector<std::uint8_t> bytes(words * (mem ? 12 : 16));
-    for (std::size_t b = 0; b < bytes.size(); ++b)
-        bytes[b] = b < lanes.size() * 4
-            ? static_cast<std::uint8_t>(lanes[b / 4] >> (8 * (b % 4)))
-            : static_cast<std::uint8_t>(b * 37 + 11);
+    std::vector<std::uint8_t> bytes;
+    for (const auto& word : words)
+        for (auto lane : word.lanes)
+            for (unsigned byte = 0; byte < 4; ++byte)
+                bytes.push_back(static_cast<std::uint8_t>(lane >> (8 * byte)));
+    return bytes;
+}
+
+std::vector<std::uint8_t> mem_image_bytes(std::size_t words)
+{
+    // Two physical reads with a profile-dependent row address field.
+    const std::array<MemMacro, 1> program{{
+        {{3, 2, 4, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+         MemInstruction::Read(100, 2)}
+    }};
+    auto bytes = program_bytes(encode_mem_macro_image(program));
+    require(bytes.size() <= words * 12, "MEM fixture exceeds transfer length");
+    bytes.resize(words * 12);
     return bytes;
 }
 
@@ -50,33 +59,6 @@ void stage(C2cDmaSystem& system, std::uint64_t address,
         system.ddr4().initialize_vector(address + offset, vector);
     }
 }
-void wait_ready(C2cDmaSystem& system);
-void cached_segments_and_reset() {
-    auto system=std::make_unique<C2cDmaSystem>(ddr_config());
-    auto encoded=std::make_unique<InstructionControlUnit>();
-    encoded->vxm_iq(0).append_control(IcuControlInstruction::Nop(4));
-    ProgramImage a{0x4000,IcuMacroQueueKind::Vxm,0,12,IcuQueueMode::Native};a.generation=100;
-    auto b=a;b.source_address=0x5000;
-    const auto bytes=encoded->read_program_image(a);
-    stage(*system,a.source_address,bytes);stage(*system,b.source_address,bytes);
-    std::cout << "cache_case,submit,commit,frontend,start,dma_bytes\n";
-    for(std::size_t n=0;n<3;++n) {
-        auto& loader=system->program_loader();
-        const auto& im=n==1?b:a;
-        loader.submit({im},system->cycle(),n!=0,n+1<3);loader.start();loader.set_dependencies_ready(true);
-        for(std::size_t wait=0;n+1<3 ? loader.state()!=ProgramLoader::State::Draining : !loader.kernel_done();++wait) {
-            require(wait<1000,"segment NOP did not complete");system->tick();
-        }
-        require(n+1==3 || (!loader.kernel_done() && !loader.can_load_program()),"nonfinal drain retired task");
-        const auto& s=loader.statistics();
-        require(s.dma_bytes>0,"nonresident program must reread DDR");
-        std::cout << n << ',' << *s.request_accepted << ',' << *s.all_images_committed << ','
-            << *s.frontend_ready << ',' << *s.program_start << ',' << s.dma_bytes << '\n';
-    }
-    system->reset_execution_state();
-    auto& loader=system->program_loader();loader.submit({a},0);wait_ready(*system);
-    require(loader.statistics().dma_bytes>0,"device reset reused stale program directory");
-}
 
 void wait_ready(C2cDmaSystem& system)
 {
@@ -89,13 +71,17 @@ void wait_ready(C2cDmaSystem& system)
 void compare(C2cDmaSystem& system, const ProgramImage& image,
     const std::vector<std::uint8_t>& bytes)
 {
+    if (image.storage==ProgramStorage::NativeMxm) {
+        require(system.chip().icu().read_program_image(image)==bytes,"native MXM image bytes");
+        require(system.chip().icu().native_mxm_iq(image.queue_index).program().runs.size()==1,
+            "native MXM schedule was not installed");
+        return;
+    }
     for (std::size_t b = 0; b < bytes.size(); ++b) {
         const auto lane = (b % image.word_bytes()) / 4;
         const auto shift = (b % 4) * 8;
         const auto word = b / image.word_bytes();
-        const auto value = image.kind == IcuMacroQueueKind::Mem
-            ? system.chip().icu().mem_iq(image.queue_index).read_raw_imem(word).lanes[lane]
-            : system.chip().icu().mxm_load_iq(image.queue_index).read_raw_imem(word).lanes[lane];
+        const auto value = system.chip().icu().mem_iq(image.queue_index).read_raw_imem(word).lanes[lane];
         require(static_cast<std::uint8_t>(value >> shift) == bytes[b], "i-MEM byte mismatch");
     }
 }
@@ -103,15 +89,12 @@ void compare(C2cDmaSystem& system, const ProgramImage& image,
 ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
     bool weight_reads = false)
 {
-    // Program responses are 32-byte packets, independent of data-vector FIFO sizing.
-    config.instruction_dma.response_fifo_depth = depth;
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), depth,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
-    const auto bytes = image_bytes(true, 160);
-    rejects([&]{loader.submit({{3,IcuMacroQueueKind::Mem,0,bytes.size()}},system->cycle());});
-    stage(*system, 0x1000, bytes); // Aligned AXI; 96-bit records still cross beats/pages.
-    loader.submit({{0x1000, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
+    const auto bytes = mem_image_bytes(160);
+    stage(*system, 3, bytes); // Deliberately unaligned DDR source.
+    loader.submit({{3, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
     C2cDmaEngine weights(system->ddr4(), 16);
     if (weight_reads) weights.issue(C2cDmaInstruction::Load(0x10000, 120));
     loader.start(); // Early start must stay held until every gate is satisfied.
@@ -137,14 +120,11 @@ ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
             "shared DDR byte budget was not enforced across DMA clients");
     require(*stats.images[0].first_write_committed - *stats.images[0].first_write_accepted
             == config.imem_write_commit_latency_cycles
-        && stats.images[0].prime_accepted.has_value()
-        && *stats.images[0].prime_accepted >= *stats.images[0].last_write_accepted
-            + config.imem_write_commit_latency_cycles
-        && stats.images[0].image_committed == stats.images[0].prime_accepted,
+        && *stats.images[0].image_committed - *stats.images[0].last_write_accepted
+            == config.imem_write_commit_latency_cycles,
         "i-MEM content or completion became visible outside its commit cycle");
     require(stats.peak_reassembly_bytes <= 64, "reassembly overflow");
-    require(stats.peak_instruction_dma_response_fifo <= config.instruction_dma.response_fifo_depth,
-        "instruction DMA response FIFO overflow");
+    require(stats.peak_dma_vectors <= depth, "DMA FIFO/credit overflow");
     require(*stats.images[0].source_done <= *stats.images[0].image_committed,
         "source_done occurred after image_committed");
     require(*stats.frontend_ready > *stats.all_images_committed, "prefetch did not consume time");
@@ -156,41 +136,8 @@ ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
     require(loader.started() && loader.statistics().program_start == start, "unified start failed");
     return stats;
 }
-
-ProgramLoadStatistics relay_trace(std::size_t local_queue)
-{
-    auto system=std::make_unique<C2cDmaSystem>(ddr_config(),4);
-    const auto payload=image_bytes(true,9);
-    const auto address=0x50000+local_queue*0x100;
-    stage(*system,address,payload);
-    ProgramImage image{address,IcuMacroQueueKind::Mem,local_queue,
-        payload.size()};
-    auto& loader=system->program_loader();
-    loader.submit({image},system->cycle());
-    wait_ready(*system);
-    const auto stats=loader.statistics();
-    const auto newRelay=local_queue/hw::kProgramLoadMemBanksPerRelay;
-    const auto oldRelay=std::min(local_queue/4,std::size_t{6});
-    std::cout<<"relay_trace queue="<<local_queue
-        <<" old_target=R"<<oldRelay
-        <<" corrected_target=R"<<newRelay
-        <<" relay_writes="<<stats.relay_writes<<'\n';
-    require(stats.relay_writes==(newRelay+1)*(image.word_count()+1)
-        &&stats.relay_reads==stats.relay_writes,
-        "corrected MEM Relay path changed hop count or lost ordering");
-    return stats;
-}
-
 void barrier_storage_and_activation() {
     auto system=std::make_unique<C2cDmaSystem>(ddr_config(),1);
-    if constexpr(hw::kCommonBarrierCapacity==0) {
-        ProgramImage unsupported;unsupported.storage=ProgramStorage::Barr;
-        unsupported.byte_count=8;unsupported.generation=1;
-        rejects([&]{system->program_loader().submit({unsupported},0);});
-        require(system->program_loader().can_load_program(),"disabled BARR rejection mutated the device");
-        std::cout << "BARR unsupported by this profile: admission rejection checked\n";
-        return;
-    }
     auto encoded=std::make_unique<InstructionControlUnit>();encoded->mem_iq(0).append_control(IcuControlInstruction::Nop(8));
     ProgramImage native{0x1000,IcuMacroQueueKind::Mem,0,12,IcuQueueMode::Native};
     ProgramImage barr;barr.source_address=0x2000;barr.storage=ProgramStorage::Barr;barr.byte_count=8;barr.generation=20;
@@ -227,10 +174,103 @@ void barrier_storage_and_activation() {
 
 }
 
+void native_vxm_load() {
+    auto system=std::make_unique<C2cDmaSystem>(ddr_config(),1);
+    VxmCommand command;
+    command.resident.config.active[0]=command.resident.config.active[1]=true;
+    command.resident.config.words[0]=(1u<<3)|(1u<<5);
+    command.immediate[0]=0x3c00;
+    VxmProgram program{{{0,command,false}}};
+    std::vector<std::uint8_t> bytes;
+    for(auto word:encode_vxm_program_image(program))for(unsigned b=0;b<4;++b)bytes.push_back(word>>(8*b));
+    ProgramImage image{0x12000,IcuMacroQueueKind::Vxm,0,bytes.size(),IcuQueueMode::Native,ProgramStorage::NativeVxm};
+    stage(*system,image.source_address,bytes);
+    auto &loader=system->program_loader();loader.submit({image},0);wait_ready(*system);
+    require(system->chip().vxm_unit().idle(),"VXM executed before program start");
+    require(system->chip().icu().read_program_image(image)==bytes,"native VXM loader bytes");
+    loader.start();loader.set_dependencies_ready(true);
+    unsigned outputs=0;
+    for(unsigned n=0;!loader.kernel_done();++n) {
+        require(n<300,"native VXM loaded kernel timeout");system->tick();
+        for(unsigned t=0;t<hw::kTileRows;++t)for(const auto &o:system->chip().vxm_unit().outputs_at(t)) {
+            ++outputs;for(unsigned l=0;l<8;++l)require((unsigned(o.byte_values[l][0])|(unsigned(o.byte_values[l][1])<<8))==0x3c00,"native VXM loaded numeric result");
+        }
+    }
+    require(outputs==2*hw::kTileRows && system->chip().vxm_unit().idle(),"native VXM loader completion/drain");
+}
+
+// Exercise DMA, program commit, native T issue and actual SRAM writeback.
+// The two byte planes occupy independent MEM slices in group zero.
+void sxm_mem_load()
+{
+    auto system = std::make_unique<C2cDmaSystem>(ddr_config(), 1);
+    auto& chip = system->chip();
+    constexpr auto side = Hemisphere::East;
+    constexpr auto lanes = hw::kLanesPerTile;
+    constexpr auto rows = hw::config::kSxmUseFifo ? hw::kPhysicalVectorBytes : lanes;
+    constexpr auto latency = hw::config::kSxmUseFifo
+        ? sxm_fifo::output_offset : sxm_config::transpose_latency;
+    constexpr auto distance = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
+    constexpr auto read = 8u, target = 256u;
+    constexpr auto issue = read + distance, write = issue + latency + distance;
+    std::vector<ProgramImage> images;
+    const auto submit = [&](IcuMacroQueueKind kind, std::size_t index, IcuQueueMode mode,
+                            const auto& words) {
+        auto bytes = program_bytes(words);
+        auto base = 0x20000u + images.size() * 0x1000u;
+        stage(*system, base, bytes);
+        images.push_back({base, kind, index, bytes.size(), mode});
+    };
+    auto value = [](std::size_t row, std::size_t column) {
+        return static_cast<std::uint16_t>(0x4100u + row * 131u + column * 7u);
+    };
+    for (unsigned p = 0; p < 2; ++p) {
+        for (unsigned row = 0; row < rows; ++row)
+            for (unsigned col = 0; col < hw::kPhysicalVectorBytes; ++col)
+                chip.initialize_mem_sram_lane_byte(side, p, col / lanes, row, col % lanes,
+                    static_cast<std::uint8_t>(value(row, col) >> (8 * p)));
+        const std::array<MemMacro, 2> ops{{
+            {{read, rows, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+             MemInstruction::Read(0, StreamId::East(16 + p))},
+            {{write, rows, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+             MemInstruction::Write(target, StreamId::West(2 + p))}
+        }};
+        submit(IcuMacroQueueKind::Mem, InstructionControlUnit::mem_queue(side, p, 0),
+               IcuQueueMode::Macro, encode_mem_macro_image(ops));
+    }
+    InstructionControlUnit::SxmTransposeIcu queue;
+    queue.push_nop(issue);
+    const SxmStreamId src{StreamId::East(16).packed()}, dst{StreamId::West(2).packed()};
+    queue.push_instruction(hw::config::kSxmUseFifo
+        ? SxmInstruction::FifoTranspose(src, dst) : SxmInstruction::LocalTranspose(src, dst));
+    std::vector<isa::SxmImemWord> words;
+    for (std::size_t n = 0; n < queue.imem_occupancy(); ++n)
+        words.push_back(queue.read_committed_imem(n));
+    submit(IcuMacroQueueKind::SxmTranspose, hemisphere_index(side), IcuQueueMode::Native, words);
+    auto& loader = system->program_loader();
+    loader.submit(images, 0);
+    wait_ready(*system);
+    require(chip.sxm_unit(side).idle(), "SXM ran before DMA commit");
+    loader.start();
+    loader.set_dependencies_ready(true);
+    for (unsigned t = 0; !loader.kernel_done(); ++t) {
+        require(t < write + rows + hw::kTileRows + 128, "MEM/SXM DMA program did not drain");
+        system->tick();
+    }
+    for (unsigned row = 0; row < rows; ++row)
+        for (unsigned col = 0; col < hw::kPhysicalVectorBytes; ++col)
+            for (unsigned p = 0; p < 2; ++p) {
+                const auto expected = value(col % rows, col / rows * rows + row);
+                require(chip.read_mem_sram_lane_byte(side, p, col / lanes, target + row, col % lanes)
+                    == static_cast<std::uint8_t>(expected >> (8 * p)), "DMA MEM/SXM transpose mismatch");
+            }
+}
+
 int main() try
 {
-    cached_segments_and_reset();
-    barrier_storage_and_activation();
+    sxm_mem_load();
+    native_vxm_load();
+    if constexpr (hw::kCommonBarrierCapacity > 0) barrier_storage_and_activation();
     ProgramLoadConfig config;
     config.bus_bytes_per_cycle = 32;
     config.route_latency_cycles = config.imem_write_ii_cycles
@@ -241,12 +281,12 @@ int main() try
         << *configured.all_images_committed - *configured.request_accepted
         << " bus_bytes_per_cycle=" << ProgramLoadConfig{}.bus_bytes_per_cycle
         << " dma_fifo_depth_vectors=" << hw::config::kDmaFifoDepthVectors << '\n';
-    config.bus_bytes_per_cycle = 1;
+    config.bus_bytes_per_cycle = 4;
     const auto narrow = sweep(config);
     require(*narrow.all_images_committed > *baseline.all_images_committed
         && narrow.bus_wait_cycles > 0, "bus serialization has no timing effect");
     config.bus_bytes_per_cycle = 32;
-    config.imem_write_ii_cycles = 32;
+    config.imem_write_ii_cycles = 4;
     const auto slow_write = sweep(config, 1);
     require(*slow_write.all_images_committed > *baseline.all_images_committed
         && slow_write.target_wait_cycles > 0 && slow_write.dma_credit_wait_cycles > 0,
@@ -259,28 +299,58 @@ int main() try
     config.imem_write_commit_latency_cycles = 1;
     config.route_latency_cycles = 4;
     const auto slow_route = sweep(config);
-      std::cout << "route_sweep baseline=" << *baseline.all_images_committed
-          << " slow=" << *slow_route.all_images_committed
-          << " first_baseline=" << *baseline.images[0].first_write_accepted
-          << " first_slow=" << *slow_route.images[0].first_write_accepted << '\n';
-      require(*slow_route.images[0].first_write_accepted == *baseline.images[0].first_write_accepted + 3
-          && *slow_route.all_images_committed <= *baseline.all_images_committed + 3,
+    require(*slow_route.all_images_committed == *baseline.all_images_committed + 3,
         "route latency is not pipelined");
     config.route_latency_cycles = 1;
     const auto shared = sweep(config, 16, true);
     require(*shared.all_images_committed > *baseline.all_images_committed,
         "program and weight reads bypassed shared DDR bandwidth");
-    (void)relay_trace(4);
-    (void)relay_trace(16);
-    (void)relay_trace(InstructionControlUnit::kMemQueuesPerHemisphere-1);
 
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), 1,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
-    const auto mem = image_bytes(true, 9), mxm = image_bytes(false, 7);
+    const auto mem = mem_image_bytes(9);
+    MxmProgramImage nativeMxm;
+    nativeMxm.program.runs.push_back({MxmStream::Parameter,32,1,1,rtl::ParamLoadInstruction{}.encode()});
+    const auto words=encode_mxm_program_image(nativeMxm);
+    std::vector<std::uint8_t> mxm;
+    for(auto word:words) for(unsigned b=0;b<4;++b) mxm.push_back(word>>(8*b));
     stage(*system, 0x1000, mem); stage(*system, 0x2000, mxm);
     const ProgramImage a{0x1000, IcuMacroQueueKind::Mem, 0, mem.size()};
-    const ProgramImage b{0x2000, IcuMacroQueueKind::MxmLoad, 0, mxm.size()};
+    const ProgramImage b{0x2000, IcuMacroQueueKind::Mxm, 0, mxm.size(),
+        IcuQueueMode::Macro,ProgramStorage::NativeMxm};
+    for (auto kind : {IcuMacroQueueKind::Mem, IcuMacroQueueKind::Vxm, IcuMacroQueueKind::SxmTranspose}) {
+        auto wrong = b;
+        wrong.kind = kind;
+        rejects([&]{ loader.submit({wrong}, 0); });
+    }
+    for (unsigned id : {1u, 2u, 3u}) {
+        auto invalid=b;
+        invalid.storage=ProgramStorage::Imem;
+        invalid.kind=static_cast<IcuMacroQueueKind>(id);
+        invalid.byte_count=invalid.physical_word_bytes=16;
+        rejects([&] { loader.submit({invalid},0); });
+    }
+    rejects([&]{auto invalid=b;invalid.mode=IcuQueueMode::Native;loader.submit({invalid},0);});
+    for (auto kind : {IcuMacroQueueKind::SxmTranspose,IcuMacroQueueKind::SxmPermute}) {
+        auto wrong=a;wrong.kind=kind;wrong.mode=IcuQueueMode::Macro;
+        if (hw::config::kSxmUseFifo && kind == IcuMacroQueueKind::SxmTranspose)
+            system->chip().icu().validate_program_image(wrong);
+        else
+            rejects([&]{loader.submit({wrong},0);});
+    }
+    // These extended subtypes are reserved on native MEM queues.
+    for(unsigned subtype : {2u,7u,8u,9u,10u,11u}) {
+        InstructionControlUnit::MemIcu memQueue;
+        InstructionControlUnit::MemIcu::Entry raw{};
+        raw.lanes[0]=3;raw.lanes[2]=subtype<<24;
+        memQueue.append_program(raw);
+        rejects([&]{(void)memQueue.tick();});
+    }
+    // VXM programs require NativeVxm storage even when the word extent fits.
+    ProgramImage wrong_storage{0x3000, IcuMacroQueueKind::Vxm, 0, 12,
+        IcuQueueMode::Native, ProgramStorage::Imem};
+    rejects([&] { loader.submit({wrong_storage}, system->cycle()); });
     rejects([&] { auto invalid = a; invalid.byte_count = 13; loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.mode = static_cast<IcuQueueMode>(3); loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.queue_index = InstructionControlUnit::kMemQueues;
@@ -302,27 +372,8 @@ int main() try
         require(system->cycle() < 20000, "multi-queue load timed out");
     }
     const auto previous = loader.statistics();
-    require(*previous.images[1].first_ddr_request >= *previous.images[0].image_committed,
+    require(*previous.images[1].first_ddr_request > *previous.images[0].image_committed,
         "queue switch preceded the last commit");
-    const auto packets=[](std::size_t n){return (n+31)/32;};
-    const auto beat=system->ddr4().axi().config().beat_bytes;
-    const auto padded=[&](std::size_t n){return (n+beat-1)/beat*beat;};
-    require(loader.dma().statistics().ar_handshakes==packets(a.byte_count)+packets(b.byte_count)
-        && previous.dma_bytes==padded(a.byte_count)+padded(b.byte_count),
-        "multi-image transition lost a DMA request or counted bytes twice");
-    require(previous.word_fifo_writes == a.word_count()+b.word_count()+2
-            && previous.word_fifo_reads == previous.word_fifo_writes
-            && previous.ingress_fifo_writes == previous.word_fifo_writes
-            && previous.ingress_fifo_reads == previous.word_fifo_writes,
-        "Program Word or ingress FIFO lost a physical record");
-    require(previous.relay_writes
-            == (a.word_count()+1)+hw::config::kProgramLoadRelaysPerHemisphere*(b.word_count()+1)
-            && previous.relay_reads == previous.relay_writes,
-        "MEM-near and MXM-tail records crossed the wrong Relay count");
-    require(previous.peak_word_fifo != 0
-            && previous.peak_ingress_fifo != 0
-            && previous.peak_relay_level != 0,
-        "Program distribution FIFO occupancy was not observable");
     compare(*system, a, mem); compare(*system, b, mxm);
     // A fresh, executable Native program exercises safe long/short switching.
     system=std::make_unique<C2cDmaSystem>(ddr_config(),1,SystemHardwareConfiguration{},config);
@@ -346,7 +397,7 @@ int main() try
     rejects([&]{safe.submit({},system->cycle());});data.pop_received();
     const auto request=system->ddr4().request_read(0x9000);
     while(!system->ddr4().idle()) system->tick();
-    require(safe.can_load_program(),"unrelated DDR client blocked a drained program");
+    require(!safe.can_load_program(),"DDR response was excluded from drain");
     system->ddr4().pop_read_completion(request);
     require(safe.can_load_program() && safe.statistics().kernel_done_cycle==done,"completion latch changed");
     const auto nextCycle=system->cycle();

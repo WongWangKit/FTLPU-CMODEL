@@ -5,62 +5,113 @@ CMake 配置阶段读取它并生成编译期常量，Software 编译器也可�
 
 ## 默认配置和 JSON 格式
 
-新构建不指定 `FTLPU_HARDWARE_CONFIG` 时，两仓均选 [LPU32 广域配置](../config/ftlpu-lpu32-mixed.json)，
-P/RT/Q 为 192/128/384；16 档可显式选 [LPU16 广域配置](../config/ftlpu-lpu16-mixed.json)，为 112/128/832。
-P 是32 B程序包数；RT 是每 lane 的 RX 与 TX 各自的向量槽数；Q 是共享在途事务额度。这是 CModel 默认选型，不是 RTL 物理深度。
-原生 LPU32 和 LPU16-decode 文件未替换；已配置的 CMake 缓存也不自动迁移。
-以下为基础结构示意，完整字段及当前默认值以所选文件为准：
+CModel 默认使用 [ftlpu-rtl-lpu32.json](../config/ftlpu-rtl-lpu32.json)。使用 `FTLPU_HARDWARE_CONFIG` 可选择其他配置。
+
+### 四个模块的实现
+
+每份机型 JSON 都能独立使用。`target` 记录整机与独立端口入口。
+四个顶层模块各自包含实现类 `implementation`、头文件 `header`、存储结构、数据通路和时序。
+
+| 模块 | 实现 | 查阅位置 |
+| --- | --- | --- |
+| SXM | `ftlpu::SxmSlice` | `transpose_architecture` 选择整矩阵转置方式。`transpose` 并列描述两种实现，`rotate` 给出 2 选 1 MUX 的延迟公式。 |
+| MEM | `ftlpu::MemArrayModel::Bank` | `executable_opcodes` 包含对角读写和 Gather，`moe` 描述路由取址。Scatter 目前仅支持编解码。 |
+| MXM | `ftlpu::rtl::MxmCore` | `weight_ingress` 给出权重与参数的 SR 编号、参数双缓冲和 Scale/Zero 槽位。`backend` 给出 FP32 累加器的分 Bank 和原位写回时序。 |
+| VXM | `ftlpu::rtl::VxmTile` | `basic_cycles`、`multiply_cycles`、`special_cycles` 给出运算拍数，`lut` 描述定点表位宽和 Log 精度。Log 计算结果按八拍时序输出，内部各拍寄存器尚未建模。 |
+
+CMake 直接读取所选 JSON，校验实现名、固定时序和指令约束，将编译期常量写入 `hardware_config.hpp`。
+现行实现要求使能 MXM 本地反量化和权重激活重叠，关闭 VXM FMA。
+配置 MXM 的入口参数时使用 `mxm.weight_ingress`。
+三份 RTL 配置由 `scripts/generate_rtl_profiles.py` 从对应的 `config/mem-profiles/` 机型生成。
+运行 `python scripts/generate_rtl_profiles.py --check` 可只检查差异。
+
+以下为基础结构示意，完整字段以配置文件为准。
 
 ```json
 {
   "schema_version": 2,
   "target": {
-    "name": "ftlpu-lpu32"
+    "name": "ftlpu-rtl-lpu32"
   },
   "topology": {
     "hemispheres": 2,
     "tiles_per_slice": 4,
     "lanes_per_tile": 8
   },
+  "sxm": {
+    "implementation": "ftlpu::SxmSlice",
+    "transpose_architecture": "mem-buffered",
+    "transpose_storage": "shift_register",
+    "transpose_arrays_per_superlane": 1,
+    "rotate_mux_inputs": 2,
+    "rotate_mux_levels_per_cycle": 1
+  },
   "mem": {
+    "implementation": "ftlpu::MemArrayModel::Bank",
     "slices_per_hemisphere": 52,
     "banks_per_slice": 2,
-    "rows_per_bank": 8192,
-    "bytes_per_lane": 1
+    "rows_per_bank": 2048,
+    "bytes_per_lane": 1,
+    "ports_per_bank": 1,
+    "hops": [1, 3],
+    "gather_address_depth": 8
   },
   "sr": {
     "registers_per_lane": 64,
     "bytes_per_stream_per_lane": 1
   },
   "mxm": {
-    "accum_contexts": 4,
-    "is_columns": 4,
-    "supported_modes": [
-      "ws-vector", "ws-block", "is-vector", "is-block"
-    ]
+    "implementation": "ftlpu::rtl::MxmCore",
+    "accum_contexts": 32,
+    "supported_modes": ["ws-vector"],
+    "dequant_stages": 5,
+    "bf16_direct_stages": 3,
+    "banks_per_result_group": 2,
+    "accumulator_read_to_write_cycles": 5,
+    "weight_ingress": {
+      "stream_count": 32,
+      "quantized_weight_stream": 0,
+      "parameter_streams": [1, 2, 3, 4, 5],
+      "bf16_direct_streams": [6, 7],
+      "parameter_buffers": 2,
+      "zero_point_enable": true,
+      "weight_formats": ["int8", "fp4_e2m1", "fp8_e4m3fn", "bf16"],
+      "scale_formats": ["bf16", "fp32", "ue8m0", "nvfp4"]
+    }
+  },
+  "throughput": {
+    "mxm_weight_buffers": 2,
+    "mxm_local_dequant_enabled": 1,
+    "mxm_weight_activation_overlap_enabled": 1,
+    "vxm_fma_enabled": 0
   },
   "vxm": {
-    "alus": 16
+    "implementation": "ftlpu::rtl::VxmTile",
+    "alus": 16,
+    "subnormals": {"fp32": "gradual_underflow", "fp16": "flush_to_zero", "bf16": "flush_to_zero"},
+    "basic_cycles": 1,
+    "multiply_cycles": 2,
+    "special_cycles": 8
   }
 }
 ```
 
 ### `icu`：存储、队列与 Macro 前端
 
-ICU 参数也由同一 JSON 生成，CModel 的实际队列模板与 SOFTWARE 的调度、容量分析共用生成值。2026-11-02 将原 C++ 默认值显式写入配置，数值未改；当时 QCTL 为每队列 16 条 RAM＋8 条缓存；后续 main 已接入 512 条共享池、每队列最多 16 条及 4 条缓存。旧 schema v2 文件省略新增字段时沿用原默认值。
+ICU 参数也由同一 JSON 生成，CModel 的实际队列模板与 SOFTWARE 的调度、容量分析共用生成值。QCTL 使用 512 条共享池，每队列最多 16 条及 4 条缓存。
 
 以下深度均为每队列；`mem/mxm/vxm/sxm/c2c` 是字段名前缀，不是五份独立配置文件。
 
 | 字段 | MEM | MXM | VXM | SXM | C2C |
 |---|---:|---:|---:|---:|---:|
-| `*_instruction_bits` | 96 | 128 | 96 | 96 | 96 |
+| `*_instruction_bits` | 96 | 32 | 96 | 96 | 96 |
 | `*_imem_depth` | 131072 | 65536 | 2048 | 2048 | 32768 |
 | `*_iq_depth` | 16 | 16 | 16 | 16 | 16 |
 | `*_macro_contexts` | 32 | 40 | 4 | 4 | 4 |
 
 | 公共字段 | 默认值 | 含义 |
 |---|---:|---|
-| `mem_macro_context_bits` / `mxm_macro_context_bits` | 256 | packed-v1 活跃 Context 位宽 |
+| `mem_macro_context_bits` | 256 | MEM packed-v1 活跃 Context 位宽 |
 | `fetch_latency_cycles` | 1 | i-MEM 读响应延迟 |
 | `macro_imem_request_ii_cycles` | 1 | Macro 取指请求间隔 |
 | `barrier_latency_cycles` | 35 | 原生同步通知传播延迟 |
@@ -73,21 +124,16 @@ ICU 参数也由同一 JSON 生成，CModel 的实际队列模板与 SOFTWARE �
 | `queue_control_read_latency` / `queue_control_read_ports` | 2 / 1 | 控制 RAM 读取延迟 / 端口数 |
 | `queue_control_storage_version` | 1 | 共享池模式；0 为独立 RAM 兼容模式 |
 | `queue_control_pool_capacity` / `queue_control_pool_read_ii` | 512 / 1 | 全片共享池容量 / 请求间隔 |
-| `common_barrier_capacity` | 1024 | 旧 BARR 的全片表容量 |
+| `common_barrier_capacity` | 1024 | BARR 的全片表容量 |
 
 修改物理配置后，两工程须使用同一文件重新配置和构建（CMake 参数 `-DFTLPU_HARDWARE_CONFIG=<JSON绝对路径>`），再以该文件作为 SOFTWARE 的 `--target-config` 重新编译程序。配置文件变化会触发 CMake 重新生成头文件；不必再修改 `hardware_params.hpp` 或队列模板。
 
-校验包括正整数及范围、IQ 不大于 i-MEM、reservoir 至少 2 字、解码窗口至多 64 bit；C++ 还按实际 codec 检查 IQ 能容纳完整包。指令字宽与 256-bit Context 是当前编码约束，虽列在配置中，但不允许任意改值。Native FU3D/Run2D 的单 Context 执行语义、包字段布局和固定单发射能力仍是实现约束，增加 JSON 数字不会增加这些能力。同类队列共用深度，尚无逐队列编号覆盖。
+MXM 的 `mxm_instruction_bits` 指 NMX2 镜像的 32 位存储字。每个描述符占 2 到 5 个字。五条硬件指令流各有独立的指令位宽和 context 容量，详见 [指令前端说明](fu_instruction_frontends.zh-CN.md)。MEM 的 packed-v1 Context 固定为 256 位。
 
-现有容器已保存的 i-MEM 和 MEM/MXM Context 几何继续参与原 ABI/容量校验。本次不改变 v39 布局；IQ、C2C 存储、Macro 前端及相关时序仍是构建期参数，未新增容器字段。编译器会拒绝 `--target-config` 中与当前构建不一致的这些参数，并提示重建，避免无效覆盖被忽略。跨前端配置搬运旧二进制不能作为已验证用法，应配套重建并重新编译、验证程序。
+修改硬件配置后应同步重建模型和编译器，重新生成程序镜像。整机使用 `NMX2`，含 MXM 的专家模板使用内嵌 `NMX2` 的 `RCU6`。
 
-配置回归入口为 `subsystem.icu.configuration`：验证缺省兼容、非默认值传递及非法值拒绝；默认控制行为沿用 `unit.icu.queue_control`。2026-11-02 配置化复验结果：
-
-- 配置生成测试、CModel 控制测试及 SOFTWARE QCTL 容器测试通过；新增字段全部省略时，与显式默认值生成的完整头文件相同。
-- 非默认配置的实际队列编译/执行探针通过：MEM i-MEM 512、IQ 8、Context 16；MXM i-MEM 256、IQ 8、Context 24；取指延迟/间隔 2；reservoir 4、窗口 32、DDB 4、前视 6、run 容量 4。末地址可读写，超出新容量的写入拒绝。
-- 默认 seq32 Native 与 Raw Macro 重新编译后，分别为 358,482 B 和 487,546 B，与上一轮已完成数值验证的文件逐字节相同；4 类不匹配的构建期参数覆盖被编译器拒绝。
-
-本次未重复完整 decoder 数值仿真；上一轮 seq32 证据见 SOFTWARE 的 `docs/queue_control_16x8_validation.zh-CN.md`。本次小型日志、探针及二进制哈希归档在 SOFTWARE 的 `docs/evidence/icu-configuration/`，构建日志保留在 `out/icu-config/`。非默认几何的小测试不代表该配置已通过完整 decoder 验收。
+`subsystem.icu.configuration` 比较显式默认值与省略可选字段时生成的头文件，
+检查自定义参数是否传递，并验证非法配置被拒绝。队列行为见 `unit.icu.queue_control`。
 
 ### `stream_topology`（schema v2）
 
@@ -118,15 +164,13 @@ MEM 边界数量为 `slices_per_hemisphere / slices_per_group + 1`。
 例如 52 slices、每组 4 slices 始终对应 13 组和 14 个 MEM 边界，增加 tile 数
 不会改变这些 SR 边界。compiler、CModel 和 target ABI 都读取独立的分组配置。
 
-SXM 编码按物理 lane 数派生 Permute map 位宽和包长度：4 tiles × 8 lanes
-保留原有 5-bit map、4 个 96-bit ICU word；8 tiles × 8 lanes 使用 6-bit map、
-6 个 ICU word。后者使用版本 1 的三位 continuation word index；Transpose
-仍为 2 个 ICU word。旧 FU 编码也随 lane/tile 选择器位宽扩展。
-MXM 地址、column 和 stride 位宽也从物理几何派生：8-tile 使用 14-bit
-accumulator 地址、3-bit column 和 15-bit signed stride，Compute ICU 包为
-3 个 128-bit word；4-tile 保留原来的 2 个 word 和字段布局。ICU 到 FU 的
-编码使用同一几何定义。ABI 的编码版本字段在 4-tile 为 1、宽格式为 2，
-runtime 会拒绝不匹配的版本。模型是否完成整层验收，以实际运行报告为准。
+SXM 的 `LocalTranspose`、`FifoTranspose` 和 `VectorRotate` 各占一个 96-bit native i-MEM 字。
+旋转距离取值为 0 到 SL 数减一。
+MXM 以 `NMX2` 的 32 位字存储镜像。`MxmProgram` 的每条描述符有两个必需字，
+按需增加 count、interval 和地址步长，每条共 2 到 5 个字。
+Backend 用 `ceil(log2(accumulator_depth))` 位表示地址，默认深度 1024 时地址为 10 位。
+程序加载须使用 `ProgramStorage::NativeMxm`、`IcuMacroQueueKind::Mxm` 和 `IcuQueueMode::Macro`。
+详见 [指令前端](fu_instruction_frontends.zh-CN.md)。
 
 `c2c.beat_bytes` 独立指定每条 C2C lane 每拍传输字节数。未设置时默认
 32 B（小于 32 B 的物理 vector 使用其自身宽度）；值必须为正且不大于
@@ -136,8 +180,7 @@ DDR 使用同一 beat 宽度，字节带宽与延时仍由 `external_memory` 独
 DMA 请求携带物理 C2C hemisphere/lane/direction 身份，DDR 调度每周期最多
 服务该方向的同一 lane 一次；增加 outstanding 请求不会增加链路带宽。
 不同 lane 仍可并行，且共享 DDR 总字节预算和 request queue。
-默认使用 4 accumulator contexts，每个 MXM 的 FP32 accumulator 容量
-从 32×32×4×4 = 16 KiB 派生为 64×64×4×4 = 64 KiB。
+在 RTL LPU16/32/64 配置中，每个 MXM 有 1024 行 FP32 累加存储，总容量分别为 64、128 和 256 KiB。
 
 `fabric` 名称 `east`/`west` 表示全局物理 hemisphere；`flow` 不使用 east/west，避免
 和全局位置混淆。对于默认的对称模板，East fabric 的 `forward` 是全局向东，West
@@ -176,7 +219,7 @@ row_lanes = tiles_per_slice × lanes_per_tile
 | --- | --- | ---: |
 | `mem.slices_per_hemisphere` | 每个 hemisphere 的 MEM slice 数 | 52 |
 | `mem.banks_per_slice` | 每个 MEM slice 的 bank 数 | 2 |
-| `mem.rows_per_bank` | 单个 bank 的 row depth | 8192 |
+| `mem.rows_per_bank` | 单个 bank 的 row depth | 2048 |
 | `mem.bytes_per_lane` | 一个 row 中每条 lane 的字节数 | 1 |
 
 容量按照以下关系派生：
@@ -188,14 +231,18 @@ slice_capacity_bytes = row_bytes × slice_depth_rows
 chip_capacity_bytes  = hemispheres × slices_per_hemisphere × slice_capacity_bytes
 ```
 
-默认配置中：
+默认 `ftlpu-rtl-lpu32.json` 的容量如下。
 
 ```text
 row_bytes        = 4 × 8 × 1 = 32 bytes
-slice_depth      = 2 × 8192 = 16384 rows
-单 slice 容量   = 32 × 16384 = 512 KiB
-全芯片 MEM 容量 = 2 × 52 × 512 KiB = 52 MiB
+slice_depth      = 2 × 2048 = 4096 rows
+单 slice 容量   = 32 × 4096 = 128 KiB
+全芯片 MEM 容量 = 2 × 52 × 128 KiB = 13 MiB
 ```
+
+显式选择 `ftlpu-lpu32.json` 时，8192 行配置使用同一个 Bank 实现。
+整机几何取自编译期 JSON，独立端口还可用 `Config::profile` 选取 2、4 或 8 个 SL。
+见 [MEM 接口和时序](rtl_alignment.md#mem)。
 
 `rows_per_bank` 是单个 bank 的地址深度，不是整个 slice 在两个 bank 之间平分后的
 总深度。修改该值后，CModel 和 Software 都需要重新配置并构建。
@@ -210,42 +257,95 @@ slice_depth      = 2 × 8192 = 16384 rows
 当前 6-bit stream ISA 要求 `registers_per_lane = 64`，派生为 eastward 和 westward
 各 32 条 stream。当前 byte-stream 数据通路要求两个 byte-width 字段都为 1。
 
+### SXM
+
+修改所选 JSON 的 `sxm.transpose_architecture` 后，重新运行 CMake 配置和构建。两种实现由同一 `SxmSlice` 入口接入，每个 SL 共用一份移位阵列。
+
+- `mem-buffered` 由 `LocalTranspose` 完成局部转置，配合 MEM 对角线读写和 `VectorRotate` 完成跨块重排。
+- `fifo` 用 `FifoTranspose` 接收连续两条字节 SR 上的 16 位元素，在 SXM 内完成整矩阵转置。入口延迟逐 SL 增加，出口延迟反向递减。`transpose.fifo.delay_step_cycles` 必须等于 `lanes_per_tile − 1`。
+
+两种配置都支持 `LocalTranspose` 和 `VectorRotate`，切换配置后需显式发出 `FifoTranspose` 才会走整矩阵 FIFO 通路。
+
+| 字段 | 默认值 | 硬件含义 |
+|---|---:|---|
+| `transpose_architecture` | `"mem-buffered"` | 整矩阵转置选择 `"mem-buffered"` 或 `"fifo"`。详细参数分别见 `transpose` 下的同名条目。 |
+| `transpose_storage` | `"shift_register"` | 固定使用移位寄存器。纵向从底边输入、上边输出，横向从右边输入、左边输出。 |
+| `transpose_arrays_per_superlane` | 1 | 每个 SL 固定一份 L×L×16 bit 阵列，L 取自 `topology.lanes_per_tile`。一次移位同时送出旧块和接收新块。 |
+| `rotate_mux_inputs` | 2 | 每级固定采用 2 选 1 MUX，由对应的 shift 位控制。 |
+| `rotate_mux_levels_per_cycle` | 1 | 每拍最多串联的 MUX 逻辑级数，取正整数。值越大，每拍组合路径越长。 |
+
+令 S 为 `topology.tiles_per_slice`，G 为 `rotate_mux_levels_per_cycle`。MUX 总级数由
+`ceil(log2(S))` 推导，交换占 `D = max(1, ceil(ceil(log2(S))/G))` 拍。
+每拍可发一条 `VectorRotate`，目的 SL d 的固定输出延迟为 `S−1+D+d`，与 shift 无关。
+LPU32 在 G=1 时 SL0 延迟 5 拍，在 G=2 时延迟 4 拍，消费指令和 MEM 写回按实际延迟安排。
+详见 [SXM 时序约定](sxm_scheduling_contract.md) 和 [硬件常量](../include/ftlpu/sxm/config.hpp)。
+
 ### MXM
 
 | 字段 | 含义 | 默认值 |
 | --- | --- | ---: |
-| `mxm.accum_contexts` | 每个 MXM 的完整 MXM tile FP32 accumulator context 数 | 4 |
-| `mxm.is_columns` | IS 启用的 supercell 列数，必须为 supercell 行数的正因数；4 行仅允许 1、2、4 列 | 4 |
-| `mxm.supported_modes` | target 支持的 MXM 数据流和权重输入粒度 | `ws-vector`、`ws-block`、`is-vector`、`is-block` |
+| `mxm.accum_contexts` | 每个 MXM 的 FP32 累加 tile 数，乘以矩阵行数得到逻辑地址深度 | 32（RTL LPU32） |
+| `mxm.supported_modes` | 权重驻留，Load 指令选择 Matrix 或 Column | `["ws-vector"]` |
+| `mxm.dequant_stages` | INT8、FP4、FP8 从入口采样到首列写入的拍数 | 5 |
+| `mxm.bf16_direct_stages` | BF16 直装从入口采样到首列写入的拍数 | 3 |
+| `mxm.banks_per_result_group` | 每个结果组的单端口 Bank 数 | 2 |
+| `mxm.accumulator_read_to_write_cycles` | AccStore 从读到原位写回的间隔 | 5 |
 
-`Linear1x16` 已删除，旧模式名称不能再写入 `supported_modes`。模式列表不能为空，不能重复，也不能包含
-未知模式。Software 直接读取 JSON 时还会检查模式集合是否与 Software 构建配置一致。
+上述四个 `mxm` 字段由 CMake 校验并写入生成的硬件头文件。两种入口拍数都从采样沿 L1 开始计算，详见 [权重入口与原位累加](native_mxm_system.zh-CN.md)。
+
+#### 权重入口
+
+在 [默认配置](../config/ftlpu-rtl-lpu32.json) 中，`stream_topology.bindings.mxm.weight_input` 选择物理边界和方向，`mxm.weight_ingress` 选择这个方向内的 SR 编号。默认入口使用 forward 方向的 E0～E31，每个 lane 的每条 SR 每拍传输一个字节。
+
+| 字段 | 默认值 | 对应的硬件行为 |
+|---|---|---|
+| `stream_count` | 32 | 每个方向可选的 SR 数量 |
+| `quantized_weight_stream` | 0 | E0 输入 INT8、FP8 或打包的 FP4 |
+| `parameter_streams` | [1, 2, 3, 4, 5] | 参数字节槽按顺序绑定到 E1～E5 |
+| `bf16_direct_streams` | [6, 7] | E6 低字节，E7 高字节，L3 写入首列 |
+| `parameter_buffers` | 2 | 每个 Superlane 独立的两套 Scale/Zero 参数 |
+| `zero_point_enable` | true | 允许 INT8 显式零点。关闭时仍可使用隐式零 |
+| `weight_formats` | INT8、FP4 E2M1、FP8 E4M3FN、BF16 | 顺序对应 `Dequant[2:1]`，BF16 只接受 `110` |
+| `scale_formats` | BF16、FP32、UE8M0、NVFP4 | 顺序对应 `ParamLoad[2:1]` |
+
+`ParamLoad` 和 `Dequant` 分别用 bit 0 选写入组和读取组。量化时可同拍读写不同组，同组冲突会拒绝双方。`throughput.mxm_weight_buffers` 控制 Supercell 的两套 BF16 权重存储，与入口的两套参数独立。后端的两个单端口 Bank 则由累加地址的奇偶选择。
+
+| `ParamLoad` 模式 | Scale（低字节在前） | 显式 INT8 Zero | 分组 Scale |
+|---|---|---|---|
+| BF16 | E1、E2 | E3 | — |
+| FP32 | E1～E4 | E5 | — |
+| UE8M0 | E1 | E2 | — |
+| NVFP4 | E1～E4 | 禁止 | E5 |
+
+更改 `parameter_streams` 会按槽位顺序整体重映射上表。CMake 要求 8 个默认入口编号互不重复，均为 0～31 的整数。缓冲数量和格式编码顺序由指令位域限定。使用 `scripts/generate_rtl_profiles.py` 重建 RTL 配置时，入口参数继承自对应的 `config/mem-profiles/ftlpu-lpu*.json`。
+
+编译后，`rtl::Config`、新建的 `MxmProgram` 和原生投影算子使用生成的绑定。NMX2 镜像保存量化权重和五条参数流的显式编号。CModel 保留程序级改绑能力，与固定接线 RTL 对拍时必须使用硬件编译时的编号。已有镜像需要重新生成，BF16 直装的两个编号仅由构建配置指定。
+
+#### 权重入口验证
+
+多格式反量化以 E0～E5 为默认入口，在 L5 写入首列。BF16 直装从 E6/E7 采样并在 L3 写入首列。
+`unit.mxm.bf16_direct` 和 `subsystem.mxm.native` 覆盖 CModel 的直装与整机路径。
+进行 RTL 对拍前，须确认外部 VMODEL 的 `lpu_mxm_config_pkg.sv` 和
+`lpu_mxm_weight_dequant_pipe.sv` 支持待测格式、端口绑定和采样时序。
 
 ### VXM
 
-`vxm.alus` 表示每个 lane 的物理 ALU 总数。当前 develop 链式结构固定为 16，
-对应两条镜像八级数据通路和 8 条共享 ICU queue；Ci 与 C(i+8) 共用配置。
-此值不等于 ICU queue 数量。CMake 配置与 C++ 编译均拒绝非 16 配置。
-2/4/8 是硬件 chain depth，不能通过更改此字段改变。原可变物理列数的显式 SR
-VALU 结构已备份至 `valu` 分支。
+`vxm.alus` 固定为 16，表示每个 lane 有两条镜像八级数据通路。
+Q0 至 Q7 同时配置 C0 至 C7 与 C8 至 C15。CMake 与 C++ 均会拒绝其他列数。
+链长 2、4、8 由驻留配置选择。
+`vxm.subnormals` 记录并校验各格式的非规格化数规则。FP32 使用渐进下溢（`gradual_underflow`），FP16 和 BF16 使用冲零（`flush_to_zero`）。
 
-## 创建和修改配置
+`icu.vxm_instruction_bits` 对应 96 位 ICU 控制字。8 条控制队列保留同步功能，
+队列 0 还支持 Top-K。算术命令由一个独立的 `VxmProgramQueue` 发射。
+`ProgramStorage::NativeVxm` 使用 NVX1 镜像，每个存储字 32 位，头部 3 个字，
+每个 run 25 个字，最多 4096 个 run。镜像构造、输入时序和重复字段见
+[原生 VXM 整机说明](native_vxm_system.zh-CN.md)。
 
-建议复制默认文件，不要用临时实验覆盖默认配置：
+## 修改机型配置
 
-```powershell
-Copy-Item `
-  .\config\ftlpu-lpu32.json `
-  .\config\ftlpu-experiment.json
-```
-
-推荐流程：
-
-1. 修改 `target.name`，为新配置提供唯一名称。
-2. 修改需要实验的物理字段。
-3. 使用新 JSON 重新配置并构建 CModel。
-4. 使用同一 JSON 重新配置并构建 FTLPU-SOFTWARE。
-5. 编译模型时继续显式传入同一 JSON，避免误用默认 target。
+1. 在 `config/` 下选定实际构建使用的机型文件，在相应模块段修改参数。
+2. 选择 SXM 整矩阵转置路径时，只需设置 `sxm.transpose_architecture`，两套结构参数保留在同一文件中。
+3. 用这份 JSON 重新配置并构建 CModel。联合编译时，FTLPU-SOFTWARE 应指定同一份 JSON 并重新生成程序镜像。
 
 JSON 已加入 CMake configure dependency，修改后执行 `cmake --build` 通常会自动重新配置。
 为了确保两个工程的 CMake cache 指向同一个文件，修改物理参数后仍建议显式重新执行两边的
@@ -257,7 +357,7 @@ configure 命令。不需要删除整个 build 目录。
 
 ```powershell
 cmake -S . -B build-custom `
-  -DFTLPU_HARDWARE_CONFIG="E:/configs/ftlpu-experiment.json"
+  -DFTLPU_HARDWARE_CONFIG="E:/path/to/FTLPU-CMODEL/config/ftlpu-rtl-lpu32.json"
 
 cmake --build build-custom --config Debug
 ```
@@ -272,7 +372,7 @@ CMake 会校验 JSON，并在 build 目录的 `generated/include` 下生成
 ```powershell
 cmake -S . -B build-custom `
   -DFTLPU_CMODEL_DIR="E:/path/to/FTLPU-CMODEL" `
-  -DFTLPU_HARDWARE_CONFIG="E:/configs/ftlpu-experiment.json"
+  -DFTLPU_HARDWARE_CONFIG="E:/path/to/FTLPU-CMODEL/config/ftlpu-rtl-lpu32.json"
 
 cmake --build build-custom --config Release
 ```
@@ -287,7 +387,7 @@ cmake --build build-custom --config Release
   --input .\model.stablehlo.mlir `
   --output .\model.kernel.mlir `
   --pipeline ftlpu-stablehlo-to-kernel `
-  --target-config "E:/configs/ftlpu-experiment.json"
+  --target-config "E:/path/to/FTLPU-CMODEL/config/ftlpu-rtl-lpu32.json"
 ```
 
 省略 `--target-config` 时，工具使用构建 Software 时生成的默认 target。自动化脚本中建议
@@ -334,14 +434,12 @@ vxm_alus = 16
 其中 `sram_depth_rows` 是单 bank depth；单 slice 总 depth 还需要乘以
 `banks_per_slice`。
 
-默认 4-tile 配置和 8-tile 实验配置均使用每个 MXM 4 个 ACC context。
-一个 context 保存一个完整的 FP32 MXM tile：4-tile 时为 32×32，
-每个 MXM 共 16 KiB；8-tile 时为 64×64，共 64 KiB。
-编译器按配置分配 ACC 行地址，已生成的旧程序不能直接复用于缩小容量后的硬件。
+上例 `ftlpu-lpu32` 的 4 个 context 共 16 KiB。默认 `ftlpu-rtl-lpu32` 的 32 个 context 共 128 KiB。
+编译器按配置分配 ACC 行地址，缩小容量后须重新分配地址。
 
 ## DMA 程序装载模型（首版）
 
-共享 JSON 另外接受以下仿真参数。旧配置缺省时使用表中默认值；CMake 生成
+共享 JSON 另外接受以下仿真参数。字段缺省时使用表中默认值；CMake 生成
 `hw::config` 常量，`C2cDmaSystem`、程序 DMA 和 `ProgramLoadConfig` 使用这些值初始化。
 修改 JSON 后重新 configure/build 即可改变模型时序；这些参数不进入指令 ABI。
 
@@ -372,10 +470,10 @@ loader.set_dependencies_ready(inputs_and_initial_weights_ready);
 system.tick();                       // 每调用一次，物理时钟和共享 DDR 前进一拍
 ```
 
-首版物理格式仅接受 MEM 96-bit、MXM load/compute/dequant 128-bit Macro 映像。
+MEM Macro 映像使用 96 位字。MXM 使用 `ProgramStorage::NativeMxm` 和 `IcuQueueMode::Macro`，NMX2 镜像以 32 位字传输。
 长度包含物理控制 word、物理 word 尾部填充，不包含 DMA 32-byte vector 的尾部填充。
 每个 word 内 lane 0 对应最低 32 bit，每个 lane 按 little-endian 字节顺序传输。
-不使用语义指令数量估算传输长度；未实现的 Native/VXM/SXM 格式明确报错。
+按编码后的物理字数计算传输长度。
 
 接收 FIFO 与 outstanding 共用同一 DMA credit 上限；64-byte 重组缓存、每拍最多接收
 一个 packet 的弹性传输流水线、提交延迟决定容量的写流水线都是有限资源。完整 word

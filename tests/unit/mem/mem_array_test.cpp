@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <memory>
 
 namespace {
 #ifdef FTLPU_TEST_MEM_R1
@@ -11,16 +12,6 @@ constexpr std::size_t kReadLatency = 1;
 constexpr auto kReadTiming = ftlpu::MemArrayModel::ReadTiming::Main;
 constexpr std::size_t kReadLatency = 0;
 #endif
-
-void commit_cycle(
-    ftlpu::MemArrayModel& mem,
-    ftlpu::StreamRegisterFabric& fabric)
-{
-    mem.validate_posedge();
-    fabric.validate_posedge();
-    mem.posedge();
-    fabric.posedge();
-}
 }
 
 int main()
@@ -28,12 +19,50 @@ int main()
     constexpr std::size_t kMemSlice = 8; // group 2: east input SR2, east output SR3
     constexpr std::size_t kAddress = 64;
     const auto stream = ftlpu::StreamId::East(5);
+    // The 20-Superlane model exceeds a small host stack across these fixtures.
+    auto storage = std::make_unique<ftlpu::MemArrayModel>(ftlpu::MemStreamPortMap::BetweenBoundaries(),
+        ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+    auto& mem = *storage;
+
+    // Read the last complete group, alternating diagonal and ordinary reads.
+    // A phase wrap must stay in this group in both Main and RegisteredR1.
+    {
+        constexpr auto layers = ftlpu::hw::kTileRows;
+        constexpr auto base = (ftlpu::hw::kSramDepthRows / layers - 1) * layers;
+        constexpr auto bank = ftlpu::hw::kMemBanksPerSlice - 1;
+        ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
+        for (std::size_t sl=0; sl<layers; ++sl)
+            for (std::size_t phase=0; phase<layers; ++phase)
+                mem.set_sram_lane_byte(kMemSlice,bank,sl,base+phase,0,
+                    static_cast<std::uint8_t>(sl*layers+phase));
+        const auto col = mem.ports().output_column(kMemSlice,stream.direction());
+        for (std::size_t t=0; t<3*layers+kReadLatency; ++t) {
+            if (t<2*layers) {
+                const auto row = base + t/2;
+                mem.enqueue_instruction(kMemSlice,bank,t%2
+                    ? ftlpu::MemInstruction::Read(row,stream)
+                    : ftlpu::MemInstruction::DiagonalRead(row,stream));
+            }
+            fabric.begin_cycle();
+            mem.evaluate(fabric);
+            fabric.stage_linear_links();
+            fabric.commit_cycle();
+            for (std::size_t sl=0; sl<layers; ++sl) {
+                const auto cell = fabric.cell(col,sl,0,stream);
+                if (t<sl+kReadLatency || t>=sl+kReadLatency+2*layers) {
+                    assert(!cell.valid);
+                    continue;
+                }
+                const auto issue = t-sl-kReadLatency;
+                const auto phase = (issue/2 + (issue%2 ? 0 : sl))%layers;
+                assert(cell.valid && cell.data == static_cast<std::uint8_t>(sl*layers+phase));
+            }
+        }
+    }
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kTile = ftlpu::hw::kTileRows - 1;
 
         for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
@@ -48,14 +77,14 @@ int main()
         // Main commits at the sampling edge; explicit R1 adds one response edge.
         mem.enqueue_instruction(kMemSlice, ftlpu::MemInstruction::Read(kAddress, stream));
         for (std::size_t cycle = 0; cycle <= kTile + kReadLatency; ++cycle) {
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             if (kReadLatency != 0 && cycle == kTile) {
-                assert(mem.next_read_responses().back().tile == kTile);
+                assert(mem.read_responses().back().tile == kTile);
                 assert(!fabric.staged_segment_valid(3, kTile, stream));
             }
             fabric.stage_linear_links();
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
 
         const auto source_column = mem.ports().output_column(kMemSlice, stream.direction());
@@ -70,9 +99,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kWriteAddress = 128;
         constexpr std::size_t kWriteIssueCycle = 3; // source SR boundary is column 2
 
@@ -87,7 +114,7 @@ int main()
                     ftlpu::MemInstruction::Write(kWriteAddress, stream));
             }
 
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
 
@@ -104,7 +131,7 @@ int main()
                     cycle,
                     "test source");
             }
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
 
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile) {
@@ -117,9 +144,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kWriteAddress = 160;
         constexpr std::size_t kWriteIssueCycle = 3;
         constexpr std::size_t kLastTile = ftlpu::hw::kTileRows - 1;
@@ -133,7 +158,7 @@ int main()
                     ftlpu::MemInstruction::WriteTap(kWriteAddress, stream));
             }
 
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
             if (cycle < ftlpu::hw::kTileRows) {
@@ -144,7 +169,7 @@ int main()
                 fabric.stage_payload_segment(
                     0, cycle, stream, bytes, cycle, "tap source");
             }
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
 
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile) {
@@ -165,9 +190,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kReadAddress = 192;
         constexpr std::size_t kWriteAddress = 193;
         constexpr std::size_t kIssueCycle = 3;
@@ -195,7 +218,7 @@ int main()
                         kWriteAddress, write_stream));
             }
 
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
             if (cycle < ftlpu::hw::kTileRows) {
@@ -205,7 +228,7 @@ int main()
                 }
                 fabric.stage_payload_segment(0, cycle, write_stream, bytes, cycle, "bank1 source");
             }
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
 
         const auto output_column = mem.ports().output_column(kMemSlice, read_stream.direction());
@@ -214,10 +237,10 @@ int main()
             // Read response through the existing SR commit boundary once.
             assert(mem.read_responses().back().tile == kLastTile);
             assert(!fabric.cell(output_column, kLastTile, 0, read_stream).valid);
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
         for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane) {
             const auto& read_cell = fabric.cell(output_column, kLastTile, lane, read_stream);
@@ -234,9 +257,7 @@ int main()
 
     {
         ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
-            ftlpu::MemStreamPortMap::BetweenBoundaries(),
-            ftlpu::MemArrayModel::MissingStreamPolicy::Error, kReadTiming);
+        mem.reset();
         constexpr std::size_t kReadAddress = 224;
         constexpr std::size_t kWriteAddress = 225;
         constexpr std::size_t kIssueCycle = 3;
@@ -262,7 +283,7 @@ int main()
                     ftlpu::MemInstruction::WriteTap(
                         kWriteAddress, write_stream));
             }
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
             if (cycle < ftlpu::hw::kTileRows) {
@@ -274,7 +295,7 @@ int main()
                 fabric.stage_payload_segment(0, cycle, write_stream,
                     bytes, cycle, "bank1 tap source");
             }
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
 
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile) {
@@ -295,9 +316,10 @@ int main()
     {
         ftlpu::StreamRegisterFabric fabric(
             ftlpu::hw::kMemBoundaryStreamRegisterColumns);
-        ftlpu::MemArrayModel mem(
+        auto zero_fill = std::make_unique<ftlpu::MemArrayModel>(
             ftlpu::MemStreamPortMap::BetweenBoundaries(),
             ftlpu::MemArrayModel::MissingStreamPolicy::ZeroFill, kReadTiming);
+        auto& mem = *zero_fill;
         constexpr std::size_t kAddress = 226;
         const auto stream = ftlpu::StreamId::West(3);
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile)
@@ -307,10 +329,10 @@ int main()
         mem.enqueue_instruction(kMemSlice, 0,
             ftlpu::MemInstruction::WriteTap(kAddress, stream));
         for (std::size_t cycle = 0; cycle < ftlpu::hw::kTileRows; ++cycle) {
-            fabric.low();
+            fabric.begin_cycle();
             mem.evaluate(fabric);
             fabric.stage_linear_links();
-            commit_cycle(mem, fabric);
+            fabric.commit_cycle();
         }
         for (std::size_t tile = 0; tile < ftlpu::hw::kTileRows; ++tile)
             for (std::size_t lane = 0; lane < ftlpu::hw::kLanesPerTile; ++lane)

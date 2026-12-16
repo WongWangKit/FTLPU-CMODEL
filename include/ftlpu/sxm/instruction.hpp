@@ -2,24 +2,17 @@
 
 #include "ftlpu/core/hardware_params.hpp"
 
-#include <array>
 #include <cstddef>
-#include <utility>
+#include <stdexcept>
 #include <vector>
 
 namespace ftlpu {
 
+// Keep the existing stream opcode values. The earlier opcodes are reserved.
 enum class SxmOpcode {
-    ShiftSelect,
-    Distribute,
-    Transpose,
-    Permute,
-};
-
-enum class SxmShiftSource {
-    Unshifted,
-    NorthShifted,
-    SouthShifted,
+    LocalTransposeToStream = 4,
+    VectorRotate = 5,
+    FifoTranspose = 6,
 };
 
 struct SxmStreamId {
@@ -37,78 +30,70 @@ inline bool operator!=(SxmStreamId lhs, SxmStreamId rhs)
 }
 
 struct SxmInstruction {
-    static constexpr std::size_t kZeroFill = static_cast<std::size_t>(-1);
-    static constexpr std::size_t kAllOutputRows = static_cast<std::size_t>(-1);
-    static constexpr std::size_t kAllInputRows = static_cast<std::size_t>(-1);
-    // Select one byte-stream pair and fan it out to every transpose row.
-    // Selector 8 retains the existing all-rows encoding; 9 is broadcast.
-    static constexpr std::size_t kBroadcastInputRows = 9;
-    // Selectors 9..15 emit row 0..6 and release the complete input block.
-    // Row 7 already releases it; selector 8 remains all rows.
-    static constexpr std::size_t kConsumeOutputRowBase = 9;
-    static constexpr std::size_t kAllOutputTiles = static_cast<std::size_t>(-1);
-    static constexpr std::size_t kTotalLanes = hw::kTileRows * hw::kLanesPerTile;
-
-    using LaneMap = std::array<std::size_t, hw::kLanesPerTile>;
-    using PermuteMap = std::array<std::size_t, kTotalLanes>;
     using StreamList = std::vector<SxmStreamId>;
 
-    SxmOpcode opcode{SxmOpcode::ShiftSelect};
-    SxmShiftSource shift_source{SxmShiftSource::Unshifted};
-    std::size_t shift_distance{1};
-    LaneMap lane_map{};
-    PermuteMap permute_map{};
-    std::size_t output_row{kAllOutputRows};
-    std::size_t input_row{kAllInputRows};
-    std::size_t output_tile{kAllOutputTiles};
+    SxmOpcode opcode{SxmOpcode::LocalTransposeToStream};
+    std::size_t shift_distance{};
     StreamList src_streams{};
     StreamList dst_streams{};
 
-    static SxmInstruction Distribute(SxmStreamId src, SxmStreamId dst, LaneMap map)
+    bool is_transpose() const noexcept
     {
+        return opcode == SxmOpcode::LocalTransposeToStream || opcode == SxmOpcode::FifoTranspose;
+    }
+
+    bool is_stream_operation() const noexcept
+    {
+        return is_transpose() || opcode == SxmOpcode::VectorRotate;
+    }
+
+    // One byte stream or a consecutive low/high pair carrying a 16-bit element.
+    static SxmInstruction StreamOperation(SxmOpcode operation, SxmStreamId src,
+        SxmStreamId dst, std::size_t planes, std::size_t rotation = 0)
+    {
+        if ((operation != SxmOpcode::LocalTransposeToStream && operation != SxmOpcode::VectorRotate
+             && operation != SxmOpcode::FifoTranspose)
+            || (planes != 1 && planes != 2) || rotation >= hw::kTileRows
+            || (operation == SxmOpcode::FifoTranspose && planes != 2)
+            || (operation != SxmOpcode::VectorRotate && rotation != 0))
+            throw std::invalid_argument("invalid SXM stream operation");
+        for (auto base : {src.stream, dst.stream})
+            if (base >= hw::kStreams || base % hw::kStreamsPerDirection + planes > hw::kStreamsPerDirection)
+                throw std::invalid_argument("SXM stream range crosses direction boundary");
         SxmInstruction instruction{};
-        instruction.opcode = SxmOpcode::Distribute;
-        instruction.lane_map = map;
-        instruction.src_streams = {src};
-        instruction.dst_streams = {dst};
+        instruction.opcode = operation;
+        instruction.shift_distance = rotation;
+        for (std::size_t p = 0; p < planes; ++p) {
+            instruction.src_streams.push_back({src.stream+p});
+            instruction.dst_streams.push_back({dst.stream+p});
+        }
         return instruction;
     }
 
-    static SxmInstruction Transpose(StreamList srcs, StreamList dsts)
+    void validate_stream_operation() const
     {
-        SxmInstruction instruction{};
-        instruction.opcode = SxmOpcode::Transpose;
-        instruction.src_streams = std::move(srcs);
-        instruction.dst_streams = std::move(dsts);
-        return instruction;
+        if (src_streams.empty() || dst_streams.empty())
+            throw std::invalid_argument("missing SXM stream");
+        const auto expected = StreamOperation(opcode, src_streams.front(), dst_streams.front(),
+            src_streams.size(), shift_distance);
+        if (src_streams != expected.src_streams || dst_streams != expected.dst_streams)
+            throw std::invalid_argument("SXM byte planes must be consecutive");
     }
 
-    static SxmInstruction ShiftSelect(
-        StreamList srcs,
-        StreamList dsts,
-        SxmShiftSource source,
-        std::size_t distance = 1)
+    static SxmInstruction LocalTranspose(SxmStreamId src, SxmStreamId dst, std::size_t planes = 2)
     {
-        SxmInstruction instruction{};
-        instruction.opcode = SxmOpcode::ShiftSelect;
-        instruction.shift_source = source;
-        instruction.shift_distance = distance;
-        instruction.src_streams = std::move(srcs);
-        instruction.dst_streams = std::move(dsts);
-        return instruction;
+        return StreamOperation(SxmOpcode::LocalTransposeToStream, src, dst, planes);
     }
 
-    static SxmInstruction Permute(
-        StreamList srcs,
-        StreamList dsts,
-        PermuteMap map)
+    static SxmInstruction FifoTranspose(SxmStreamId src, SxmStreamId dst)
     {
-        SxmInstruction instruction{};
-        instruction.opcode = SxmOpcode::Permute;
-        instruction.permute_map = map;
-        instruction.src_streams = std::move(srcs);
-        instruction.dst_streams = std::move(dsts);
-        return instruction;
+        return StreamOperation(SxmOpcode::FifoTranspose, src, dst, 2);
+    }
+
+    static SxmInstruction VectorRotate(SxmStreamId src, SxmStreamId dst,
+        std::size_t distance, std::size_t planes = 2)
+    {
+        return StreamOperation(SxmOpcode::VectorRotate, src, dst, planes, distance);
     }
 };
 

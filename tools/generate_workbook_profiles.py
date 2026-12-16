@@ -34,16 +34,17 @@ def main():
         config["target"]["name"] = name
         config["topology"].update(hemispheres=value(12), tiles_per_slice=value(13),
                                   lanes_per_tile=value(14))
+        config["sxm"]["transpose"]["fifo"]["delay_step_cycles"] = config["topology"]["lanes_per_tile"] - 1
         config["mem"].update(slices_per_hemisphere=value(29), banks_per_slice=value(31),
                              rows_per_bank=value(32), bytes_per_lane=value(33))
         config["stream_topology"]["bindings"]["mem"]["slices_per_group"] = value(30)
         config["sr"]["registers_per_lane"] = value(43)
         config["c2c"]["beat_bytes"] = value(44)
         config["mxm"].update(instances_per_hemisphere=value(16), accum_contexts=value(21))
-        config["vxm"]["alus"] = value(25)
+        # Keep the compiled VXM width from the baseline. The workbook's
+        # planned ALU count (row 25) is preserved in planning.workbook_rows.
         config["throughput"].update(mxms_per_hemisphere=value(16), mxm_weight_buffers=value(20))
-        # Layout seeds, not a general tensor lifetime allocator. Keeping legacy
-        # addresses 7936/1600 would already be out of bounds on the 1024-row target.
+        # Place scratch rows within the configured per-bank depth.
         config["memory"]["attention_mask_base_row"] = value(32) - 256
         config["memory"]["matmul_result_base_row"] = min(1600, value(32) // 2)
         config["external_memory"].update(
