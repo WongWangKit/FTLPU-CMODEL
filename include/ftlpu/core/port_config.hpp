@@ -6,26 +6,33 @@
 #include <stdexcept>
 
 namespace ftlpu::rtl {
-// Native replacement blocks, matching lpu_native_config_pkg and
-// lpu_mxm_config_pkg. Legacy whole-chip codecs have a separate ABI.
+// Port and whole-chip models share the native configuration and instruction fields.
 struct Config {
   std::size_t rows = hw::kTileRows, columns = hw::kTileRows,
               terms = hw::kLanesPerTile, outputs = hw::kLanesPerTile;
   std::size_t mem_depth = hw::kSramDepthRows,
-              accumulator_depth = hw::kMxmAccumulatorRows, queue_depth = 16;
-  static constexpr std::size_t lanes = 8, streams = 32;
+              accumulator_depth = hw::kMxmAccumulatorRows, queue_depth = hw::kIcuMxmIqDepth;
+  static constexpr std::size_t lanes = 8, streams = hw::config::kMxmWeightStreamCount;
+  static constexpr std::size_t weight_buffers = hw::config::kMxmWeightBuffers;
+  static constexpr std::size_t parameter_buffers = hw::config::kMxmParameterBuffers;
   // Byte stream bindings at each MXM row ingress. The last five bindings
   // are shared by the different parameter layouts.
-  static constexpr unsigned raw_weight_lo = 6, raw_weight_hi = 7;
-  std::size_t weight_q_stream = 0;
-  std::array<std::size_t, 5> weight_parameter_streams{1, 2, 3, 4, 5};
-  bool weight_zero_point_enable = true;
-  static constexpr std::size_t compute_hop = 3, result_hop = 1;
-  static constexpr std::size_t dot_stages = 9, partial_add_stages = 3;
-  static constexpr std::size_t dequant_stages = 5, add_stages = 3;
-  // Raw BF16 bypasses scale/dequant. The first cell samples on D3.
-  static constexpr std::size_t raw_bf16_stages = 3;
-  static constexpr std::size_t read_to_write = 5, backend_latency = 6;
+  static constexpr unsigned raw_weight_lo = hw::config::kMxmBf16DirectStreams[0];
+  static constexpr unsigned raw_weight_hi = hw::config::kMxmBf16DirectStreams[1];
+  std::size_t weight_q_stream = hw::config::kMxmQuantizedWeightStream;
+  std::array<std::size_t, 5> weight_parameter_streams = hw::config::kMxmParameterStreams<std::size_t>;
+  bool weight_zero_point_enable = hw::config::kMxmZeroPointEnable;
+  static constexpr auto compute_hop = hw::config::kMxmInstructionHop;
+  static constexpr auto result_hop = hw::config::kMxmResultHop;
+  static constexpr auto dot_stages = hw::config::kMxmDotStages;
+  static constexpr auto partial_add_stages = hw::config::kMxmPartialAddStages;
+  // Count the ingress sampling edge (L1) and the first cell write edge.
+  static constexpr std::size_t dequant_stages = hw::config::kMxmDequantStages;
+  static constexpr std::size_t bf16_direct_stages = hw::config::kMxmBf16DirectStages;
+  static constexpr std::size_t add_stages = 3;
+  static constexpr std::size_t accumulator_banks = hw::config::kMxmBanksPerResultGroup;
+  static constexpr std::size_t read_to_write = hw::config::kMxmAccumulatorReadToWriteCycles;
+  static constexpr std::size_t backend_latency = 1 + read_to_write; // read at launch + 1
   static Config profile(unsigned width) {
     Config c;
     c.accumulator_depth = 1024;
@@ -46,8 +53,8 @@ struct Config {
     if (!rows || rows > 64 || columns != rows || !terms || !outputs ||
         columns * outputs > 65535 || terms > 32 || mem_depth < 16 ||
         mem_depth > 32768 || (mem_depth & (mem_depth - 1)) ||
-        accumulator_depth < 2 || accumulator_depth > 65536 ||
-        accumulator_depth % 2 || !queue_depth)
+        accumulator_depth < accumulator_banks || accumulator_depth > 65536 ||
+        accumulator_depth % accumulator_banks || !queue_depth)
       throw std::invalid_argument("unsupported native RTL geometry");
     if (weight_q_stream >= streams)
       throw std::invalid_argument("invalid MXM weight stream binding");

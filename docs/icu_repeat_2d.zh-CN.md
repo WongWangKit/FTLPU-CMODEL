@@ -1,16 +1,29 @@
-# ICU Repeat2D 指令
+# ICU Repeat2D 宿主排程
 
-`Repeat2D` 是队列局部、阻塞式的二维单指令迭代控制。紧邻它之前的功能指令已经作为
-坐标 `(0, 0)` 发射；描述符按 outer-major、inner-minor 顺序产生其余坐标。
+`Repeat2D` 将上一条功能指令视为坐标 `(0, 0)`，先遍历内层 i，再推进外层 o。
+两个计数都包含基点。
 
 ```text
 cycle(o, i) = base_cycle + o * outer_interval + i * inner_interval
 delta(o, i) = o * outer_stride + i * inner_stride
 ```
 
-两个 count 均包含基点。执行期间只有当前本地队列被阻塞，其他 ICU 队列继续执行。
+## 整机入口
 
-## 96-bit 编码
+[队列生成器](../include/ftlpu/icu/distributed_queue.hpp) 的 `append_native_copies`
+在装载前为 MEM、SXM T/P 和 VXM 控制队列逐点生成原生字，并为发射间隔插入 NOP。
+每条副本和 NOP 都占本地 i-MEM 空间。发射时间必须严格递增，计数和间隔均须为正。
+这些队列的原生镜像会拒绝直接写入的 `Repeat` 和 `Repeat2D` 描述符。
+
+`MemAddress` 把 delta 加到基点的 Bank 内行地址，结果必须落在该 Bank 内。
+SXM 与 VXM 控制指令使用 `None`，有效维度步长为零。需要压缩 MEM 指令时可使用
+[MEM 多维排程](icu_mem_stream_nd.zh-CN.md)。MXM 使用 [NMX2 描述符](fu_instruction_frontends.zh-CN.md)，
+VXM 运算使用 [驻留控制器](native_vxm_system.zh-CN.md)。
+
+## 通用控制字编解码
+
+下表给出 [独立编解码器](../include/ftlpu/core/instruction_codec.hpp) 的 96 位格式。
+其字段限制只适用于显式编码该控制字的调用方。
 
 | 位段 | 字段 |
 | --- | --- |
@@ -27,7 +40,3 @@ delta(o, i) = o * outer_stride + i * inner_stride
 
 字段范围为 count `1..1023`、interval `1..65535`、stride
 `-32768..32767`。`outer_interval` 必须大于一个 inner wave 的最后发射 offset。
-
-归纳目标：`None`、`MemAddress`、`MxmWeightColumn`。MEM 归纳所选 bank 的 local row
-address；MXM 只允许归纳 `IW` weight column。实现保存上一条已解码功能指令，不重新读取
-i-MEM，并在每个目标 cycle 复制和修改该指令。

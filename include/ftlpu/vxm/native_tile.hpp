@@ -1,11 +1,9 @@
 #pragma once
-#include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/vxm/native_datapath.hpp"
 #include <bitset>
 namespace ftlpu::rtl {
 class VxmTile {
 public:
-  static constexpr std::size_t kLanes = hw::kLanesPerTile;
   struct Configuration {
     VxmGlobalConfig global;
     std::array<bool, 8> active{};
@@ -13,30 +11,28 @@ public:
   };
   struct Phase {
     bool first = true, last = true, accumulate = false, output = true;
-    bool output_each = false;
   };
-  using Vector = std::array<std::uint32_t, kLanes>;
+  using Vector = std::array<std::uint32_t, 8>;
   struct Input {
     std::optional<Configuration> configure;
     bool execute = false;
     Phase phase;
     std::array<std::optional<std::uint32_t>, 8> immediate{};
-    std::array<std::array<std::optional<std::uint8_t>, kLanes>, 32> stream{};
+    std::array<std::array<std::optional<std::uint8_t>, 8>, 32> stream{};
     std::array<bool, 16> output_ready;
     Input() { output_ready.fill(true); }
   };
   struct Output {
     std::array<bool, 32> consume{};
     std::array<bool, 16> valid{};
-    std::uint16_t issued_stages{}, arithmetic_stages{};
-    std::array<std::array<std::uint8_t, kLanes>, 16> bytes{};
+    std::array<std::array<std::uint8_t, 8>, 16> bytes{};
     std::array<std::optional<Vector>, 16> tail{};
     bool execute_ready = false, configure_ready = true, done = false,
          fault = false;
   };
   VxmTile() {
     for (unsigned s = 0; s < 16; ++s)
-      for (unsigned l = 0; l < kLanes; ++l)
+      for (unsigned l = 0; l < 8; ++l)
         alu_.emplace_back(s);
   }
   void reset() {
@@ -78,7 +74,7 @@ public:
   }
   void configure_lut(unsigned bank, unsigned row, std::uint64_t value,
                      std::uint16_t minimum, std::uint16_t width) {
-    if (bank >= 4 || row >= 64)
+    if (bank >= hw::config::kVxmLutFunctions || row >= hw::config::kVxmLutEntries)
       throw std::out_of_range("LUT coordinate");
     if (!idle())
       throw std::logic_error("LUT configuration while execution is active");
@@ -115,7 +111,7 @@ public:
     auto next_metadata = metadata_;
     auto next_completed = completed_;
     std::array<std::optional<Token>, 16> forwarding{}, feedback_write{};
-    std::array<std::array<bool, kLanes>, 4> lut_port{};
+    std::array<std::array<bool, 8>, hw::config::kVxmLutFunctions> lut_port{};
     const unsigned length = 2u << configuration_.global.chain;
     int tail_stage = -1;
     for (unsigned s = 0; s < 16; ++s)
@@ -160,8 +156,7 @@ public:
         if (decoded && emit) {
           if (!decoded->tail) {
             forwarding[s + 1] = c.token;
-          } else if (c.phase.output && (c.phase.last ||
-                     (c.phase.output_each && !c.phase.accumulate))) {
+          } else if (c.phase.output && c.phase.last) {
             if (output_[s / 2])
               o.fault = true;
             output_[s / 2] = c.token.value;
@@ -170,7 +165,7 @@ public:
             feedback_write[s] = c.token;
         }
       }
-      std::array<std::optional<VxmAlu::Request>, kLanes> requests;
+      std::array<std::optional<VxmAlu::Request>, 8> requests;
       std::optional<Metadata> accepted;
       if (decoded && pending_[s] && (!metadata_[s] || old_complete)) {
         Token t;
@@ -179,7 +174,7 @@ public:
         const auto &d = *decoded;
         const unsigned block = s / 2;
         const unsigned feedback_stage = s + length - 1;
-        for (unsigned l = 0; l < kLanes; ++l) {
+        for (unsigned l = 0; l < 8; ++l) {
           const auto immediate = in.immediate[s % 8];
           auto get_immediate = [&]() {
             if (!immediate)
@@ -244,7 +239,7 @@ public:
                 rhs[l] = (*accumulator_[s])[l];
             }
           }
-          if (!alu_[s * kLanes + l].ready())
+          if (!alu_[s * 8 + l].ready())
             available = false;
         }
         if (available) {
@@ -254,7 +249,7 @@ public:
                 : d.operation == VxmOperation::Special0 ? 1
                 : d.operation == VxmOperation::Special1 ? 2
                                                         : 3;
-            for (unsigned l = 0; l < kLanes; ++l)
+            for (unsigned l = 0; l < 8; ++l)
               if (luts_[l][function].configured &&
                   VxmArithmetic::requires_lut(
                       function, configuration_.global.compute, t.value[l])) {
@@ -269,10 +264,7 @@ public:
                             phase_[s].last)
                          : t.end;
           accepted = Metadata{t, phase_[s], acc_write(s, d, phase_[s])};
-          o.issued_stages |= std::uint16_t(1u << s);
-          if (d.operation != VxmOperation::Bypass)
-            o.arithmetic_stages |= std::uint16_t(1u << s);
-          for (unsigned l = 0; l < kLanes; ++l)
+          for (unsigned l = 0; l < 8; ++l)
             requests[l] =
                 VxmAlu::Request{d.operation, configuration_.global.compute,
                                 t.value[l], rhs[l], 0};
@@ -292,8 +284,8 @@ public:
       if (accepted)
         next_metadata[s] = accepted;
       std::optional<Metadata> completed;
-      for (unsigned l = 0; l < kLanes; ++l) {
-        const auto result = alu_[s * kLanes + l].tick(requests[l], luts_[l]);
+      for (unsigned l = 0; l < 8; ++l) {
+        const auto result = alu_[s * 8 + l].tick(requests[l], luts_[l]);
         if (result) {
           o.fault = o.fault || result->fault;
           const auto meta = accepted ? accepted : metadata_[s];
@@ -376,7 +368,7 @@ public:
     for (unsigned block = 0; block < 8; ++block)
       if (output_[block]) {
         o.valid[block * 2] = o.valid[block * 2 + 1] = true;
-        for (unsigned l = 0; l < kLanes; ++l) {
+        for (unsigned l = 0; l < 8; ++l) {
           const auto value =
               (*output_[block])[l] >> (output_high_[block] ? 16 : 0);
           o.bytes[block * 2][l] = std::uint8_t(value);
@@ -422,14 +414,14 @@ private:
     return c.bits;
   }
   static void capture(const Input &in, unsigned stream, unsigned bits,
-                      std::array<VxmInput, kLanes> &values, Output &o) {
+                      std::array<VxmInput, 8> &values, Output &o) {
     bool available = true;
-    for (unsigned l = 0; l < kLanes; ++l)
+    for (unsigned l = 0; l < 8; ++l)
       available = available && in.stream[stream][l] && in.stream[stream + 1][l];
     if (!available)
       return;
     bool consumed = false;
-    for (unsigned l = 0; l < kLanes; ++l)
+    for (unsigned l = 0; l < 8; ++l)
       consumed =
           values[l].tick(std::uint16_t(*in.stream[stream][l]) |
                              (std::uint16_t(*in.stream[stream + 1][l]) << 8),
@@ -440,9 +432,9 @@ private:
   }
   Configuration configuration_{};
   bool configured_ = false, fault_ = false;
-  std::array<LaneLuts, kLanes> luts_{};
+  std::array<LaneLuts, 8> luts_{};
   std::vector<VxmAlu> alu_;
-  std::array<std::array<VxmInput, kLanes>, 8> lhs_, rhs_;
+  std::array<std::array<VxmInput, 8>, 8> lhs_, rhs_;
   std::array<bool, 16> pending_{};
   std::array<Phase, 16> phase_{};
   std::array<std::optional<Token>, 16> token_, feedback_;

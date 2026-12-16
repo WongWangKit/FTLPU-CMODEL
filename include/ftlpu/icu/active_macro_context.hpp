@@ -220,7 +220,7 @@ public:
         const auto target = packed.read(
             induction_target_offset, induction_target_bits);
         if (target > static_cast<std::uint8_t>(
-                         IcuInductionTarget::MxmAccumulatorAddress))
+                IcuInductionTarget::MemAddress))
             throw std::logic_error(
                 "packed Active Context has an invalid induction target");
         const auto innerIntervalMinusOne = packed.read(
@@ -374,11 +374,11 @@ private:
             * outerStride;
         const auto base = induction_operand(state.instruction,
             state.induction_target);
-        validate_operand(base, state.induction_target, state.instruction);
-        validate_operand(base + innerDelta, state.induction_target, state.instruction);
-        validate_operand(base + outerDelta, state.induction_target, state.instruction);
+        validate_operand(base, state.induction_target);
+        validate_operand(base + innerDelta, state.induction_target);
+        validate_operand(base + outerDelta, state.induction_target);
         validate_operand(base + innerDelta + outerDelta,
-            state.induction_target, state.instruction);
+            state.induction_target);
     }
 
     static void validate_mutable_state_induction(const State& state)
@@ -392,7 +392,7 @@ private:
         }
         const auto operand = induction_operand(
             state.instruction, state.induction_target);
-        validate_operand(operand, state.induction_target, state.instruction);
+        validate_operand(operand, state.induction_target);
     }
 
     static void validate_mutable_state_fields(const State& state)
@@ -416,30 +416,6 @@ private:
                 throw StaticScheduleError(
                     "MEM Active Context has an invalid induction target");
             return static_cast<std::int64_t>(instruction.address);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (target == IcuInductionTarget::MxmWeightColumn) {
-                if (instruction.opcode != MxmControlOpcode::IW)
-                    throw StaticScheduleError(
-                        "MXM weight-column induction requires IW");
-                return static_cast<std::int64_t>(instruction.weight_load_mode == MxmWeightLoadMode::Vector
-                    ? instruction.weight_column * hw::kLanesPerTile + instruction.weight_inner_column
-                    : instruction.weight_column);
-            }
-            if (target == IcuInductionTarget::MxmAccumulatorAddress) {
-                if (instruction.opcode != MxmControlOpcode::Compute
-                    && instruction.opcode
-                        != MxmControlOpcode::AccumulatorRead
-                    && !(instruction.opcode == MxmControlOpcode::IS
-                        && instruction.decode_operation
-                            == MxmIsOperation::StreamCompute))
-                    throw StaticScheduleError(
-                        "MXM accumulator induction requires a compute instruction");
-                return static_cast<std::int64_t>(
-                    instruction.accumulator_address);
-            }
-            throw StaticScheduleError(
-                "MXM Active Context has an invalid induction target");
         } else {
             throw StaticScheduleError(
                 "this queue type does not support Macro induction");
@@ -447,21 +423,12 @@ private:
     }
 
     static void validate_operand(
-        std::int64_t operand, IcuInductionTarget target, const FuncInstruction& instruction)
+        std::int64_t operand, IcuInductionTarget target)
     {
         std::int64_t limit = 0;
         switch (target) {
         case IcuInductionTarget::MemAddress:
             limit = static_cast<std::int64_t>(hw::kSramDepthRows);
-            break;
-        case IcuInductionTarget::MxmWeightColumn:
-            limit = static_cast<std::int64_t>(hw::kMxmSupercellsPerPlane);
-            if constexpr (std::is_same_v<FuncInstruction, MxmControlInstruction>)
-                if (instruction.weight_load_mode == MxmWeightLoadMode::Vector)
-                    limit = hw::kMxmColumns;
-            break;
-        case IcuInductionTarget::MxmAccumulatorAddress:
-            limit = static_cast<std::int64_t>(hw::kMxmAccumulatorRows);
             break;
         case IcuInductionTarget::None:
             throw std::logic_error(
@@ -478,19 +445,9 @@ private:
         const auto current = induction_operand(
             state.instruction, state.induction_target);
         const auto next = current + step;
-        validate_operand(next, state.induction_target, state.instruction);
+        validate_operand(next, state.induction_target);
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             state.instruction.address = static_cast<std::size_t>(next);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (state.induction_target
-                == IcuInductionTarget::MxmWeightColumn) {
-                const bool linear = state.instruction.weight_load_mode == MxmWeightLoadMode::Vector;
-                state.instruction.weight_column = static_cast<std::size_t>(linear ? next / hw::kLanesPerTile : next);
-                if (linear) state.instruction.weight_inner_column = next % hw::kLanesPerTile;
-            } else
-                state.instruction.accumulator_address =
-                    static_cast<std::size_t>(next);
         }
     }
 
@@ -508,15 +465,9 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::encode_mem_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            return isa::encode_mxm_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::encode_mxm_dequant_instruction(instruction);
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
             // This shared context codec does not receive the queue identity.
-            return (static_cast<std::uint64_t>(isa::encode_sxm_macro_operand(instruction)) << 1)
+            return (static_cast<std::uint64_t>(isa::encode_sxm_stream_operand(instruction)) << 1)
                 | static_cast<unsigned>(instruction.opcode == SxmOpcode::VectorRotate);
         } else {
             throw StaticScheduleError(
@@ -528,15 +479,8 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::decode_mem_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            return isa::decode_mxm_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::decode_mxm_dequant_instruction(
-                static_cast<std::uint16_t>(native));
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::decode_sxm_macro_operand((native & 1) ? SxmOpcode::VectorRotate
+            return isa::decode_sxm_stream_operand((native & 1) ? SxmOpcode::VectorRotate
                 : SxmOpcode::LocalTransposeToStream, native >> 1);
         } else {
             throw StaticScheduleError(

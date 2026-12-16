@@ -1,8 +1,6 @@
-> 当前默认 MXM 回归为 `unit.rtl.native` 与 `subsystem.mxm.native`，后者覆盖整机和 MoE。旧 MXM kernel 目标已退出构建；下方旧目标名为历史记录。
-
 # Test Organization
 
-Tests are organized by behavioral scope rather than by implementation history.
+Tests are organized by behavioral scope.
 
 | Layer | Directory | CTest prefix | Scope |
 | --- | --- | --- | --- |
@@ -11,33 +9,22 @@ Tests are organized by behavioral scope rather than by implementation history.
 | Kernel | `tests/kernel` | `kernel.` | One neural-network operator or fused operator pipeline |
 | Model | `tests/model` | `model.` | Model-shaped phases and complete layer schedules |
 
-Shared test-only helpers live in `tests/support` and are not registered as
-tests.
+Shared helpers live under `tests/support`. All compiled tests use the selected `FTLPU_HARDWARE_CONFIG`.
+Run these commands from the repository root.
 
-CTest names use dot-separated scope from broad to specific. Build target names
-retain their existing underscore form so established build commands continue to
-work. Examples:
-
-```text
-unit.mxm.array
-subsystem.c2c.dual_chip
-subsystem.c2c.dma_ddr4
-kernel.swiglu.w8a16
-model.smollm2.prefill_attention
+```sh
+cmake -S . -B build -DFTLPU_BUILD_EXTENDED_TESTS=ON -DFTLPU_BUILD_FULL_SHAPE_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+python scripts/run_sxm_mem_regression.py
 ```
 
-Run one layer or one hardware domain with labels:
-
-```powershell
-ctest --test-dir build-vs2026 -C Release -L unit
-ctest --test-dir build-vs2026 -C Release -L subsystem
-ctest --test-dir build-vs2026 -C Release -L kernel
-ctest --test-dir build-vs2026 -C Release -L model
-ctest --test-dir build-vs2026 -C Release -L mxm
-ctest --test-dir build-vs2026 -C Release -L fast
-```
-
-Use the lowest layer that proves the behavior. A model test should not be added
-when a unit or subsystem test can express the same contract, and model-shaped
-regressions should replace older partial workload tests instead of duplicating
-them indefinitely.
+| Test | Coverage |
+|---|---|
+| `unit.icu.raw_macro_decoder` | MEM address width, DDB, binding |
+| `unit.icu.mem_stream_nd`, `unit.icu.mem_slice_program` | Host schedules through the physical Macro v1 frontend |
+| `unit.sxm.single_array`, `unit.sxm.fifo_transpose` | Shift arrays, MUX, SL timing, T/P queues |
+| `subsystem.sxm.mem_vector_rotate` | MEM and MXM input, transpose, SRAM writeback |
+| `subsystem.mxm.native`, `subsystem.vxm.native` | Arithmetic and MoE execution |
+| `subsystem.program.loader` | DDR, DMA, program commit, launch and drain |
+| `kernel.native.layer`, `model.native.ffn_full` | Native layer and optional 576/1536 FFN |

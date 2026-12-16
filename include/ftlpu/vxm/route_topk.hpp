@@ -33,8 +33,8 @@ public:
     void begin(const RoutingDescriptor& d, std::uint64_t generation, Word completion)
     {
         std::uint16_t west_groups{};
-        for (std::size_t group = 0; group < VxmLane::kStreamGroupCount; ++group)
-            if (d.vxm_select.score_planes[group * VxmLane::kStreamGroupBytes].hemisphere
+        for (std::size_t group = 0; group < VxmInputBuffer::kGroupCount; ++group)
+            if (d.vxm_select.score_planes[group * VxmInputBuffer::kGroupBytes].hemisphere
                     == hemisphere_index(Hemisphere::West))
                 west_groups |= std::uint16_t(1u << group);
         start({d.select.tokens, d.select.experts, d.select.k,
@@ -222,7 +222,7 @@ private:
         }
     }
 
-    static Word bits_at(const VxmLane::StreamBytes& bytes, std::size_t chain)
+    static Word bits_at(const VxmInputBuffer::LaneBuffer& bytes, std::size_t chain)
     {
         Word result = 0;
         for (std::size_t p = 0; p < RouteVxmSelectSchedule::bytes_per_score; ++p)
@@ -269,8 +269,8 @@ private:
         }
     }
 
-    static_assert(VxmLane::kBlockCount == chains);
-    static_assert(VxmLane::kInputStreams >= RouteVxmSelectSchedule::streams);
+    static_assert(hw::kVxmColumnsPerDirection == chains);
+    static_assert(hw::kStreamsPerDirection >= RouteVxmSelectSchedule::streams);
 
     VxmTopKInstruction instruction_{};
     std::optional<Handoff> handoff_;

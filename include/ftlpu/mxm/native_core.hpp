@@ -91,8 +91,6 @@ public:
   };
   struct Output {
     std::vector<std::optional<ComputeInstruction>> compute;
-    std::array<bool, 5> launched{}; // Compute, Load, Parameter, Dequant, Backend
-    std::size_t computing_cells{}; // Supercells accepting a dot product on this edge.
     std::vector<std::optional<LoadInstruction>> load;
     std::vector<std::optional<ParamLoadInstruction>> parameter;
     std::vector<std::optional<DequantInstruction>> dequant;
@@ -205,8 +203,6 @@ public:
     auto parameter_pop = pop(parameter_queue_, in.parameter_launch, next.fault);
     auto dequant_pop = pop(dequant_queue_, in.dequant_launch, next.fault);
     auto backend_pop = pop(backend_queue_, in.backend_launch, next.fault);
-    next.launched = {bool(compute_pop), bool(load_pop), bool(parameter_pop),
-                     bool(dequant_pop), bool(backend_pop)};
     const auto old_top = out_.top;
     const auto old_return = returns_.output();
     std::vector<Supercell::Output> before;
@@ -251,7 +247,6 @@ public:
         if (r)
           ci.below = before[p - c_.columns].partial;
         const auto &co = cells_[p].tick(ci);
-        next.computing_cells += ci.activation.has_value() && !co.fault;
         next.fault = next.fault || co.fault;
         if (r == c_.rows - 1) {
           Batch b;

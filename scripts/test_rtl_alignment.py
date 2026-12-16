@@ -12,6 +12,8 @@ def main():
     p.add_argument('--vmodel',type=Path,required=True)
     p.add_argument('--probe',type=Path,required=True)
     p.add_argument('--output',type=Path,default=ROOT/'build/rtl_alignment')
+    p.add_argument('--mem-only', action='store_true',
+                   help='Compare the three MEM bank geometries without compiling MXM or VXM')
     p.add_argument('--samples',type=int,default=16)
     p.add_argument('--jobs',type=int,default=4,help='Independent VXM Tile simulators (default: 4)')
     args=p.parse_args();vm=args.vmodel.resolve();out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
@@ -35,6 +37,14 @@ def main():
         print(name,'PASS' if passed else 'FAIL','observations='+str(len(expected)),'mismatches='+str(len(differences)),flush=True)
         if not passed:raise RuntimeError('Trace mismatch: '+str(differences[:8]))
         return result
+    def finish(sources, adaptation):
+        paths = set(sources) | {Path(__file__), ROOT/'tests/unit/rtl/probe.cpp', ROOT/'src/mem/sram.cpp'}
+        paths.update((ROOT/'include/ftlpu').rglob('*.hpp'))
+        identities = {str(s): hashlib.sha256(s.read_bytes()).hexdigest() for s in sorted(paths)}
+        report = dict(passed=True, results=results, simulator_adaptation=adaptation,
+                      source_sha256=identities,
+                      probe_sha256=hashlib.sha256(args.probe.resolve().read_bytes()).hexdigest())
+        (out/'results.json').write_text(json.dumps(report, indent=2)+'\n')
     mem_sources=[vm/'rtl/mem_native'/f'{n}.sv' for n in ['mem_bank_superlane_leaf','mem_bank_control_column','mem_logical_bank_column']]
     for rows_count in [2,4,8]:
         name=f'mem_rows{rows_count}';exe=out/(name+'.vvp');rtl=out/(name+'_rtl.txt');model=out/(name+'_cmodel.txt')
@@ -43,6 +53,9 @@ def main():
         run([tool('vvp'),exe,f'+OUTPUT={rtl.as_posix()}'],name+'_run',vm)
         run([args.probe.resolve(),'mem',rows_count,model],name+'_cmodel');compare(name,rtl,model)
         all_sources+=mem_sources+[oracle]
+    if args.mem_only:
+        finish(all_sources, 'MEM only, unmodified RTL')
+        return
     mxm_sources=[vm/s.strip() for s in (vm/'sim/filelist_mxm_supercell.f').read_text().splitlines() if s.strip()]
     oracle=ROOT/'tests/unit/rtl/mxm_core_oracle.sv';exe=out/'mxm.vvp';rtl=out/'mxm_rtl.txt';model=out/'mxm_cmodel.txt'
     run([tool('iverilog'),'-g2012','-s','mxm_core_oracle','-o',exe,*mxm_sources,oracle],'mxm_compile',vm)
@@ -133,7 +146,6 @@ def main():
     with ThreadPoolExecutor(max_workers=max(1,args.jobs)) as pool:
         futures=[pool.submit(tile_case,c) for c in cases]
         for future in futures:compare(*future.result())
-    identities={str(s):hashlib.sha256(s.read_bytes()).hexdigest() for s in all_sources+originals+sources+[oracle,Path(__file__),ROOT/'tests/unit/rtl/probe.cpp']+sorted((ROOT/'include/ftlpu').rglob('*.hpp'))}
-    (out/'results.json').write_text(json.dumps(dict(passed=True,results=results,
-        simulator_adaptation='Read-only copies: qualify imported VXM package constants, replace identity packed-struct cast, partition acyclic adder comb cone into front/shift/pack processes; no arithmetic statement/register changes',source_sha256=identities,probe_sha256=hashlib.sha256(args.probe.resolve().read_bytes()).hexdigest()),indent=2)+'\n')
+    finish(all_sources + originals + sources + [oracle],
+           'Read-only copies: qualify imported VXM package constants, replace identity packed-struct cast, partition acyclic adder comb cone into front/shift/pack processes; no arithmetic statement/register changes')
 if __name__=='__main__':main()

@@ -98,18 +98,18 @@
           <div><span class="legend-swatch mem-write"></span>MEM Write</div>
           <div><span class="legend-swatch sxm"></span>SXM</div>
           <div><span class="legend-swatch vxm"></span>VXM</div>
-          <div><span class="legend-swatch mxm-dequant"></span>MXM Dequant</div>
+          <div><span class="legend-swatch mxm-dequant"></span>MXM Parameter / Dequant</div>
           <div><span class="legend-swatch mxm-load"></span>MXM Load</div>
           <div><span class="legend-swatch mxm-compute"></span>MXM Compute</div>
-          <div><span class="legend-swatch mxm-partial"></span>MXM ACC → SRAM</div>
-          <div><span class="legend-swatch mxm-ready"></span>MXM ACC final in SRAM</div>
-          <div><span class="legend-swatch mxm-final"></span>MXM ACC → Stream + Clear</div>
+          <div><span class="legend-swatch mxm-partial"></span>MXM Store → SRAM</div>
+          <div><span class="legend-swatch mxm-ready"></span>MXM AccStore → SRAM</div>
+          <div><span class="legend-swatch mxm-final"></span>MXM DirectOut / AccOut → Stream</div>
         </div>
       </aside>
     </section>
 
     <footer class="footer">
-      <span id="fileName">sample_trace.csv</span>
+      <span id="fileName">sxm-lpu32-mem-buffered.csv</span>
       <span id="interactionState">Ready</span>
     </footer>
   </main>

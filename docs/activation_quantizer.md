@@ -75,4 +75,4 @@
 
 原生模型分别使用 `model.quant_scale_iq(side).enqueue(load.encode())` 和 `model.quantize_iq(side).enqueue(q.encode())`。每个打开的 fabric 周期调用一次 `model.tick_quantizer(...)`，两条队列可同时发射。整机模型对应 `system.icu().quant_scale_iq(side).push_instruction(load)` 和 `system.icu().quantize_iq(side).push_instruction(q)`。这些接口提供原语编解码及 C++ 调度；部署用的 ProgramImage 与编译器二进制下发仍需集成。
 
-旧版执行字 [27:22] 曾表示张量 scale 的源 SR。迁移时将参数来源移到加载指令，在执行字的 [22] 填槽号，并预先装好对应槽。
+张量 scale 由加载指令预先写入槽位，执行字 [22] 指定槽号。

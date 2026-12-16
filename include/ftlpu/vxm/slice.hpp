@@ -1,7 +1,6 @@
 #pragma once
 #include "ftlpu/core/hemisphere.hpp"
 #include "ftlpu/core/stream_port.hpp"
-#include "ftlpu/vxm/compact_instruction.hpp"
 #include "ftlpu/vxm/input_buffer.hpp"
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/vxm/route_lane.hpp"
@@ -16,14 +15,15 @@ namespace ftlpu {
 class VxmSlice {
 public:
   static constexpr std::size_t kTileCount = hw::kTileRows,
-                               kRows = hw::kPhysicalVectorBytes, kAluQueues = 8;
-  static constexpr std::size_t kLanes = rtl::VxmTile::kLanes;
+                               kRows = hw::kPhysicalVectorBytes, kControlQueues = hw::kVxmColumnsPerDirection;
+  static_assert(hw::kLanesPerTile == 8,
+                "native VXM requires eight lanes per SL");
   using InputBuffer = VxmInputBuffer;
   using StreamMatrix = InputBuffer::StreamMatrix;
   using RequiredStreams = std::array<bool, hw::kStreams>;
   struct Output {
     std::size_t stream{}, byte_count{};
-    std::array<std::array<std::uint8_t, 4>, kLanes> byte_values{};
+    std::array<std::array<std::uint8_t, 4>, 8> byte_values{};
   };
   VxmSlice() { reset(); }
   void reset() {
@@ -32,8 +32,6 @@ public:
     for (auto &c : controllers_)
       c.reset();
     controls_ = {};
-    issued_stages_ = {};
-    arithmetic_stages_ = {};
     launched_ = {};
     finished_.fill(true);
     input_ = {};
@@ -67,10 +65,6 @@ public:
     finished_.fill(false);
     launched_ = {};
   }
-  void issue_south(std::size_t, VxmCompactInstruction, std::uint64_t = 0) {
-    throw std::invalid_argument("legacy VXM compact execution retired; use "
-                                "VxmProgram/native configuration");
-  }
   void configure_native_lut(unsigned bank, unsigned row, std::uint64_t word,
                             std::uint16_t minimum = 0,
                             std::uint16_t width = 0x3c00) {
@@ -78,11 +72,6 @@ public:
       throw std::logic_error("VXM LUT write while owned/active");
     for (auto &t : tiles_)
       t.configure_lut(bank, row, word, minimum, width);
-  }
-  void configure_special_lut(VxmSpecialAluOpcode, VxmLutConfig,
-                             const std::vector<VxmLutEntry> &) {
-    throw std::invalid_argument(
-        "legacy FP16 k/b LUT retired; load native 64-row packed LUTs");
   }
   const rtl::VxmTile &native_tile(std::size_t t) const { return tiles_.at(t); }
   bool acquire_control(std::uint64_t owner) {
@@ -181,7 +170,7 @@ public:
         if (!port.segment_valid(t, s))
           continue;
         const auto cells = port.peek_segment(t, s);
-        for (unsigned l = 0; l < kLanes; ++l)
+        for (unsigned l = 0; l < 8; ++l)
           input_[t].stream[s][l] = cells[l].data;
       }
   }
@@ -199,14 +188,10 @@ public:
           port.consume_segment(t, s);
         }
   }
-  std::uint16_t issued_stages(std::size_t sl) const { return issued_stages_.at(sl); }
-  std::uint16_t arithmetic_stages(std::size_t sl) const { return arithmetic_stages_.at(sl); }
   void tick(std::ostream *os = nullptr,
             std::optional<std::size_t> log_tile = {}) {
     for (auto &v : outputs_)
       v.clear();
-    issued_stages_ = {};
-    arithmetic_stages_ = {};
     topk_was_active_ = topk_.active();
     if (topk_was_active_) {
       for (unsigned t = 0; t < kTileCount; ++t)
@@ -217,8 +202,8 @@ public:
         if (auto rank = topk_.stream_rank(t)) {
           Output indices{VxmTopKInstruction::index_stream, 4},
               values{VxmTopKInstruction::value_stream, 4};
-          for (unsigned l = 0; l < kLanes; ++l) {
-            auto r = topk_.result(t * kLanes + l, *rank);
+          for (unsigned l = 0; l < 8; ++l) {
+            auto r = topk_.result(t * 8 + l, *rank);
             for (unsigned b = 0; b < 4; ++b) {
               indices.byte_values[l][b] = r.expert >> (8 * b);
               values.byte_values[l][b] = r.bits >> (8 * b);
@@ -240,7 +225,7 @@ public:
       if (buffers_[t].ready()) {
         const auto &b = buffers_[t].bundle();
         for (unsigned s = 0; s < 32; ++s)
-          for (unsigned l = 0; l < kLanes; ++l)
+          for (unsigned l = 0; l < 8; ++l)
             in.stream[s][l] = b[l][s];
         buffers_[t].release_after_issue();
       }
@@ -258,8 +243,6 @@ public:
       if (in.execute)
         launched_[t] = true;
       const auto &out = tiles_[t].tick(in);
-      issued_stages_[t] = out.issued_stages;
-      arithmetic_stages_[t] = out.arithmetic_stages;
       controls_[t] = next;
       if (next.fault || out.fault)
         throw std::logic_error("native VXM tile/controller fault");
@@ -268,7 +251,7 @@ public:
       for (unsigned s = 0; s < 16; s += 2)
         if (out.valid[s] && out.valid[s + 1]) {
           Output o{s, 2};
-          for (unsigned l = 0; l < kLanes; ++l) {
+          for (unsigned l = 0; l < 8; ++l) {
             o.byte_values[l][0] = out.bytes[s][l];
             o.byte_values[l][1] = out.bytes[s + 1][l];
           }
@@ -288,14 +271,13 @@ public:
 
 private:
   std::array<rtl::VxmTile, kTileCount> tiles_;
-  std::array<std::uint16_t, kTileCount> issued_stages_{}, arithmetic_stages_{};
   std::array<rtl::VxmController, kTileCount> controllers_;
   std::array<rtl::VxmController::Output, kTileCount> controls_{};
   std::array<rtl::VxmTile::Input, kTileCount> input_{};
   std::array<std::vector<Output>, kTileCount> outputs_{};
   std::array<std::optional<RequiredStreams>, kTileCount> required_{};
   std::array<InputBuffer, kTileCount> buffers_{};
-  std::array<std::array<VxmRouteLane, kLanes>, kTileCount> route_lanes_{};
+  std::array<std::array<VxmRouteLane, 8>, kTileCount> route_lanes_{};
   std::array<bool, kTileCount> launched_{}, finished_{};
   std::array<Hemisphere, 16> input_sources_{};
   std::array<Hemisphere, 8> output_destinations_{};

@@ -2,6 +2,7 @@
 #include "ftlpu/system/icu.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -28,45 +29,53 @@ std::size_t prime(Queue& queue)
     return cycles;
 }
 
-const std::vector<ftlpu::IcuRawImemWord96> kMemImage{
-    {{{0x00000027u, 0x00000000u, 0x00000000u}}},
-    {{{0x02000021u, 0x00000180u, 0x00303200u}}},
-    {{{0x00000400u, 0x00000000u, 0x00000000u}}},
-};
+// Independent Macro v1 bit fixtures. The initial MEM operand occupies the
+// configured row width, including when its value fits a narrower field.
+constexpr auto row_bits = std::bit_width(ftlpu::hw::kSramDepthRows - 1);
+constexpr auto extended_row = std::min<std::size_t>(4095, ftlpu::hw::kSramDepthRows - 1);
+constexpr auto ddb_bits = 32 + 192 + 32 + row_bits + 6 + 448;
 
-const std::vector<ftlpu::IcuRawImemWord128> kMxmLoadImage{
-    {{{0x00000017u, 0x00000000u, 0x00000000u, 0x00000000u}}},
-    {{{0x00000028u, 0x04000008u, 0x00000000u, 0x00000000u}}},
-};
+enum class Fixture { Dictionary, Extended, CompactEscape, WideEscape };
+std::vector<ftlpu::IcuRawImemWord96> mem_fixture(Fixture shape) {
+    using namespace ftlpu;
+    const bool dict = shape == Fixture::Dictionary;
+    const bool extended = shape == Fixture::Extended;
+    std::vector<IcuRawImemWord96> words(1);
+    words.front().lanes[0] = extended ? 0x17 : 0x27;
+    std::size_t pos = 96;
+    auto put = [&](std::uint64_t value, unsigned width) {
+        for (unsigned bit = 0; bit < width; ++bit, ++pos) {
+            if (pos / 96 == words.size()) words.emplace_back();
+            words[pos / 96].lanes[pos % 96 / 32] |=
+                static_cast<std::uint32_t>((value >> bit) & 1) << (pos % 32);
+        }
+    };
+    put(dict, 3);
+    if (dict) put(0x400004, 36); // +4 cycles, +1 row
+    put(dict ? 3 : extended ? 20 : 1, 32);
+    put(dict ? 100 : extended ? extended_row : 10, row_bits);
+    if (extended) {
+        put(2, 2);
+        put((extended_row << 15) | (3u << 3), 32);
+        put(4097, 32); put(3, 32); put(-2, 32);
+        put(2, 32); put(20000, 32); put(64, 32);
+        put(1, 2);
+    } else if (dict) {
+        put(0x400003, 23); // two runs sharing a dictionary entry
+    } else {
+        put(0x1f0200003, 33); // two runs, escaped delta
+        const bool wide = shape == Fixture::WideEscape;
+        put(wide, 1);
+        put(wide ? 4999999 : 4, wide ? 32 : 22);
+        put(1, wide ? 32 : 14);
+    }
+    return words;
+}
 
-const std::vector<ftlpu::IcuRawImemWord128> kMxmComputeImage{
-    {{{0x00000017u, 0x00000000u, 0x00000000u, 0x00000000u}}},
-    {{{0x00000030u, 0x00040320u, 0x40004000u, 0x00000060u}}},
-};
-
-const std::vector<ftlpu::IcuRawImemWord128> kMxmDequantImage{
-    {{{0x00000017u, 0x00000000u, 0x00000000u, 0x00000000u}}},
-    {{{0x00000010u, 0x0007f000u, 0x00000000u, 0x00000000u}}},
-};
-
-const std::vector<ftlpu::IcuRawImemWord96> kMemExtendedImage{
-    {{{0x00000017u, 0x00000000u, 0x00000000u}}},
-    {{{0x000000a0u, 0x00627ff8u, 0x40041ffeu}}},
-    {{{0x000c0000u, 0xfff80000u, 0x000bffffu}}},
-    {{{0x38800000u, 0x01000001u, 0x00040000u}}},
-};
-
-const std::vector<ftlpu::IcuRawImemWord96> kMemCompactEscapeImage{
-    {{{0x00000027u, 0x00000000u, 0x00000000u}}},
-    {{{0x00000008u, 0x00030050u, 0x0011f020u}}},
-    {{{0x00000100u, 0x00000000u, 0x00000000u}}},
-};
-
-const std::vector<ftlpu::IcuRawImemWord96> kMemWideEscapeImage{
-    {{{0x00000027u, 0x00000000u, 0x00000000u}}},
-    {{{0x00000008u, 0x00030050u, 0x2cfff020u}}},
-    {{{0x00040131u, 0x00000000u, 0x00000000u}}},
-};
+const auto kMemImage = mem_fixture(Fixture::Dictionary);
+const auto kMemExtendedImage = mem_fixture(Fixture::Extended);
+const auto kMemCompactEscapeImage = mem_fixture(Fixture::CompactEscape);
+const auto kMemWideEscapeImage = mem_fixture(Fixture::WideEscape);
 
 std::vector<ftlpu::DecodedIcuMacroContext<ftlpu::MemInstruction>>
 decode_mem_image(const std::vector<ftlpu::IcuRawImemWord96>& image)
@@ -127,20 +136,16 @@ try {
     }
     {
       auto device=std::make_unique<InstructionControlUnit>();
-      auto &q=device->vxm_iq(0);
-      VxmLaneAluInstruction config;config.lhs=VxmLaneOperand::Imm(1.f);config.rhs=VxmLaneOperand::Imm(1.f);config.repeat_count=32;
-      const auto compact=VxmCompactInstructionCodec::encode(0,VxmChainDepth::Two,config);
-      q.push_instruction(compact);
-      q.reserve_task_queue();
-      for(const auto rows:{5u,32u}) {
-        MacroTaskParameters p;p.values[0]=rows;
-        q.begin_task(p,{{0,MacroBindingTarget::NativeRepeatCount,MacroTaskParameter::Rows,1,0,false}});
-        for(std::size_t n=0;!q.task_ready();++n){require(n<64,"native task prime timeout");q.prepare_task_cycle();}
-        q.launch_task();std::optional<VxmCompactInstruction> issued;
-        for(std::size_t n=0;!q.done();++n){require(n<64,"native task issue timeout");if(auto value=q.dispatch_next())issued=value;}
-        require(issued && VxmCompactInstructionCodec::decode(0,*issued).instruction.repeat_count==rows,
-                "VXM instruction binding did not update repeat_count");
-        q.finish_task();
+      VxmCommand command;
+      command.resident.config.active = {true, true};
+      VxmProgram program{{{0,command,true}}};
+      for (const auto rows : {5u, 32u}) {
+        device->install_vxm_program(program, rows);
+        device->launch_vxm_program();
+        auto& q = device->native_vxm_iq();
+        const auto issued = q.tick(true);
+        require(issued && issued->resident.count == rows && q.done(),
+                "VXM per-token run did not use current task rows");
       }
     }
     // Shift the golden stream's initial absolute start from 3 to 0. Priming
@@ -160,27 +165,14 @@ try {
     const auto memDdbLayout =
         IcuMacroV1Decoder<MemInstruction, 96>(
             IcuMacroQueueKind::Mem, kMemImage).ddb_layout();
-    const auto loadDdbLayout =
-        IcuMacroV1Decoder<MxmControlInstruction, 128>(
-            IcuMacroQueueKind::MxmLoad, kMxmLoadImage).ddb_layout();
-    const auto computeDdbLayout =
-        IcuMacroV1Decoder<MxmControlInstruction, 128>(
-            IcuMacroQueueKind::MxmCompute, kMxmComputeImage).ddb_layout();
-    const auto dequantDdbLayout =
-        IcuMacroV1Decoder<MxmDequantInstruction, 128>(
-            IcuMacroQueueKind::MxmDequant, kMxmDequantImage).ddb_layout();
     require(memDdbLayout.instruction_bits == 32
             && memDdbLayout.schedule_bits == 192
             && memDdbLayout.next_start_cycle_bits == 32
-            && memDdbLayout.next_operand_bits == 13
+            && memDdbLayout.next_operand_bits == row_bits
             && memDdbLayout.expansion_state_bits == 6
             && memDdbLayout.delta_bits == 448
-            && memDdbLayout.entry_bits == 723,
+            && memDdbLayout.entry_bits == ddb_bits,
         "MEM DDB physical layout has the wrong bit width");
-    require(loadDdbLayout.entry_bits == 710
-            && computeDdbLayout.entry_bits == 741
-            && dequantDdbLayout.entry_bits == 630,
-        "MXM DDB physical layouts have the wrong bit widths");
 
     using PipelinedFetchDecoder = IcuMacroV1Decoder<
         MemInstruction, 96, 2, 3, 64, 8, 8, 8, 1>;
@@ -222,7 +214,7 @@ try {
     require(extended.size() == 1,
         "extended MEM image produced the wrong context count");
     require(extended[0].instruction.opcode == MemOpcode::Read
-            && extended[0].instruction.address == 4095
+            && extended[0].instruction.address == extended_row
             && extended[0].instruction.stream == 3,
         "extended MEM template reconstructed the wrong instruction");
     require(extended[0].schedule.start_cycle == 20
@@ -239,14 +231,6 @@ try {
                 - extendedTiming.decoder_starvation_cycles
             == 10,
         "extended MEM template did not use prefix/payload/decode stages");
-
-    const auto compactMxmTiming =
-        decode_statistics<MxmControlInstruction, 128>(
-            IcuMacroQueueKind::MxmCompute, kMxmComputeImage);
-    require(compactMxmTiming.decoder_active_cycles
-                - compactMxmTiming.decoder_starvation_cycles
-            == 6,
-        "compact MXM template did not use prefix/decode stages");
 
     using DirectDdbCommitDecoder = IcuMacroV1Decoder<
         MemInstruction, 96, 1, 3, 64, 1, 8, 1>;
@@ -401,77 +385,35 @@ try {
         icu.write_mem_raw_macro_imem(0, address, kMemImage[address]);
     icu.configure_mem_raw_macro_imem(0, kMemImage.size());
 
-    for (std::size_t address = 0; address < kMxmLoadImage.size(); ++address)
-        icu.write_mxm_load_raw_macro_imem(
-            0, address, kMxmLoadImage[address]);
-    icu.configure_mxm_load_raw_macro_imem(0, kMxmLoadImage.size());
-
-    for (std::size_t address = 0; address < kMxmComputeImage.size(); ++address)
-        icu.write_mxm_compute_raw_macro_imem(
-            0, address, kMxmComputeImage[address]);
-    icu.configure_mxm_compute_raw_macro_imem(0, kMxmComputeImage.size());
-
-    for (std::size_t address = 0; address < kMxmDequantImage.size(); ++address)
-        icu.write_mxm_dequant_raw_macro_imem(
-            0, address, kMxmDequantImage[address]);
-    icu.configure_mxm_dequant_raw_macro_imem(0, kMxmDequantImage.size());
-
     const auto primeCycles = icu.prime_raw_macro_frontends();
     require(primeCycles >= 3,
         "system raw Macro frontend did not model fixed-width fetch cycles");
 
     std::vector<std::pair<std::size_t, std::size_t>> systemMemIssues;
-    std::optional<MxmControlInstruction> loadIssue;
-    std::optional<MxmControlInstruction> computeIssue;
-    std::optional<MxmDequantInstruction> dequantIssue;
     for (std::size_t cycle = 0; cycle <= 7; ++cycle) {
         if (const auto instruction = icu.mem_iq(0).tick())
             systemMemIssues.emplace_back(cycle, instruction->address);
-        if (const auto instruction = icu.mxm_load_iq(0).tick()) {
-            require(cycle == 5, "raw MXM load issued on the wrong cycle");
-            loadIssue = instruction;
-        }
-        if (const auto instruction = icu.mxm_compute_iq(0).tick()) {
-            require(cycle == 6, "raw MXM compute issued on the wrong cycle");
-            computeIssue = instruction;
-        }
-        if (const auto instruction = icu.mxm_dequant_iq(0).tick()) {
-            require(cycle == 2, "raw MXM dequant issued on the wrong cycle");
-            dequantIssue = instruction;
-        }
     }
 
     require(systemMemIssues
             == std::vector<std::pair<std::size_t, std::size_t>>{
                 {3, 100}, {7, 101}},
         "system raw MEM write API changed the decoded schedule");
-    require(loadIssue.has_value()
-            && loadIssue->opcode == MxmControlOpcode::IW
-            && loadIssue->weight_column == 1,
-        "raw MXM load decoder reconstructed the wrong instruction");
-    require(computeIssue.has_value()
-            && computeIssue->opcode == MxmControlOpcode::Compute
-            && computeIssue->accumulator_address == 100,
-        "raw MXM compute decoder reconstructed the wrong instruction");
-    require(dequantIssue.has_value()
-            && dequantIssue->scale_bf16 == 0x3f80,
-        "raw MXM dequant decoder reconstructed the wrong instruction");
-
     const auto statistics = icu.frontend_statistics();
-    require(statistics.imem_entries == 9,
+    require(statistics.imem_entries == kMemImage.size(),
         "raw Macro statistics did not count physical i-MEM words");
-    require(statistics.fetched_entries == 9,
+    require(statistics.fetched_entries == kMemImage.size(),
         "raw Macro statistics reported the wrong fetch count");
-    require(statistics.decoded_macro_contexts == 5,
+    require(statistics.decoded_macro_contexts == 2,
         "raw Macro statistics reported the wrong decoded-context count");
     require(statistics.peak_macro_reservoir_bits != 0,
         "raw Macro statistics did not expose reservoir occupancy");
-    require(statistics.macro_fetched_words == 9
+    require(statistics.macro_fetched_words == kMemImage.size()
             && statistics.macro_decoder_active_cycles != 0,
         "raw Macro aggregate statistics omitted fetch or decoder activity");
 
     const auto queueStatistics = icu.macro_queue_frontend_statistics();
-    require(queueStatistics.size() == 4,
+    require(queueStatistics.size() == 1,
         "raw Macro statistics did not report every configured queue");
     const auto findQueue = [&](IcuMacroQueueKind kind) {
         return std::find_if(queueStatistics.begin(), queueStatistics.end(),
@@ -480,28 +422,13 @@ try {
             });
     };
     const auto memQueue = findQueue(IcuMacroQueueKind::Mem);
-    const auto loadQueue = findQueue(IcuMacroQueueKind::MxmLoad);
-    const auto computeQueue = findQueue(IcuMacroQueueKind::MxmCompute);
-    const auto dequantQueue = findQueue(IcuMacroQueueKind::MxmDequant);
-    require(memQueue != queueStatistics.end()
-            && loadQueue != queueStatistics.end()
-            && computeQueue != queueStatistics.end()
-            && dequantQueue != queueStatistics.end(),
+    require(memQueue != queueStatistics.end(),
         "raw Macro per-queue statistics lost a queue identity");
-    require(memQueue->decoder.decoded_contexts == 2
-            && loadQueue->decoder.decoded_contexts == 1
-            && computeQueue->decoder.decoded_contexts == 1
-            && dequantQueue->decoder.decoded_contexts == 1,
+    require(memQueue->decoder.decoded_contexts == 2,
         "raw Macro per-queue statistics reported wrong context counts");
-    require(memQueue->active_context_bits == 256
-            && loadQueue->active_context_bits == 256
-            && computeQueue->active_context_bits == 256
-            && dequantQueue->active_context_bits == 256,
+    require(memQueue->active_context_bits == 256,
         "raw Macro per-queue statistics reported the wrong context width");
-    require(memQueue->ddb_entry_bits == 723
-            && loadQueue->ddb_entry_bits == 710
-            && computeQueue->ddb_entry_bits == 741
-            && dequantQueue->ddb_entry_bits == 630,
+    require(memQueue->ddb_entry_bits == ddb_bits,
         "raw Macro per-queue statistics reported wrong DDB layouts");
 
     std::cout << "icu_raw_macro_decoder_test passed: prime_cycles="

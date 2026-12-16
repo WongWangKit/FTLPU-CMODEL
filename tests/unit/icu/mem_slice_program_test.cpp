@@ -1,4 +1,5 @@
-#include "ftlpu/icu/distributed_queue.hpp"
+#include "ftlpu/system/icu.hpp"
+#include <memory>
 
 #include <iostream>
 #include <stdexcept>
@@ -17,10 +18,10 @@ void require(bool condition, const char* message)
 int main()
 try {
     using namespace ftlpu;
-    using Queue = DistributedIcuQueue<MemInstruction, 128, 32, 8>;
+    auto icu = std::make_unique<InstructionControlUnit>();
 
-    Queue queue;
-    queue.push_mem_slice_program(IcuMemSliceProgram {
+    auto& queue = icu->mem_iq(0);
+    icu->enqueue_mem_slice_program(0, IcuMemSliceProgram {
         IcuStreamNdSchedule {
             3, 1, {3, 1, 1}, {2, 1, 1}, {0, 0, 0},
             IcuInductionTarget::None},
@@ -31,8 +32,9 @@ try {
                 1, {2, 0, 0}, MemInstruction::Write(200, 1)},
         },
     });
-    require(queue.imem_occupancy() == 1,
-        "MEM_SLICE_PROGRAM did not occupy one logical i-MEM entry");
+    require(queue.raw_macro_mode(), "MEM schedule must use the packed program");
+    require(icu->prime_raw_macro_frontends() > 0 && queue.imem_occupancy() > 1,
+        "MEM schedule bypassed the physical macro decoder");
 
     std::vector<std::pair<std::size_t, MemInstruction>> issues;
     for (std::size_t cycle = 0; cycle < 12; ++cycle) {
@@ -60,7 +62,7 @@ try {
 
     bool rejected = false;
     try {
-        Queue invalid;
+        InstructionControlUnit::MemIcu invalid;
         invalid.push_mem_slice_program(IcuMemSliceProgram {});
     } catch (const std::invalid_argument&) {
         rejected = true;

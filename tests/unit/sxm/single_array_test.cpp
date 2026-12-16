@@ -1,4 +1,5 @@
 #include "ftlpu/sxm/slice.hpp"
+#include "ftlpu/sxm/transpose_shift_array.hpp"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -7,11 +8,62 @@
 using namespace ftlpu;
 namespace {
 constexpr auto S = hw::kTileRows, K = hw::kLanesPerTile;
+// Count the register groups needed to reach S choices by doubling the fan-in.
+constexpr std::size_t expected_rotate_latency() {
+    std::size_t choices = 1, cycles = 0;
+    do {
+        for (std::size_t i=0; i<hw::config::kSxmRotateMuxLevelsPerCycle && choices<S; ++i)
+            choices *= 2;
+        ++cycles;
+    } while (choices < S);
+    return S-1+cycles;
+}
+constexpr auto rotate_latency = expected_rotate_latency();
+static_assert(sxm_config::rotate_latency == rotate_latency);
+static_assert(sxm_config::rotate_segment_registers == S*rotate_latency);
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct Job { std::size_t start, id; SxmInstruction op; bool transpose; };
 StreamCell value(std::size_t id, std::size_t sl, std::size_t row, std::size_t lane, std::size_t plane) {
     return StreamCell::Valid(static_cast<std::uint8_t>(id*71 + sl*37 + row*13 + lane*5 + plane*113),
         lane == K-1, (id+1)*100000 + sl*1000 + row);
+}
+
+// Switch direction after a partial fill to observe the physical positions of
+// the injected rows. A complete matrix alone cannot distinguish indexed writes.
+void check_shift_edges() {
+    using Array = SxmTransposeShiftArray;
+    using Direction = Array::Direction;
+    for (const auto fill : {Direction::Up, Direction::Left}) {
+        const auto drain = fill == Direction::Up ? Direction::Left : Direction::Up;
+        for (std::size_t count=1; count<=K; ++count) {
+            Array array;
+            for (std::size_t row=0; row<count; ++row) {
+                Array::Planes input{};
+                for (std::size_t p=0; p<input.size(); ++p)
+                    for (std::size_t lane=0; lane<K; ++lane)
+                        input[p][lane] = value(1,0,row,lane,p);
+                const auto old = array.clock(fill,input);
+                for (const auto& plane : old) for (const auto& cell : plane)
+                    check(!cell.valid,"data passed through multiple registers in one cycle");
+            }
+            for (std::size_t col=0; col<K; ++col) {
+                const auto edge = array.clock(drain,{});
+                for (std::size_t p=0; p<edge.size(); ++p) for (std::size_t lane=0; lane<K; ++lane) {
+                    const auto& cell = edge[p][lane];
+                    if (lane<K-count) {
+                        check(!cell.valid,"shift did not preserve leading bubbles");
+                        continue;
+                    }
+                    const auto expected = value(1,0,lane-(K-count),col,p);
+                    check(cell.valid && cell.data==expected.data && cell.vector_tag==expected.vector_tag
+                        && cell.last==expected.last,"wrong register at transpose exit edge");
+                }
+            }
+            const auto empty = array.clock(fill,{});
+            for (const auto& plane : empty) for (const auto& cell : plane)
+                check(!cell.valid,"stale data after shifting in bubbles");
+        }
+    }
 }
 
 // Reference comes only from external matrix/vector coordinates. No internal
@@ -27,12 +79,13 @@ void stream_run(SxmSlice& slice, StreamRegisterFabric& fabric, bool reverse) {
     }
     const auto transpose_end = start + S + 2*K;
     for (std::size_t t=0;t<transpose_end;++t) {
-        if (t%11 == 5 || t%11 == 6) continue;
+        if (t>=S && (t%11 == 5 || t%11 == 6)) continue;
         const auto src = reverse ? StreamId::East(16) : StreamId::West(16);
         const auto dst = t%2 ? StreamId::East(20) : StreamId::West(20);
-        jobs.push_back({t,100+t,SxmInstruction::VectorRotate({src.packed()},{dst.packed()},(3*t+1)%S,t%3 ? 2 : 1),false});
+        const auto shift = t < S ? t : (3*t+1)%S;
+        jobs.push_back({t,100+t,SxmInstruction::VectorRotate({src.packed()},{dst.packed()},shift,t%3 ? 2 : 1),false});
     }
-    const auto end = transpose_end + 2*S + 2;
+    const auto end = transpose_end + rotate_latency + S + 2;
     auto inject = [&](std::size_t t) {
         for (const auto& job : jobs) for (std::size_t sl=0;sl<S;++sl) {
             const auto first=job.start+sl, duration=job.transpose ? K : 1;
@@ -58,7 +111,7 @@ void stream_run(SxmSlice& slice, StreamRegisterFabric& fabric, bool reverse) {
         for (std::size_t sl=0;sl<S;++sl) {
             std::array<StreamTileSegment, hw::kStreams> expected{};
             for (const auto& job : jobs) {
-                const auto first=job.start+sl+(job.transpose ? K : S);
+                const auto first=job.start+sl+(job.transpose ? K : rotate_latency);
                 const auto duration=job.transpose ? K : 1;
                 if (t<first || t>=first+duration) continue;
                 const auto source=job.transpose ? sl : (sl+S-job.op.shift_distance)%S;
@@ -84,12 +137,13 @@ void stream_run(SxmSlice& slice, StreamRegisterFabric& fabric, bool reverse) {
 }
 
 void invalid_and_reset() {
-    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1), SxmTransposeArchitecture::MemBuffered);
-    const auto legacy=SxmInstruction::Transpose({{0},{1}},{{4},{5}});
-    check(!slice.can_issue(legacy),"whole-matrix transpose unexpectedly active");
+    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1));
+    auto reserved=SxmInstruction::LocalTranspose({0},{4});
+    reserved.opcode = static_cast<SxmOpcode>(2);
+    check(!slice.can_issue(reserved),"reserved SXM opcode accepted");
     bool rejected=false;
-    try { slice.issue(legacy); } catch(const std::invalid_argument&) { rejected=true; }
-    check(rejected && slice.idle(),"retired operation was not rejected");
+    try { slice.issue(reserved); } catch(const std::invalid_argument&) { rejected=true; }
+    check(rejected && slice.idle(),"reserved SXM opcode was not rejected");
     StreamRegisterFabric fabric(2);
     slice.issue(SxmInstruction::LocalTranspose({0},{4}));
     fabric.begin_cycle();
@@ -110,13 +164,14 @@ void invalid_and_reset() {
 }
 }
 int main() try {
-    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1), SxmTransposeArchitecture::MemBuffered);
+    check_shift_edges();
+    SxmSlice slice(SxmStreamPortMap::SameDirection(0,1));
     StreamRegisterFabric fabric(2);
-    check(slice.transpose_architecture()==SxmTransposeArchitecture::MemBuffered,"wrong selected SXM");
     stream_run(slice,fabric,false);
     slice.reset(); fabric.reset();
     stream_run(slice,fabric,true);
     invalid_and_reset();
     std::cout << "single-array transpose + bounded rotate passed: S=" << S << " K=" << K
+        << ", mux levels=" << sxm_config::rotate_mux_levels << ", SL0 latency=" << rotate_latency
         << ", back-to-back blocks, gaps, concurrent T/P, planes, directions, tags, reset\n";
 } catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

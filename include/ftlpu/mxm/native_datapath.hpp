@@ -34,7 +34,7 @@ public:
     std::optional<Activation> activation;
     std::optional<Weight> weight;
     std::vector<std::optional<Value>> dot, partial;
-    std::array<bool, 2> ready{};
+    std::array<bool, Config::weight_buffers> ready{};
     bool weight_accepted = false, fault = false;
   };
   explicit Supercell(Config c = {}, bool bottom = true, bool last = false)
@@ -45,8 +45,8 @@ public:
     for (auto &b : valid_)
       b.assign(c.outputs, false);
     for (std::size_t n = 0; n < c.outputs; ++n) {
-      dot_.emplace_back(9);
-      add_.emplace_back(3);
+      dot_.emplace_back(Config::dot_stages);
+      add_.emplace_back(Config::partial_add_stages);
     }
     out_.dot.resize(c.outputs);
     out_.partial.resize(c.outputs);
@@ -118,7 +118,7 @@ public:
         valid_[w.buffer][0] = true;
       }
     }
-    for (unsigned b = 0; b < 2; ++b)
+    for (unsigned b = 0; b < Config::weight_buffers; ++b)
       next.ready[b] = std::all_of(valid_[b].begin(), valid_[b].end(),
                                   [](bool v) { return v; });
     out_ = std::move(next);
@@ -128,8 +128,8 @@ public:
 private:
   Config c_;
   bool bottom_, last_;
-  std::array<std::vector<std::vector<std::uint16_t>>, 2> weights_;
-  std::array<std::vector<bool>, 2> valid_;
+  std::array<std::vector<std::vector<std::uint16_t>>, Config::weight_buffers> weights_;
+  std::array<std::vector<bool>, Config::weight_buffers> valid_;
   std::vector<Pipeline<Value>> dot_, add_;
   Output out_;
 };
@@ -317,9 +317,9 @@ private:
   }
 
   Config c_;
-  std::array<std::optional<Parameters>, 2> parameters_{};
+  std::array<std::optional<Parameters>, Config::parameter_buffers> parameters_{};
   Pipeline<Weight> pipe_;
-  Pipeline<Weight> direct_pipe_{Config::raw_bf16_stages - 1};
+  Pipeline<Weight> direct_pipe_{Config::bf16_direct_stages - 1};
   Output out_;
 };
 
@@ -339,7 +339,7 @@ public:
     std::optional<std::vector<std::uint32_t>> values;
     bool bf16 = false, fault = false;
     std::uint16_t address = 0, tag = 0;
-    std::array<BankEvent, 2> bank{};
+    std::array<BankEvent, Config::accumulator_banks> bank{};
   };
   explicit Accumulator(Config c = {})
       : c_(c),
@@ -378,19 +378,19 @@ public:
         first = &p;
       if (age == 3)
         capture = &p;
-      if (age == 6 && p.valid && writes(p.request.instruction.operation))
+      if (age == Config::backend_latency && p.valid && writes(p.request.instruction.operation))
         writeback = &p;
     }
     const bool collision = first &&
                            accumulates(first->request.instruction.operation) &&
                            writeback &&
-                           first->request.instruction.address % 2 ==
-                               writeback->request.instruction.address % 2;
+                           first->request.instruction.address % Config::accumulator_banks ==
+                               writeback->request.instruction.address % Config::accumulator_banks;
     bool hazard = false;
     if (first && (accumulates(first->request.instruction.operation) ||
                   writes(first->request.instruction.operation)))
       for (const auto &p : pending_)
-        if (&p != first && p.reserved && cycle_ - p.edge <= 6 &&
+        if (&p != first && p.reserved && cycle_ - p.edge <= Config::backend_latency &&
             p.request.instruction.address == first->request.instruction.address)
           hazard = true;
     o.fault =
@@ -433,7 +433,7 @@ public:
               acc ? fp::add((*partial)[n].bits, p.b[n]) : (*partial)[n].bits;
         }
       }
-      if (age == 6 && p.valid) {
+      if (age == Config::backend_latency && p.valid) {
         if (cmd.operation == BackendOperation::Store ||
             cmd.operation == BackendOperation::AccStore) {
           if (!collision && access(o, cmd.address, true)) {
@@ -453,7 +453,7 @@ public:
         }
       }
     }
-    while (!pending_.empty() && cycle_ - pending_.front().edge >= 6)
+    while (!pending_.empty() && cycle_ - pending_.front().edge >= Config::backend_latency)
       pending_.pop_front();
     fault_ = o.fault;
     ++cycle_;
@@ -478,12 +478,12 @@ private:
       throw std::invalid_argument("accumulator batch shape");
   }
   bool access(Output &o, std::size_t address, bool write) {
-    auto &b = o.bank[address % 2];
+    auto &b = o.bank[address % Config::accumulator_banks];
     if (b.valid) {
       o.fault = true;
       return false;
     }
-    b = {true, write, address / 2};
+    b = {true, write, address / Config::accumulator_banks};
     return true;
   }
   Config c_;

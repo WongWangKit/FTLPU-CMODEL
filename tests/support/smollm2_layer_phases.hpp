@@ -19,6 +19,4 @@ struct PhaseResult {
     std::size_t cycles{0};
 };
 
-// Old synthetic-weight phase functions are archived with their implementations.
-// New callers provide weights and quantized KV explicitly to kernels::Native.
 } // namespace ftlpu::test::smollm2_layer

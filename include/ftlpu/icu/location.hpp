@@ -10,10 +10,7 @@ namespace ftlpu {
 enum class IcuLocationKind : std::uint8_t {
     Mem,
     Vxm,
-    MxmLoad,
-    MxmCompute,
-    MxmDequant,
-    Sxm,
+    Sxm = 5, // Keep the original IDs of all remaining endpoints.
     C2cTx,
     C2cDma,
     C2cRx,
@@ -52,21 +49,6 @@ struct IcuLocation {
     static constexpr IcuLocation Vxm(std::size_t alu) noexcept
     {
         return {IcuLocationKind::Vxm, 0, alu};
-    }
-
-    static constexpr IcuLocation MxmLoad(std::size_t mxm) noexcept
-    {
-        return {IcuLocationKind::MxmLoad, mxm, 0};
-    }
-
-    static constexpr IcuLocation MxmCompute(std::size_t mxm) noexcept
-    {
-        return {IcuLocationKind::MxmCompute, mxm, 0};
-    }
-
-    static constexpr IcuLocation MxmDequant(std::size_t mxm) noexcept
-    {
-        return {IcuLocationKind::MxmDequant, mxm, 0};
     }
 
     static constexpr IcuLocation Sxm(

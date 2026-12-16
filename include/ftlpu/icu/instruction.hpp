@@ -8,6 +8,13 @@
 
 namespace ftlpu {
 
+// Program targets. Values 1..3 are reserved. MXM has a dedicated program
+// store and does not participate in the distributed raw-word queues.
+enum class IcuMacroQueueKind : std::uint8_t {
+    Mem = 0, Vxm = 4, SxmTranspose, SxmPermute, C2cDma, C2cTx, C2cRx, Routing, Mxm,
+};
+
+
 // Fail-fast error for a statically scheduled program that exceeds a modeled
 // finite resource or requests an impossible overlap.
 class StaticScheduleError : public std::logic_error {
@@ -30,8 +37,6 @@ enum class IcuControlOpcode : std::uint8_t {
 enum class IcuInductionTarget : std::uint8_t {
     None = 0,
     MemAddress = 1,
-    MxmWeightColumn = 2,
-    MxmAccumulatorAddress = 3,
 };
 
 struct IcuRepeat {
@@ -68,10 +73,8 @@ struct IcuMacroSchedule {
     IcuInductionTarget induction_target{IcuInductionTarget::None};
 };
 
-// A coarse functional-unit instruction owns one native operation plus an
-// affine iteration space. Dimension zero is the innermost counter. The local
-// ICU advances the counters and emits one native operation at each absolute
-// issue cycle.
+// Host-side affine schedule. MEM compiles the outermost dimension to
+// separate Macro v1 descriptors. SXM expands a rank 1 or 2 schedule.
 struct IcuStreamNdSchedule {
     static constexpr std::size_t kMaxRank = 3;
 
@@ -84,8 +87,6 @@ struct IcuStreamNdSchedule {
 };
 
 using IcuMemStreamNdSchedule = IcuStreamNdSchedule;
-using IcuMxmStreamNdSchedule = IcuStreamNdSchedule;
-using IcuVxmStreamNdSchedule = IcuStreamNdSchedule;
 using IcuSxmTileProgramSchedule = IcuStreamNdSchedule;
 
 struct IcuControlInstruction {

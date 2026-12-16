@@ -1,18 +1,13 @@
-# SXM TILE_PROGRAM
+# SXM 宿主排程
 
-`SXM_TILE_PROGRAM` 将一条完整的原生 SXM 配置与一到三维绝对 cycle 迭代
-空间组合起来。配置会完整保留 opcode、源/目标 stream 列表、row/tile 选择器
-以及 32-lane permutation map。
+`enqueue_sxm_transpose_tile_program` 支持 `LocalTranspose`，在 `fifo` 配置下还支持 `FifoTranspose`。
+`enqueue_sxm_permute_tile_program` 接收 `VectorRotate`。宿主在 [原生 T/P 队列](../include/ftlpu/icu/distributed_queue.hpp)
+将排程展开为每次发射的 96 位字与间隔所需的 NOP。设备侧使用普通 native 指令。
 
-```text
-cycle = start_cycle + sum(i[d] * cycle_stride[d])
-```
+排程支持一维或二维，发射周期为 `start_cycle + i × cycle_strides[0] + j × cycle_strides[1]`。
+一维时 j 为零。每个排程内的源 SR、目的 SR、宽度和 shift 固定，操作数步长必须为零。
+shift 变化时需要另发指令。T 与 P 使用独立的队列，按各自的程序顺序追加。
 
-每个半球的 transpose 和 permute 仍属于两条独立 ICU 队列。tile program 不会
-把两个端口串行化，也不会改变两者原有的并行关系。典型 lowering 用一条
-transpose program 表示较长的 token/block repeat，并用四条 permute program
-表示循环出现的四种 tile-row map。
-
-当前版本不对 SXM 指令内部字段做归纳。非规则 map 使用不同 tile program，
-并通过队列的 next-issue calendar 交错发射。
-
+例如起拍为 4，计数为 3、2，步长为 2、11 的 P 排程在 4、6、8、15、17、19 拍发射。
+`LocalTranspose` 的发射间隔至少为 L 拍，`FifoTranspose` 至少为 S×L 拍。整矩阵 FIFO 和局部 T/P 切换前需排空当前通路。详见 [时序约定](sxm_scheduling_contract.md)
+和 [队列测试](../tests/unit/icu/sxm_tile_program_test.cpp)。

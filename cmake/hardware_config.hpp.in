@@ -4,10 +4,10 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace ftlpu::hw::config {
-inline constexpr bool kSxmUseFifo = @FTLPU_SXM_USE_FIFO@;
 inline constexpr bool kRoutingEnabled = @FTLPU_HW_ROUTING_ENABLED@;
 inline constexpr std::size_t kRoutingControlLatency = @FTLPU_HW_ROUTING_CONTROL_LATENCY@;
 
@@ -41,26 +41,56 @@ inline constexpr std::size_t kHemispheres = @FTLPU_HW_HEMISPHERES@;
 inline constexpr std::size_t kTilesPerSlice = @FTLPU_HW_TILES_PER_SLICE@;
 inline constexpr std::size_t kLanesPerTile = @FTLPU_HW_LANES_PER_TILE@;
 
+inline constexpr std::string_view kSxmImplementation = "@FTLPU_SXM_IMPLEMENTATION@";
+inline constexpr std::string_view kSxmTransposeArchitecture = "@FTLPU_SXM_ARCHITECTURE@";
+inline constexpr bool kSxmUseFifo = kSxmTransposeArchitecture == "fifo";
+inline constexpr std::size_t kSxmFifoStep = @FTLPU_SXM_FIFO_STEP@;
+inline constexpr std::string_view kMemImplementation = "@FTLPU_MEM_IMPLEMENTATION@";
+inline constexpr std::string_view kMxmImplementation = "@FTLPU_MXM_IMPLEMENTATION@";
+inline constexpr std::string_view kVxmImplementation = "@FTLPU_VXM_IMPLEMENTATION@";
+inline constexpr std::size_t kSxmBytePlanes = @FTLPU_SXM_BYTE_PLANES@;
+inline constexpr std::string_view kSxmTransposeStorage = "@FTLPU_SXM_TRANSPOSE_STORAGE@";
+inline constexpr std::size_t kSxmTransposeArraysPerSuperlane = @FTLPU_SXM_TRANSPOSE_ARRAYS@;
+inline constexpr std::size_t kSxmRotateMuxInputs = @FTLPU_SXM_ROTATE_MUX_INPUTS@;
+inline constexpr std::size_t kSxmRotateMuxLevelsPerCycle = @FTLPU_SXM_ROTATE_MUX_LEVELS_PER_CYCLE@;
+
 inline constexpr std::size_t kMemSlicesPerHemisphere = @FTLPU_HW_MEM_SLICES@;
 inline constexpr std::size_t kMemBanksPerSlice = @FTLPU_HW_MEM_BANKS@;
 inline constexpr std::size_t kMemRowsPerBank = @FTLPU_HW_MEM_ROWS_PER_BANK@;
 inline constexpr std::size_t kMemBytesPerLane = @FTLPU_HW_MEM_BYTES_PER_LANE@;
+inline constexpr std::size_t kMemGatherAddressDepth = @FTLPU_MEM_GATHER_DEPTH@;
 
 inline constexpr std::size_t kStreamRegistersPerLane = @FTLPU_HW_SR_REGISTERS@;
 inline constexpr std::size_t kBytesPerStreamPerLane = @FTLPU_HW_SR_BYTES_PER_STREAM@;
 inline constexpr std::size_t kC2cBeatBytes = @FTLPU_HW_C2C_BEAT_BYTES@;
 
 inline constexpr std::size_t kMxmAccumulatorContexts = @FTLPU_HW_MXM_ACCUM_CONTEXTS@;
+inline constexpr std::size_t kMxmInstructionHop = @FTLPU_MXM_INSTRUCTION_HOP@;
+inline constexpr std::size_t kMxmResultHop = @FTLPU_MXM_RESULT_HOP@;
+inline constexpr std::size_t kMxmDotStages = @FTLPU_MXM_DOT_STAGES@;
+inline constexpr std::size_t kMxmPartialAddStages = @FTLPU_MXM_PARTIAL_ADD_STAGES@;
 inline constexpr std::size_t kMxmsPerHemisphere = @FTLPU_HW_PHYSICAL_MXMS@;
-inline constexpr std::size_t kMxmIsColumns = @FTLPU_HW_MXM_IS_COLUMNS@;
-inline constexpr bool kMxmSupportsWsVector = @FTLPU_HW_MXM_SUPPORTS_WS_VECTOR@;
-inline constexpr bool kMxmSupportsWsBlock = @FTLPU_HW_MXM_SUPPORTS_WS_BLOCK@;
-inline constexpr bool kMxmSupportsIsVector = @FTLPU_HW_MXM_SUPPORTS_IS_VECTOR@;
-inline constexpr bool kMxmSupportsIsBlock = @FTLPU_HW_MXM_SUPPORTS_IS_BLOCK@;
+inline constexpr std::size_t kMxmWeightBuffers = @FTLPU_HW_MXM_WEIGHT_BUFFERS@;
+inline constexpr std::size_t kMxmParameterBuffers = @FTLPU_HW_MXM_PARAMETER_BUFFERS@;
+inline constexpr std::size_t kMxmWeightStreamCount = @FTLPU_HW_MXM_STREAM_COUNT@;
+inline constexpr std::uint32_t kMxmQuantizedWeightStream = @FTLPU_HW_MXM_QUANTIZED_WEIGHT_STREAM@;
+template<class Index>
+inline constexpr std::array<Index, 5> kMxmParameterStreams{@FTLPU_HW_MXM_PARAMETER_STREAMS@};
+inline constexpr std::array<std::size_t, 2> kMxmBf16DirectStreams{@FTLPU_HW_MXM_BF16_DIRECT_STREAMS@};
+inline constexpr bool kMxmZeroPointEnable = @FTLPU_HW_MXM_ZERO_POINT_ENABLE@;
+inline constexpr std::size_t kMxmBanksPerResultGroup = @FTLPU_HW_MXM_BANKS_PER_RESULT_GROUP@;
+inline constexpr std::size_t kMxmAccumulatorReadToWriteCycles = @FTLPU_HW_MXM_ACCUMULATOR_READ_TO_WRITE_CYCLES@;
+inline constexpr std::size_t kMxmDequantStages = @FTLPU_HW_MXM_DEQUANT_STAGES@;
+inline constexpr std::size_t kMxmBf16DirectStages = @FTLPU_HW_MXM_BF16_DIRECT_STAGES@;
 
 // JSON `vxm.alus` is the physical ALU count per lane. The restored develop
 // VXM requires 16 physical ALUs; eight ICU queues control the mirrored pairs.
 inline constexpr std::size_t kVxmColumns = @FTLPU_HW_VXM_COLUMNS@;
+inline constexpr std::size_t kVxmBasicCycles = @FTLPU_VXM_BASIC_CYCLES@;
+inline constexpr std::size_t kVxmMultiplyCycles = @FTLPU_VXM_MULTIPLY_CYCLES@;
+inline constexpr std::size_t kVxmSpecialCycles = @FTLPU_VXM_SPECIAL_CYCLES@;
+inline constexpr std::size_t kVxmLutEntries = @FTLPU_VXM_LUT_ENTRIES@;
+inline constexpr std::size_t kVxmLutFunctions = @FTLPU_VXM_LUT_FUNCTIONS@;
 
 inline constexpr std::array<std::string_view, @FTLPU_STREAM_FABRIC_COUNT@>
     kStreamFabricNames{{

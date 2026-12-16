@@ -24,26 +24,36 @@ Ddr4Config ddr_config()
     return config;
 }
 
-std::vector<std::uint8_t> image_bytes(bool mem, std::size_t words)
+template<class Words>
+std::vector<std::uint8_t> program_bytes(const Words& words)
 {
-    // Independent golden physical fixtures, also used by raw decoder tests.
-    const std::vector<std::uint32_t> lanes = mem
-        ? std::vector<std::uint32_t>{0x27,0,0,0x02000021,0x180,0x00303200,0x400,0,0}
-        : std::vector<std::uint32_t>{0x17,0,0,0,0x28,0x04000008,0,0};
-    std::vector<std::uint8_t> bytes(words * (mem ? 12 : 16));
-    for (std::size_t b = 0; b < bytes.size(); ++b)
-        bytes[b] = b < lanes.size() * 4
-            ? static_cast<std::uint8_t>(lanes[b / 4] >> (8 * (b % 4)))
-            : static_cast<std::uint8_t>(b * 37 + 11);
+    std::vector<std::uint8_t> bytes;
+    for (const auto& word : words)
+        for (auto lane : word.lanes)
+            for (unsigned byte = 0; byte < 4; ++byte)
+                bytes.push_back(static_cast<std::uint8_t>(lane >> (8 * byte)));
+    return bytes;
+}
+
+std::vector<std::uint8_t> mem_image_bytes(std::size_t words)
+{
+    // Two physical reads with a profile-dependent row address field.
+    const std::array<MemMacro, 1> program{{
+        {{3, 2, 4, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+         MemInstruction::Read(100, 2)}
+    }};
+    auto bytes = program_bytes(encode_mem_macro_image(program));
+    require(bytes.size() <= words * 12, "MEM fixture exceeds transfer length");
+    bytes.resize(words * 12);
     return bytes;
 }
 
 void stage(C2cDmaSystem& system, std::uint64_t address,
     const std::vector<std::uint8_t>& bytes)
 {
-    for (std::size_t offset = 0; offset < bytes.size(); offset += 32) {
+    for (std::size_t offset = 0; offset < bytes.size(); offset += hw::kPhysicalVectorBytes) {
         C2cVector vector{};
-        for (std::size_t b = 0; b < 32; ++b)
+        for (std::size_t b = 0; b < hw::kPhysicalVectorBytes; ++b)
             vector.payload[b / hw::kLanesPerTile][b % hw::kLanesPerTile] =
                 offset + b < bytes.size() ? bytes[offset + b] : 0xa5;
         system.ddr4().initialize_vector(address + offset, vector);
@@ -71,9 +81,7 @@ void compare(C2cDmaSystem& system, const ProgramImage& image,
         const auto lane = (b % image.word_bytes()) / 4;
         const auto shift = (b % 4) * 8;
         const auto word = b / image.word_bytes();
-        const auto value = image.kind == IcuMacroQueueKind::Mem
-            ? system.chip().icu().mem_iq(image.queue_index).read_raw_imem(word).lanes[lane]
-            : system.chip().icu().mxm_load_iq(image.queue_index).read_raw_imem(word).lanes[lane];
+        const auto value = system.chip().icu().mem_iq(image.queue_index).read_raw_imem(word).lanes[lane];
         require(static_cast<std::uint8_t>(value >> shift) == bytes[b], "i-MEM byte mismatch");
     }
 }
@@ -84,7 +92,7 @@ ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), depth,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
-    const auto bytes = image_bytes(true, 160);
+    const auto bytes = mem_image_bytes(160);
     stage(*system, 3, bytes); // Deliberately unaligned DDR source.
     loader.submit({{3, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
     C2cDmaEngine weights(system->ddr4(), 16);
@@ -191,8 +199,76 @@ void native_vxm_load() {
     require(outputs==2*hw::kTileRows && system->chip().vxm_unit().idle(),"native VXM loader completion/drain");
 }
 
+// Exercise DMA, program commit, native T issue and actual SRAM writeback.
+// The two byte planes occupy independent MEM slices in group zero.
+void sxm_mem_load()
+{
+    auto system = std::make_unique<C2cDmaSystem>(ddr_config(), 1);
+    auto& chip = system->chip();
+    constexpr auto side = Hemisphere::East;
+    constexpr auto lanes = hw::kLanesPerTile;
+    constexpr auto rows = hw::config::kSxmUseFifo ? hw::kPhysicalVectorBytes : lanes;
+    constexpr auto latency = hw::config::kSxmUseFifo
+        ? sxm_fifo::output_offset : sxm_config::transpose_latency;
+    constexpr auto distance = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
+    constexpr auto read = 8u, target = 256u;
+    constexpr auto issue = read + distance, write = issue + latency + distance;
+    std::vector<ProgramImage> images;
+    const auto submit = [&](IcuMacroQueueKind kind, std::size_t index, IcuQueueMode mode,
+                            const auto& words) {
+        auto bytes = program_bytes(words);
+        auto base = 0x20000u + images.size() * 0x1000u;
+        stage(*system, base, bytes);
+        images.push_back({base, kind, index, bytes.size(), mode});
+    };
+    auto value = [](std::size_t row, std::size_t column) {
+        return static_cast<std::uint16_t>(0x4100u + row * 131u + column * 7u);
+    };
+    for (unsigned p = 0; p < 2; ++p) {
+        for (unsigned row = 0; row < rows; ++row)
+            for (unsigned col = 0; col < hw::kPhysicalVectorBytes; ++col)
+                chip.initialize_mem_sram_lane_byte(side, p, col / lanes, row, col % lanes,
+                    static_cast<std::uint8_t>(value(row, col) >> (8 * p)));
+        const std::array<MemMacro, 2> ops{{
+            {{read, rows, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+             MemInstruction::Read(0, StreamId::East(16 + p))},
+            {{write, rows, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress},
+             MemInstruction::Write(target, StreamId::West(2 + p))}
+        }};
+        submit(IcuMacroQueueKind::Mem, InstructionControlUnit::mem_queue(side, p, 0),
+               IcuQueueMode::Macro, encode_mem_macro_image(ops));
+    }
+    InstructionControlUnit::SxmTransposeIcu queue;
+    queue.push_nop(issue);
+    const SxmStreamId src{StreamId::East(16).packed()}, dst{StreamId::West(2).packed()};
+    queue.push_instruction(hw::config::kSxmUseFifo
+        ? SxmInstruction::FifoTranspose(src, dst) : SxmInstruction::LocalTranspose(src, dst));
+    std::vector<isa::SxmImemWord> words;
+    for (std::size_t n = 0; n < queue.imem_occupancy(); ++n)
+        words.push_back(queue.read_committed_imem(n));
+    submit(IcuMacroQueueKind::SxmTranspose, hemisphere_index(side), IcuQueueMode::Native, words);
+    auto& loader = system->program_loader();
+    loader.submit(images, 0);
+    wait_ready(*system);
+    require(chip.sxm_unit(side).idle(), "SXM ran before DMA commit");
+    loader.start();
+    loader.set_dependencies_ready(true);
+    for (unsigned t = 0; !loader.kernel_done(); ++t) {
+        require(t < write + rows + hw::kTileRows + 128, "MEM/SXM DMA program did not drain");
+        system->tick();
+    }
+    for (unsigned row = 0; row < rows; ++row)
+        for (unsigned col = 0; col < hw::kPhysicalVectorBytes; ++col)
+            for (unsigned p = 0; p < 2; ++p) {
+                const auto expected = value(col % rows, col / rows * rows + row);
+                require(chip.read_mem_sram_lane_byte(side, p, col / lanes, target + row, col % lanes)
+                    == static_cast<std::uint8_t>(expected >> (8 * p)), "DMA MEM/SXM transpose mismatch");
+            }
+}
+
 int main() try
 {
+    sxm_mem_load();
     native_vxm_load();
     if constexpr (hw::kCommonBarrierCapacity > 0) barrier_storage_and_activation();
     ProgramLoadConfig config;
@@ -233,7 +309,7 @@ int main() try
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), 1,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
-    const auto mem = image_bytes(true, 9);
+    const auto mem = mem_image_bytes(9);
     MxmProgramImage nativeMxm;
     nativeMxm.program.runs.push_back({MxmStream::Parameter,32,1,1,rtl::ParamLoadInstruction{}.encode()});
     const auto words=encode_mxm_program_image(nativeMxm);
@@ -241,11 +317,21 @@ int main() try
     for(auto word:words) for(unsigned b=0;b<4;++b) mxm.push_back(word>>(8*b));
     stage(*system, 0x1000, mem); stage(*system, 0x2000, mxm);
     const ProgramImage a{0x1000, IcuMacroQueueKind::Mem, 0, mem.size()};
-    const ProgramImage b{0x2000, IcuMacroQueueKind::Mem, 0, mxm.size(),
+    const ProgramImage b{0x2000, IcuMacroQueueKind::Mxm, 0, mxm.size(),
         IcuQueueMode::Macro,ProgramStorage::NativeMxm};
-    rejects([&] { auto old=b; old.storage=ProgramStorage::Imem;
-        old.kind=IcuMacroQueueKind::MxmLoad; loader.submit({old},0); });
-    rejects([&]{auto old=b;old.mode=IcuQueueMode::Native;loader.submit({old},0);});
+    for (auto kind : {IcuMacroQueueKind::Mem, IcuMacroQueueKind::Vxm, IcuMacroQueueKind::SxmTranspose}) {
+        auto wrong = b;
+        wrong.kind = kind;
+        rejects([&]{ loader.submit({wrong}, 0); });
+    }
+    for (unsigned id : {1u, 2u, 3u}) {
+        auto invalid=b;
+        invalid.storage=ProgramStorage::Imem;
+        invalid.kind=static_cast<IcuMacroQueueKind>(id);
+        invalid.byte_count=invalid.physical_word_bytes=16;
+        rejects([&] { loader.submit({invalid},0); });
+    }
+    rejects([&]{auto invalid=b;invalid.mode=IcuQueueMode::Native;loader.submit({invalid},0);});
     for (auto kind : {IcuMacroQueueKind::SxmTranspose,IcuMacroQueueKind::SxmPermute}) {
         auto wrong=a;wrong.kind=kind;wrong.mode=IcuQueueMode::Macro;
         if (hw::config::kSxmUseFifo && kind == IcuMacroQueueKind::SxmTranspose)
@@ -253,8 +339,7 @@ int main() try
         else
             rejects([&]{loader.submit({wrong},0);});
     }
-    // Raw extended subtypes 2 and 8..11 formerly described FU loops.
-    // Also reject subtype 7 (the old MEM paired-sweep packet).
+    // These extended subtypes are reserved on native MEM queues.
     for(unsigned subtype : {2u,7u,8u,9u,10u,11u}) {
         InstructionControlUnit::MemIcu memQueue;
         InstructionControlUnit::MemIcu::Entry raw{};
@@ -262,12 +347,10 @@ int main() try
         memQueue.append_program(raw);
         rejects([&]{(void)memQueue.tick();});
     }
-    // Local compact VXM images carry a valid 96-bit extent. The native
-    // target must reject their ISA even when the short-slot count is valid.
-    ProgramImage short_vxm{0x3000, IcuMacroQueueKind::Vxm, 0, 12,
+    // VXM programs require NativeVxm storage even when the word extent fits.
+    ProgramImage wrong_storage{0x3000, IcuMacroQueueKind::Vxm, 0, 12,
         IcuQueueMode::Native, ProgramStorage::Imem};
-    short_vxm.vxm_short_slots = 3;
-    rejects([&] { loader.submit({short_vxm}, system->cycle()); });
+    rejects([&] { loader.submit({wrong_storage}, system->cycle()); });
     rejects([&] { auto invalid = a; invalid.byte_count = 13; loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.mode = static_cast<IcuQueueMode>(3); loader.submit({invalid},0); });
     rejects([&] { auto invalid = a; invalid.queue_index = InstructionControlUnit::kMemQueues;

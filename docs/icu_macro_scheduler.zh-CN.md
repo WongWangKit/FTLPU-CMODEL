@@ -1,68 +1,25 @@
-# ICU Macro Scheduler CModel 说明
+# ICU Macro 调度与预取
 
-main 的 raw Macro 入口为 `write_*_raw_macro_imem` / `configure_*_raw_macro_imem`，
-通过独立 decoder、DDB 和 256-bit Active Context 运行。
-`enqueue_mem_macro` 在 host 侧汇集描述符，启动前组装成相同的 MEM Macro v1 位流。冷启动预填充后，稳态由 lookahead 和 Active RAM credit 控制 admission。
+MEM 使用 96 位 i-MEM。宿主通过 `enqueue_mem_macro`、[多维排程](icu_mem_stream_nd.zh-CN.md) 或
+[单队列多操作排程](icu_mem_slice_program.zh-CN.md) 生成描述符。
+`encode_mem_macro_image` 将描述符写成 Macro v1 位流，低位在前，字段可以跨字。
+程序装载器可从 DDR 装载该格式，或由宿主调用 `write_mem_raw_macro_imem` 和 `configure_mem_raw_macro_imem`。
+`fifo` 机型的 SXM T 队列也支持 Macro v1，T 指令使用固定的流操作数。P 队列使用 native 字。
 
-以下历史调度器示例中的 MXM 三队列已退役。当前五流 MXM 有独立的 NMX2 macro 前端，见[指令前端说明](fu_instruction_frontends.zh-CN.md)。
+## 物理前端
 
-每个描述符包含一条原生功能单元指令、绝对 `start_cycle`、内外两层
-count/interval/stride，以及需要递增的原生指令字段。ICU 在目标 cycle 才将
-展开后的指令送给功能单元，因此功能单元看到的逐 cycle 行为与旧队列一致。
+[译码器](../include/ftlpu/icu/macro_bitstream_decoder.hpp) 读取控制字、差分字典、首条绝对状态、重复段和指令模板。
+MEM 初始行地址位宽为 `bit_width(rows_per_bank - 1)`。例如 2048 行占 11 位，8192 行占 13 位。
+SXM T 不携带地址递增字段。译码结果进入有容量限制的 DDB。
+`prime_raw_macro_frontends()` 同步预填充 MEM 和已启用的 T 队列，预取期间程序时钟保持。
 
-为了支持 FFN 中不同 wave 的穿插，同一队列允许多个 macro 同时 in-flight。
-CModel 使用按 next-issue-cycle 排序的最小堆：每 cycle 只检查最早到期项，
-发射后更新其内外层坐标并重新入堆。若同一 cycle 有两个到期项、描述符取指
-过晚或目标 cycle 已错过，则抛出 `StaticScheduleError`。
+每个 [active context](../include/ftlpu/icu/active_macro_context.hpp) 占 256 位，记录原生操作、循环、时间和地址状态。
+[队列](../include/ftlpu/icu/distributed_queue.hpp) 比较所有有效槽的下一发射时刻。一个队列每拍最多发射一条。
+同拍多个命中、错过发射周期及无法按期分配上下文都会抛出 `StaticScheduleError`。
+`macro_queue_frontend_statistics()` 返回实际装入的 MEM 和 SXM T 队列统计。
 
-相关接口：
+## 整机接口
 
-```text
-InstructionControlUnit::enqueue_mem_macro
-InstructionControlUnit::enqueue_mxm_load_macro
-InstructionControlUnit::enqueue_mxm_dequant_macro
-InstructionControlUnit::enqueue_mxm_compute_macro
-```
-
-单测 `icu_macro_schedule_test` 同时覆盖二维地址递增和两个描述符交错发射。
-完整软件侧 Vector FFN 测试继续检查最终 BF16 非零数值与 golden，而不仅是
-队列能够走完。
-
-## Macro packed-v1 物理前端
-
-`DistributedIcuQueue` 还提供独立于语义 `Entry` i-MEM 的 raw Macro 路径。
-MEM 使用 96-bit word，MXM load/compute/dequant 使用 128-bit word。每个 word
-由低到高排列 32-bit lane；lane 0 保存 `word[31:0]`，字段和 bitstream 均从
-bit 0 向高位消费，字段跨 word 时从下一地址 word 的 bit 0 继续。
-
-runtime 后续应依次调用：
-
-```text
-write_*_raw_macro_imem(queue, word_address, raw_word)
-configure_*_raw_macro_imem(queue, word_count)
-prime_raw_macro_frontends()
-START / normal dispatch
-```
-
-raw i-MEM decoder位于 CModel 内部，不调用 SOFTWARE reference decoder。它按
-Macro v1 grammar解析 control word、Delta Dictionary、首条绝对状态、Run、
-Compact/Extended Template和Compact/Wide Escape。decoder使用四个固定 word
-的有限 reservoir，每个 frontend cycle最多发起一次 i-MEM读取、最多创建一个
-Macro context。context RAM满时停止消费下一条 record，并记录backpressure cycle。
-
-启动预取不会推进 program cycle。`prime_raw_macro_frontends()` 让所有物理 queue
-并行预解码，直到本 queue已经全部解码或其有限 context RAM已满。正常执行时，
-calendar先发射本周期已经可见的context，decoder随后写入新context，因此新写入
-context在下一周期才可见；若此时已经到达其`start_cycle`，CModel报告静态调度错误。
-
-单测 `icu_raw_macro_decoder_test` 使用硬编码的 96/128-bit golden image覆盖：
-
-- MEM dictionary run和跨96-bit word字段；
-- MEM Compact/Extended Template；
-- Compact/Wide Delta Escape；
-- MXM load、compute和dequant解码；
-- 每周期一word的有限取指；
-- 单context配置下的context-full反压；
-- raw decoder到现有next-issue calendar的发射周期与operand恢复；
-- control word保留位检查。
-
+MXM 使用 NMX2 的五条指令流，VXM 运算使用 NVX1 驻留程序。详见[指令前端](fu_instruction_frontends.zh-CN.md)。
+`unit.icu.macro_schedule` 检查 40 个在途上下文及第 41 个超容量请求。
+`unit.icu.raw_macro_decoder` 独立检查位域、差分、绑定和反压。两者与整机共用所选机型。

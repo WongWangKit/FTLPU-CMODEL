@@ -2,9 +2,7 @@
 
 > 同步自 FTLPU-VMODEL。文中的 RTL 路径和验证命令以 VMODEL 仓库根目录为准。
 
-修订：0.4。日期：2026-11-11。
-
-本文件约定新版 `rtl/mem_native` 已实现的逐指令 1/3 拍传播、模式切换调度和有效位语义。
+本文件约定 `rtl/mem_native` 的逐指令 1/3 拍传播、模式切换调度和有效位语义。
 编译器须遵守本文件；RTL 不自动插入模式切换空拍。
 本文件不表示整条 MEM → SRF/SXM → MXM/VXM 通路已经完成对齐验证。
 完整 native 指令定义见 [mem_instructions.md](mem_instructions.md)。
@@ -44,8 +42,6 @@ MXM 侧约定见 [mxm_scheduling_contract.md](mxm_scheduling_contract.md)。
 模式位随完整指令经过中继，每个交界处按该指令的模式转交；本地 Read/Write 语义保持不变。
 
 入口合法性检查、传播路径与相关验证参考模型已按该编码调整。
-现有旧 47 位 VMODEL 适配器保持短模式映射；若要从该接口选择长模式，须另行定义来源。
-旧 47 位指令的 `[30]` 属于地址位，不能直接重解释为 native 的 `delay3`。
 参数化原始 32 位入口已同步支持 `delay3` 的合法性检查与透传，适配器无额外寄存器或延迟。
 该入口默认使用扩展格式；冻结 C7 编码验证显式选择 `P_ALLOW_DELAY3=0`，详见指令定义文件。
 
@@ -178,13 +174,11 @@ python scripts/test_mem_timing.py
 
 脚本使用 Icarus Verilog，支持 PATH 或本地 `build/iverilog/bin` 安装。
 `build/mem_timing/results.json` 保存结果与源文件摘要；同目录 CSV 为实际 MEM 本地执行事件。
-新测试从公开端口检查 2/4/8 层配置下的指令/数据时序、连续发射、相同字连续执行、空拍、
+测试从公开端口检查 2/4/8 层配置下的指令/数据时序、连续发射、相同字连续执行、空拍、
 最紧凑切换、非法切换、复位、busy，以及实际 MEM→SRF 各列的数据前沿。
-原 1 拍基线还与 Git 修订 `8bcf380` 的旧实现作轨迹比较，并回归原有故障、适配器与 MEM/SRF 测试。
-比较基线可用 `--baseline-ref` 指定；不使用随提交变化的 HEAD 作为固定旧实现。
 Icarus 不执行 bind 模块，保留测试台自身的端口断言；这些绑定检查不计入动态验证结果。
 完整 MEM/SRF/SXM/MXM/VXM 互连及编译器生成的整链任务仍需后续验证。
 
-此前内部入口的验证不会自动覆盖原始指令适配。补充运行
+原始指令适配由单独的端口测试覆盖。运行
 `python scripts/test_mem_parameterized_ingress.py`，从原始参数化指令验证完整入口链，
 结果另存于 `build/mem_parameterized_ingress/results.json`。

@@ -34,13 +34,14 @@ void program_identity_mxm(TspSliceSystem& system, std::size_t compute)
         for (std::size_t j=0;j<beats;++j)
             system.initialize_mem_sram_lane_byte(Hemisphere::East,8,sl,j,lane,j==beats-1-(sl*K+lane));
     }
+    MxmProgram p;
     for (unsigned slice=8;slice<=10;++slice) {
         auto q=InstructionControlUnit::mem_queue(Hemisphere::East,slice,0);
         icu.enqueue_mem_nop(q,(slice==8?load:parameter)-distance_to_mem+slice/hw::kMemSlicesPerGroup);
-        icu.enqueue_mem(q,MemInstruction::Read(0,StreamId::East(slice-8)).with_delay3());
+        const auto stream = slice==8 ? p.weight_q_stream : p.parameter_streams[slice-9];
+        icu.enqueue_mem(q,MemInstruction::Read(0,StreamId::East(stream)).with_delay3());
         if(slice==8) icu.enqueue_mem_repeat(q,beats-1,1,1);
     }
-    MxmProgram p;
     p.result_stream=StreamId::West(16).packed();
     p.runs={
         {MxmStream::Parameter,parameter,1,1,rtl::ParamLoadInstruction{}.encode()},
@@ -64,7 +65,7 @@ void run(Hemisphere side, bool from_mxm)
     const auto save = transpose+K+distance_to_mem;
     const auto load = save+beats+S+2;
     const auto rotate = load+distance_to_mem;
-    const auto write = rotate+S+distance_to_mem;
+    const auto write = rotate+sxm_config::rotate_latency+distance_to_mem;
     const auto output_read = write+beats+S;
     for (std::size_t p = 0; p < 2; ++p) {
         for (std::size_t r = 0; r < beats; ++r)
@@ -129,7 +130,7 @@ void run(Hemisphere side, bool from_mxm)
             ++read_segments;
         }
         for (std::size_t sl=0; sl<S; ++sl) {
-            const auto first=rotate+S+sl;
+            const auto first=rotate+sxm_config::rotate_latency+sl;
             const bool active=cycle>=first && cycle<first+beats;
             for (std::size_t p=0; p<2; ++p)
                 for (std::size_t lane=0; lane<K; ++lane) {
@@ -174,6 +175,59 @@ void run(Hemisphere side, bool from_mxm)
     check(icu.program_queues_done() && system->program_resources_drained(),"system failed to drain");
 }
 
+// A FIFO target transfers the same matrix in one T instruction. No MEM
+// scratch area, diagonal commands or P instructions are scheduled here.
+void run_fifo(Hemisphere side, bool from_mxm)
+{
+    auto system = std::make_unique<TspSliceSystem>();
+    auto& icu = system->icu();
+    constexpr std::size_t compute = 32+beats+16;
+    const auto read = from_mxm ? compute-distance_to_mem : 4;
+    const auto issue = from_mxm ? compute+4*S+14 : read+distance_to_mem;
+    const auto first = issue + beats + ((S & (S-1)) != 0);
+    const auto write = first + distance_to_mem;
+    if (from_mxm) program_identity_mxm(*system,compute);
+    for (std::size_t p = 0; p < 2; ++p) {
+        for (std::size_t row = 0; row < beats; ++row)
+            for (std::size_t sl = 0; sl < S; ++sl)
+                for (std::size_t lane = 0; lane < K; ++lane)
+                    system->initialize_mem_sram_lane_byte(side,p,sl,source_row+row,lane,
+                        static_cast<std::uint8_t>(value(row,sl,lane) >> (8*p)));
+        const auto q = InstructionControlUnit::mem_queue(side,p,0);
+        icu.enqueue_mem_macro(q,{read,beats,1,1,1,beats,0,IcuInductionTarget::MemAddress},
+            MemInstruction::Read(source_row,StreamId::East((from_mxm ? 0 : 16)+p)).with_delay3(from_mxm));
+        icu.enqueue_mem_macro(q,{write,beats,1,1,1,beats,0,IcuInductionTarget::MemAddress},
+            MemInstruction::Write(result_row,StreamId::West(2+p)));
+    }
+    icu.prime_raw_macro_frontends();
+    icu.enqueue_sxm_transpose_nop(side,issue);
+    icu.enqueue_sxm_transpose(side,SxmInstruction::FifoTranspose(
+        {(from_mxm ? StreamId::West(16) : StreamId::East(16)).packed()}, {StreamId::West(2).packed()}));
+    const auto out = system->sxm_unit(side).ports().output_column(StreamDirection::West);
+    const auto drain = hw::kHemispheres*system->stream_fabric(side).column_count()+2;
+    for (std::size_t cycle = 0; cycle < write+beats+S+drain; ++cycle) {
+        system->tick(TspSliceSystem::LogSinks{});
+        for (std::size_t sl = 0; sl < S; ++sl)
+            for (std::size_t lane = 0; lane < K; ++lane)
+                for (std::size_t p = 0; p < 2; ++p) {
+                    const auto cell = system->stream_fabric(side).cell(out,sl,lane,StreamId::West(2+p));
+                    check(cell.valid == (cycle >= first+sl && cycle < first+sl+beats), "FIFO SR timing");
+                    if (cell.valid) {
+                        const auto row = cycle-first-sl;
+                        check(cell.data == static_cast<std::uint8_t>(value(sl*K+lane,row/K,row%K) >> (8*p)),
+                            "FIFO SR transpose");
+                    }
+                }
+    }
+    for (std::size_t row = 0; row < beats; ++row)
+        for (std::size_t sl = 0; sl < S; ++sl)
+            for (std::size_t lane = 0; lane < K; ++lane)
+                for (std::size_t p = 0; p < 2; ++p)
+                    check(system->read_mem_sram_lane_byte(side,p,sl,result_row+row,lane)
+                        == static_cast<std::uint8_t>(value(sl*K+lane,row/K,row%K) >> (8*p)), "FIFO MEM result");
+    check(icu.program_queues_done() && system->program_resources_drained(), "FIFO system failed to drain");
+}
+
 void check_packets()
 {
     const auto store = MemInstruction::DiagonalWrite(result_row+S-1,StreamId::West(6));
@@ -201,6 +255,11 @@ try {
     // Other geometries source the same BF16 vectors directly from MEM.
     run(Hemisphere::East,S == 4 && K == 8);
     run(Hemisphere::West,false);
+    if constexpr (hw::config::kSxmUseFifo) {
+        run_fifo(Hemisphere::East,S == 4 && K == 8);
+        run_fifo(Hemisphere::West,false);
+        std::cout << "FIFO transpose -> SRAM: byte values and cycles passed\n";
+    }
     std::cout << "local transpose -> SRAM -> vector rotate: byte values, addresses and cycles passed\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -1,33 +1,37 @@
 "use strict";
 
 const SAMPLE_CSV = `start,end,resource,detail
-0,24,"MEM.E.Read","slice=0 addr=0 stream=E0 count=24 interval=1 stride=1"
-8,12,"VXM.ALU0","multiply"
-12,16,"VXM.ALU8","cast -> E8"
-20,52,"MXM.E0.Load","IW buffer=0 column=0"
-52,84,"MXM.E0.Compute","Compute buffer=0 act=E0 out=W0 acc=0 stride=1 dst=sram"
-52,84,"MXM.W0.Compute","Compute buffer=0 act=W0 out=E0 acc=0 stride=1 dst=sram"
-80,112,"MEM.W.Read","slice=8 addr=320 stream=W8 count=32 interval=1 stride=1"
-96,128,"MXM.E1.Load","IW buffer=1 column=1"
-128,160,"MXM.E1.Compute","Compute buffer=1 act=E4 out=W4 acc=32 stride=1 dst=stream"
-136,168,"SXM.E.Transpose","transpose matrix_columns"
-172,204,"SXM.E.Permute","permute matrix_columns"
-186,218,"VXM.ALU1","square"
-187,219,"VXM.ALU2","add"
-220,224,"VXM.ALU5","sqrt"
-224,256,"VXM.ALU7","multiply -> E0"
-230,262,"MEM.E.Write","slice=40 addr=0 stream=E0 count=32 interval=1 stride=1"
-248,280,"ACC.E.MXM0","partial sum -> SRAM"
-264,296,"ACC.E.MXM0","final sum -> stream + clear"
-276,308,"MXM.W1.Compute","AccumulatorRead acc=64 out=E12 clear"
-296,320,"MEM.W.Write","slice=41 addr=96 stream=W1 count=24 interval=1 stride=1"`;
+16,17,MEM.E.Read,slice=9/10 rows=0 E1/E2 delay3
+18,50,MEM.E.Read,slice=8 E0 INT8 delay3
+28,29,MXM.E0.Parameter,BF16 scale buffer=0
+32,33,MXM.E0.Load,Matrix buffer=0
+32,64,MXM.E0.Dequant,INT8 parameter_buffer=0
+66,98,MEM.E.Read,slice=0/1 E0/E1 activation delay3
+80,112,MXM.E0.Compute,BF16 identity projection
+103,135,MXM.E0.Backend,DirectOut BF16 W16/W17
+110,111,SXM.E.LocalTranspose,block=0 W16/W17 to W2/W3
+118,119,SXM.E.LocalTranspose,block=1 W16/W17 to W2/W3
+126,127,SXM.E.LocalTranspose,block=2 W16/W17 to W2/W3
+132,164,MEM.E.Write,slice=2/3 scratch=36 W2/W3
+134,135,SXM.E.LocalTranspose,block=3 W16/W17 to W2/W3
+170,202,MEM.E.DiagonalRead,slice=2/3 E20/E21
+184,192,SXM.E.VectorRotate,shift=0 W6/W7
+192,200,SXM.E.VectorRotate,shift=3 W6/W7
+200,208,SXM.E.VectorRotate,shift=2 W6/W7
+203,235,MEM.E.DiagonalWrite,slice=0/1 result=72 W6/W7
+208,216,SXM.E.VectorRotate,shift=1 W6/W7
+239,271,MEM.E.Read,slice=0/1 transposed rows E24/E25`;
 
 const palette = {
   "MEM.Read": "#62a982",
   "MEM.Write": "#e0ae4f",
-  "MEM.ReadWrite": "#b78c48",
+  "MEM.WriteTap": "#cf9846",
+  "MEM.DiagonalRead": "#3b997c",
+  "MEM.DiagonalWrite": "#cf9846",
   "MEM.Gather": "#559b83",
-  "MEM.Scatter": "#d0914c",
+  "SXM.LocalTranspose": "#21918e",
+  "SXM.FifoTranspose": "#3875c4",
+  "SXM.VectorRotate": "#8060bc",
   SXM: "#2e9e96",
   VXM: "#dc7855",
   "MXM.Dequant": "#45a7a2",
@@ -64,7 +68,7 @@ const state = {
   overviewDrag: null,
   family: "ALL",
   query: "",
-  fileName: "sample_trace.csv",
+  fileName: "sxm-lpu32-mem-buffered.csv",
   drawPending: false,
   drawFullPending: false,
   filterTimer: null,
@@ -181,17 +185,10 @@ function resourceOrder(resource) {
   const familyRank = { MEM: 0, MXM: 1, VXM: 2, SXM: 3 };
   const side = resource.includes(".E") ? 0 : resource.includes(".W") ? 1 : 2;
   const number = Number((resource.match(/(?:ALU|MXM)?(\d+)/) || [0, 0])[1]);
-  const operation = resource.endsWith("Read")
-    ? 0
-    : resource.endsWith("Write")
-      ? 1
-      : resource.endsWith("Dequant")
-        ? 0
-        : resource.endsWith("Load")
-          ? 1
-          : resource.endsWith("Compute")
-            ? 2
-            : 3;
+  const order = { Read: 0, DiagonalRead: 1, Gather: 2, Write: 3, WriteTap: 4,
+    DiagonalWrite: 5, Parameter: 0, Load: 1, Dequant: 2, Compute: 3, Backend: 4,
+    LocalTranspose: 0, FifoTranspose: 1, VectorRotate: 2 };
+  const operation = order[resource.split(".").at(-1)] ?? 6;
   return [familyRank[family] ?? 9, side, operation, number, resource];
 }
 
@@ -209,17 +206,16 @@ function eventColor(event) {
     const operation = event.resource.split(".").at(-1);
     return palette[`MEM.${operation}`] || palette.other;
   }
+  if (family === "SXM") return palette["SXM." + event.resource.split(".").at(-1)] || palette.SXM;
   if (family === "MXM") {
-    if (event.resource.endsWith("Dequant")) return palette["MXM.Dequant"];
+    if (event.resource.endsWith("Parameter") || event.resource.endsWith("Dequant")) return palette["MXM.Dequant"];
     if (event.resource.endsWith("Load")) return palette["MXM.Load"];
     const detail = event.detail.toLowerCase();
-    if (detail.includes("clear")
-        || detail.includes("dst=stream")) {
+    if (/\b(accout|directout)\b/.test(detail)) {
       return palette["MXM.Final"];
     }
-    if (detail.includes("final sum ready")) return palette["MXM.Ready"];
-    if (detail.includes("dst=sram")
-        || detail.includes("partial sum")
+    if (/\baccstore\b/.test(detail)) return palette["MXM.Ready"];
+    if (/\bstore\b/.test(detail)
         || event.resource.startsWith("ACC.")) {
       return palette["MXM.Partial"];
     }
@@ -911,4 +907,4 @@ window.addEventListener("resize", () => {
 
 const traceUrl = new URLSearchParams(window.location.search).get("trace");
 if (traceUrl) loadTraceUrl(traceUrl);
-else setTrace(parseCsv(SAMPLE_CSV), "sample_trace.csv");
+else setTrace(parseCsv(SAMPLE_CSV), "sxm-lpu32-mem-buffered.csv");

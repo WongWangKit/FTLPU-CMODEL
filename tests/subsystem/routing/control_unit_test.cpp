@@ -1,6 +1,7 @@
 #include "ftlpu/routing/control_unit.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 #include "ftlpu/core/bf16.hpp"
+#include <bit>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -396,8 +397,13 @@ static void ownership_and_backpressure() {
           "bounded command trace missing");
 }
 static void combine_case(bool half=false) {
-  const auto encode=[&](float x){return half?VxmDataFormat::float_to_fp16_bits(x):Bf16::from_float(x).bits();};
-  const auto decode=[&](std::uint16_t x){return half?VxmDataFormat::fp16_bits_to_float(x):Bf16::from_bits(x).to_float();};
+  const auto format = half ? rtl::Format::Fp16 : rtl::Format::Bf16;
+  const auto encode = [&](float x) {
+    return std::uint16_t(rtl::vxmath::narrow(std::bit_cast<std::uint32_t>(x), format));
+  };
+  const auto decode = [&](std::uint16_t x) {
+    return std::bit_cast<float>(rtl::vxmath::widen(x, format));
+  };
   SystemHardwareConfiguration cfg;cfg.routing.enabled=true;
   auto chip=std::make_unique<TspSliceSystem>(cfg);
   const auto put=[&](const RoutingTensorView &v,unsigned r,unsigned c,std::uint32_t bits) {

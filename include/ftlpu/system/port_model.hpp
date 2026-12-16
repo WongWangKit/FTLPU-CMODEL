@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/mem/bank_column.hpp"
+#include "ftlpu/mem/port.hpp"
 #include "ftlpu/sr/activation_quantizer.hpp"
 #include "ftlpu/core/hemisphere.hpp"
 #include "ftlpu/mxm/native_core.hpp"
@@ -29,7 +29,7 @@ public:
       quant_scale_queues_.emplace_back(config_.queue_depth);
     }
   }
-  MemBankColumn &mem(std::size_t column = 0) { return memory_.at(column); }
+  MemPort &mem(std::size_t column = 0) { return memory_.at(column); }
   MxmCore &mxm(std::size_t unit = 0) { return mxm_.at(unit); }
   VxmTile &vxm(std::size_t superlane = 0) { return tiles_.at(superlane); }
   QuantIssueQueue &quantize_iq(Hemisphere side) {
@@ -63,7 +63,7 @@ private:
   std::vector<ActivationQuantizer> quantizers_;
   std::vector<QuantIssueQueue> quant_queues_;
   std::vector<QuantScaleIssueQueue> quant_scale_queues_;
-  std::vector<MemBankColumn> memory_;
+  std::vector<MemPort> memory_;
   std::vector<MxmCore> mxm_;
   std::vector<VxmTile> tiles_;
 };

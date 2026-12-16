@@ -2,11 +2,13 @@
 #include "ftlpu/system/icu.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 #include <iostream>
+#include <memory>
+#include <source_location>
 #include <stdexcept>
 using namespace ftlpu;
-void check(bool v) {
+void check(bool v, std::source_location loc = std::source_location::current()) {
     if (!v)
-        throw std::runtime_error("FIFO transpose regression failed");
+        throw std::runtime_error("FIFO transpose regression failed at line " + std::to_string(loc.line()));
 }
 void run(bool reverse, std::size_t gap) {
     constexpr auto N = sxm_fifo::width;
@@ -17,7 +19,7 @@ void run(bool reverse, std::size_t gap) {
     const std::size_t offset = reverse ? hw::kStreamsPerDirection : 0, in = reverse ? 1 : 0,
                       out = reverse ? 0 : 1;
     const auto original =
-        SxmInstruction::Transpose({{offset}, {offset + 1}}, {{offset + 2}, {offset + 3}});
+        SxmInstruction::FifoTranspose({offset}, {offset + 2});
     const std::size_t starts[] = {0, N + gap, 2 * (N + gap)};
     std::vector<IcuRawImemWord96> image(2);
     image[0].lanes[0] = 0x17; // Enabled Macro v1 with one descriptor.
@@ -36,7 +38,7 @@ void run(bool reverse, std::size_t gap) {
     const auto interval = N + gap;
     const bool extended = interval > 256;
     write(extended, 1);
-    write(isa::encode_sxm_macro_operand(original), isa::kSxmStreamOperandBits);
+    write(isa::encode_sxm_stream_operand(original), isa::kSxmStreamOperandBits);
     if (extended) {
         write(3, 32); write(interval, 32); write(0, 32);
         write(1, 32); write(1, 32); write(0, 32);
@@ -45,11 +47,36 @@ void run(bool reverse, std::size_t gap) {
         write(1, 2); write(0, 2); // Inner loop, no induction.
         write(2, 11); write(interval - 1, 8); write(0, 10);
     }
-    InstructionControlUnit::SxmTransposeIcu queue;
-    queue.load_raw_macro(IcuMacroQueueKind::SxmTranspose, image);
-    for (unsigned i = 0; !queue.raw_macro_ready(); ++i) {
-        check(i < 64);
-        queue.prefetch_raw_macro();
+    auto icu = std::make_unique<InstructionControlUnit>();
+    auto& queue = icu->sxm_transpose_iq(Hemisphere::East);
+    using Decoder = IcuMacroV1Decoder<SxmInstruction, 96>;
+    auto rejects_macro = [&](IcuMacroQueueKind kind) {
+        try { Decoder decoder(kind, image); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(rejects_macro(IcuMacroQueueKind::SxmPermute));
+    check(rejects_macro(IcuMacroQueueKind::SxmTranspose) == !hw::config::kSxmUseFifo);
+    if constexpr (hw::config::kSxmUseFifo) {
+        if (reverse) {
+            queue.load_raw_macro(IcuMacroQueueKind::SxmTranspose, image);
+            check(!icu->raw_macro_frontends_ready());
+            check(icu->prime_raw_macro_frontends() > 0 && queue.raw_macro_ready());
+        } else {
+            queue.push_instruction(original);
+            queue.push_repeat({2, interval, 0});
+        }
+    } else {
+        bool refused = false;
+        try { queue.push_instruction(original); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused);
+    }
+    const auto stats = icu->macro_queue_frontend_statistics();
+    if (reverse && hw::config::kSxmUseFifo) {
+        check(stats.size() == 1 && stats[0].kind == IcuMacroQueueKind::SxmTranspose);
+        check(stats[0].queue_index == hemisphere_index(Hemisphere::East));
+    } else {
+        check(stats.empty());
     }
     auto value = [](std::size_t tile, std::size_t r, std::size_t c) {
         return static_cast<unsigned>((tile * 1723 + r * 43 + c * 7) & 65535);
@@ -79,7 +106,12 @@ void run(bool reverse, std::size_t gap) {
     std::size_t checked = 0;
     for (std::size_t t = 0; t <= starts[2] + sxm_fifo::execution_cycles; t++) {
         fabric.begin_cycle();
-        if (auto issued = queue.tick()) {
+        std::optional<SxmInstruction> issued;
+        if constexpr (hw::config::kSxmUseFifo)
+            issued = queue.tick();
+        else if (t == starts[0] || t == starts[1] || t == starts[2])
+            issued = isa::decode_sxm_packet(isa::encode_sxm_packet(original));
+        if (issued) {
             check(t == starts[0] || t == starts[1] || t == starts[2]);
             check(slice.can_issue(*issued));
             slice.issue(*issued);
@@ -157,31 +189,26 @@ int main() try {
     }
 
     for (bool reverse : {false, true})
-        for (std::size_t gap : {0u, 7u})
+        for (std::size_t gap : {0u, 1u, 7u, 13u})
             run(reverse, gap);
     SxmSlice slice(SxmStreamPortMap::SameDirection(0, 1), SxmTransposeArchitecture::Fifo);
-    auto command = SxmInstruction::Transpose({{0}, {1}}, {{2}, {3}});
+    auto command = SxmInstruction::FifoTranspose({0}, {2});
     SxmSlice configured(SxmStreamPortMap::SameDirection(0, 1));
     check(configured.transpose_architecture() == kDefaultSxmArchitecture);
     check(configured.can_issue(command) == hw::config::kSxmUseFifo);
-    check(sxm_architecture_from_name(nullptr) == kDefaultSxmArchitecture);
-    check(sxm_architecture_from_name("fifo") == SxmTransposeArchitecture::Fifo);
-    auto local = command;
-    local.input_row = 0;
-    const auto last_stream = hw::kStreamsPerDirection - 1;
-    for (const auto &retired :
-         {local, SxmInstruction::Distribute({0}, {2}, {}),
-          SxmInstruction::ShiftSelect({{0}}, {{2}}, SxmShiftSource::NorthShifted),
-          SxmInstruction::Permute({{0}}, {{2}}, {}),
-          SxmInstruction::Transpose({{last_stream}, {last_stream + 1}}, {{2}, {3}})}) {
-        check(!slice.can_issue(retired));
-        bool refused = false;
-        try {
-            slice.issue(retired);
-        } catch (const std::invalid_argument &) {
-            refused = true;
-        }
-        check(refused && slice.idle());
+    SxmSlice mem(SxmStreamPortMap::SameDirection(0, 1), SxmTransposeArchitecture::MemBuffered);
+    check(!mem.can_issue(command));
+    bool rejected = false;
+    try { mem.issue(command); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && mem.idle());
+    auto malformed = command;
+    malformed.src_streams[1].stream = 7;
+    rejected = false;
+    try { slice.issue(malformed); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && slice.idle());
+    for (int sl = 0; sl < sxm_fifo::superlanes; ++sl) {
+        check(sxm_fifo::input_delay(sl) == sl * (sxm_fifo::lanes - 1));
+        check(sxm_fifo::output_delay(sl) == sxm_fifo::input_delay(sxm_fifo::superlanes - 1 - sl));
     }
     slice.issue(SxmInstruction::LocalTranspose({0}, {4}));
     check(!slice.can_issue(command));

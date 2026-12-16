@@ -17,15 +17,14 @@ public:
         Ddr4Config ddr4_config = {},
         std::size_t dma_fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
         SystemHardwareConfiguration hardware = {},
-        ProgramLoadConfig program_load = {},
-        SxmTransposeArchitecture sxm_architecture = kDefaultSxmArchitecture)
+        ProgramLoadConfig program_load = {})
         : ddr4_(ddr4_config)
         , dmas_ {
             C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
                 hardware.c2c_streams_per_direction),
             C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
                 hardware.c2c_streams_per_direction,hw::kC2cStreamsPerDirection)}
-        , chip_(hardware, sxm_architecture)
+        , chip_(hardware)
         , program_loader_(ddr4_, chip_.icu(), dma_fifo_depth_vectors, program_load)
     {
         program_loader_.set_drain_checker([this]{return chip_.can_load_program();});
@@ -35,11 +34,6 @@ public:
             chip_.attach_c2c_dma(hemisphere, dmas_[index]);
         }
     }
-
-    C2cDmaSystem(Ddr4Config ddr4_config, std::size_t dma_fifo_depth_vectors,
-        SystemHardwareConfiguration hardware, SxmTransposeArchitecture sxm_architecture)
-        : C2cDmaSystem(ddr4_config, dma_fifo_depth_vectors, hardware,
-              ProgramLoadConfig{}, sxm_architecture) {}
 
     TspSliceSystem& chip() noexcept { return chip_; }
     const TspSliceSystem& chip() const noexcept { return chip_; }

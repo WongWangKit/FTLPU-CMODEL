@@ -1,19 +1,31 @@
-# ICU Repeat2D Instruction
+# ICU Repeat2D scheduling
 
-`Repeat2D` is a queue-local, blocking two-dimensional iterator for one
-functional instruction. The immediately preceding instruction has already
-issued as coordinate `(0, 0)`. Remaining points issue in outer-major,
-inner-minor order.
+`Repeat2D` uses the previous functional instruction as `(0, 0)`.
+The inner index i varies first. Both counts include the base point.
 
 ```text
 cycle(o, i) = base_cycle + o * outer_interval + i * inner_interval
 delta(o, i) = o * outer_stride + i * inner_stride
 ```
 
-Both counts include the base point. Only the local queue is blocked while the
-descriptor is active.
+## Whole-chip scheduling
 
-## 96-bit Encoding
+The [queue builder](../include/ftlpu/icu/distributed_queue.hpp) calls `append_native_copies`
+to emit native words and timing NOPs before loading MEM, SXM T/P and VXM control
+queues. Each word and NOP occupies local i-MEM. Issue times must increase strictly.
+Counts and intervals must be positive. Raw images for those queues reject
+`Repeat` and `Repeat2D` descriptors.
+
+`MemAddress` adds delta to the base row within one MEM bank. Every row must fit.
+SXM and VXM controls use `None` with zero strides on active dimensions.
+Use [MEM multidimensional scheduling](icu_mem_stream_nd.md) for compressed MEM programs,
+[NMX2 descriptors](fu_instruction_frontends.zh-CN.md) for MXM and the
+[resident controller](native_vxm_system.zh-CN.md) for VXM arithmetic.
+
+## Generic control word codec
+
+The [standalone codec](../include/ftlpu/core/instruction_codec.hpp) uses the
+following 96-bit layout. Its field limits apply to explicit control word encoding.
 
 | Bits | Field |
 | --- | --- |
@@ -31,8 +43,3 @@ descriptor is active.
 Counts are `1..1023`, intervals are `1..65535`, and strides are
 `-32768..32767`. The outer interval must be greater than the final issue
 offset of one inner wave.
-
-Typed targets are `None`, `MemAddress`, and `MxmWeightColumn`. MEM induction
-updates the selected bank's local row address; MXM induction is valid only for
-an `IW` weight column. Execution retains the previously decoded functional
-instruction and does not reread i-MEM.

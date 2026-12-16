@@ -1,20 +1,18 @@
-# SXM TILE_PROGRAM
+# SXM host scheduling
 
-`SXM_TILE_PROGRAM` combines one complete native SXM configuration with a
-one-to-three-dimensional absolute-cycle iteration space. The configuration
-retains the opcode, source and destination stream lists, row/tile selectors,
-and the full 32-lane permutation map.
+`enqueue_sxm_transpose_tile_program` accepts `LocalTranspose` on either target or `FifoTranspose` on a `fifo` target, and
+`enqueue_sxm_permute_tile_program` accepts one `VectorRotate`.
+The [host scheduler](../include/ftlpu/icu/distributed_queue.hpp) expands
+each schedule into 96-bit native instructions and intervening NOPs on the
+corresponding T or P queue.
 
-```text
-cycle = start_cycle + sum(i[d] * cycle_stride[d])
-```
+A schedule has one or two dimensions. Issue cycles follow
+`start_cycle + i * cycle_strides[0] + j * cycle_strides[1]` with j zero
+for a one-dimensional schedule. Source, destination, width and shift stay
+fixed. Operand strides must be zero. Use separate instructions to change shift.
+Each queue appends instructions in program order.
 
-Transpose and permute remain independent per-hemisphere ICU queues. A tile
-program never serializes the two ports or changes their overlap. Typical
-lowering uses one transpose program for a long token/block repeat and four
-permute programs for the four recurring tile-row maps.
-
-The current form does not induce fields inside the SXM instruction. Irregular
-maps are represented by separate tile programs and may interleave through the
-queue's next-issue calendar.
-
+The [queue test](../tests/unit/icu/sxm_tile_program_test.cpp) issues a rotation
+at cycles 4, 6, 8, 15, 17 and 19 using counts 3 and 2 and strides 2 and 11.
+Space `LocalTranspose` issues by at least L cycles and `FifoTranspose` issues by at least S×L cycles. Drain the current path before switching between whole-matrix FIFO and local T/P operations. See the
+[SXM timing contract](sxm_scheduling_contract.md).

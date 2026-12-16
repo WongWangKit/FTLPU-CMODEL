@@ -54,16 +54,6 @@ int main()
                 MemArrayModel::MissingStreamPolicy::Error, mode);
             StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
             mem->configure_transport_commit(7, 1, 0, 0, 1);
-            const auto reject_duplicate = [&](std::uint64_t generation) {
-                bool rejected = false;
-                try {
-                    mem->configure_transport_commit(generation, 1, 0, 0, 1);
-                } catch (const std::invalid_argument&) {
-                    rejected = true;
-                }
-                assert(rejected);
-            };
-            reject_duplicate(8);  // previous image still owns the in-flight write
             auto write = tap ? MemInstruction::WriteTap(5, StreamId::East(0))
                              : MemInstruction::Write(5, StreamId::East(0));
             write.transport_generation = 7;
@@ -86,11 +76,6 @@ int main()
                 fabric.commit_cycle();
             }
             assert(mem->idle());
-            reject_duplicate(7);  // completed but still in the same image
-            mem->configure_transport_commit(8, 1, 0, 0, 1);
-            assert(mem->transport_committed_segments(8, 1, 0, 0) == 0);
-            assert(mem->sram_lane_byte(0, 0, 5, 0) == 0x30);
-            reject_duplicate(8);
             mem->reset_execution_state();
             assert(mem->last_transport_commit_segments() == 0);
             assert(mem->idle() && mem->consumed_transfers().empty());

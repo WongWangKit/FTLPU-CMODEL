@@ -14,17 +14,24 @@ enum class MxmStream : std::uint32_t {
   Dequant,
   Backend
 };
+// South-edge launch offsets from Compute for a square array. The backend
+// launches two cycles before the returning partial sum is available.
+inline constexpr unsigned mxm_backend_offset =
+    hw::kTileRows * (rtl::Config::compute_hop + rtl::Config::result_hop)
+    + rtl::Config::dot_stages - 2;
+inline constexpr unsigned mxm_first_result_offset = mxm_backend_offset + rtl::Config::backend_latency;
+
 struct MxmCommandRun {
   MxmStream stream{};
   std::uint32_t start{1}, count{1}, interval{1}, word{};
   std::int32_t address_step{};
   bool per_token{}, task_weight_buffer{};
 };
-inline constexpr std::uint32_t kMxmProgramMaxRuns = 4096;
 struct MxmProgram {
   std::uint32_t unit{}, result_stream{48}; // W16; packed E/W byte stream
-  std::uint32_t weight_q_stream{};
-  std::array<std::uint32_t, 5> parameter_streams{1, 2, 3, 4, 5};
+  // NMX2 carries these six IDs explicitly. New programs inherit the compiled wiring.
+  std::uint32_t weight_q_stream = hw::config::kMxmQuantizedWeightStream;
+  std::array<std::uint32_t, 5> parameter_streams = hw::config::kMxmParameterStreams<std::uint32_t>;
   std::vector<MxmCommandRun> runs;
 };
 inline rtl::Config mxm_program_config(const MxmProgram &p) {
@@ -71,6 +78,7 @@ inline std::uint32_t mxm_run_word(const MxmCommandRun &r, std::uint32_t i,
   case MxmStream::Parameter: {
     const auto cmd = rtl::ParamLoadInstruction::decode(word);
     if (unsigned(cmd.zero_mode) > 1 ||
+        (cmd.zero_mode == rtl::WeightZeroMode::Int8 && !c.weight_zero_point_enable) ||
         (cmd.scale_mode == rtl::WeightScaleMode::NvFp4 &&
          cmd.zero_mode != rtl::WeightZeroMode::Implicit))
       throw std::invalid_argument("unsupported MXM parameter mode");
@@ -88,7 +96,7 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
                                  bool buffer = false) {
   const auto c = mxm_program_config(p);
   if (p.unit >= hw::kMxmCount || p.result_stream >= 64 ||
-      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > kMxmProgramMaxRuns ||
+      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > 4096 ||
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
   // Reject two commands on the same queue/edge at installation, not after
@@ -277,7 +285,7 @@ private:
   bool buffer_{}, ready_{}, active_{};
 };
 // ProgramLoader payload, little-endian 32-bit words. These are scheduling
-// records around native command words, not the retired three-queue ISA.
+// records around native command words.
 struct MxmProgramImage {
   MxmProgram program;
   std::uint32_t rows{1};
@@ -319,7 +327,8 @@ decode_mxm_program_image(const std::vector<std::uint32_t> &w) {
   for (auto &s : p.parameter_streams)
     s = get();
   const auto count = get();
-  if (count > kMxmProgramMaxRuns) throw std::invalid_argument("native MXM program capacity");
+  if (count > 4096)
+    throw std::invalid_argument("native MXM program capacity");
   for (std::uint32_t i = 0; i < count; ++i) {
     p.runs.push_back(read_mxm_macro(w, at));
   }

@@ -1,15 +1,27 @@
-# 整机与 MoE 的新版 MXM 接口
+# 整机与 MoE 的 MXM 接口
 
-`TspSliceSystem` 现在使用 `rtl::MxmCore`。整机不再执行旧的单拍 MXM、
-`IWDirect16`、IS 或计算/累加混合指令。MEM 的 group、bank、slice 组织及本地 SXM
-实现保持原样；MEM 增加逐指令的 `delay3`，用于对齐新版 MXM。
+`TspSliceSystem` 和 `ftlpu::CModel` 共用 `rtl::MxmCore`。MEM 的 `delay3` 用于对齐相邻 Superlane 的输入。
 
 `ftlpu::CModel` 仍是独立 RTL 模块的端口模型；整机包含 ICU、MEM、SR、SXM、VXM、
 DMA 和 MoE 控制器，入口是 `ftlpu/system/tsp_slice_system.hpp`。
 
-## 原始 BF16 权重
+## 权重入口和原位累加
 
-Dequant 的 native 值 `110` 选择 BF16 直装，`111` 非法。配对的 Load 决定 weight buffer 和 Matrix/Column 长度。每行在 L1 原子接收 E6 低字节和 E7 高字节，原始 16 bit 在 L3 被首列写口采样。此模式不需要 ParamLoad。原量化路径保留既有写入延迟，同时请求同一写口会置 fault 并抑制两个写入。排程在切换格式前应排空旧流水。
+从本行采样权重字节的 L1 起算，首列 Supercell 的写入沿由 `mxm` 中的配置决定。
+
+| 权重格式 | 配置字段 | 入口采样 | 首列写入 |
+|---|---|---|---|
+| INT8、FP4 E2M1、FP8 E4M3FN | `dequant_stages = 5` | L1 | L5 |
+| 原始 BF16 | `bf16_direct_stages = 3` | L1 | L3 |
+
+两条路径相差 2 拍。上表的拍数包含采样和写入两端，独立于相邻 Superlane 的 3 拍间隔。
+
+每个结果组的 FP32 累加器有两个单端口 Bank。地址 `a` 对应 `bank = a % 2`、`row = a / 2`（整数除法）。
+以 Backend launch 为 L，`AccStore` 在 L+1 读旧值、L+3 接收部分和、L+6 写回原 Bank 原行。
+连续地址交替用两个 Bank，读到写回相隔 5 拍。同一拍读写同一个 Bank 触发 fault。`AccOut` 输出求和结果，不改写 SRAM。
+
+
+Dequant 的 `110` 选择 BF16 直装，`111` 非法。配对的 Load 决定权重 Buffer 和 Matrix/Column 长度。每行同时读取 E6 低字节和 E7 高字节，保留原始 16 bit，无需 ParamLoad。量化与直装同时到达同一写口时会置 fault 并抑制两次写入。
 
 端口回归 `unit.mxm.bf16_direct` 覆盖两个 buffer、32 拍 Matrix、1 拍 Column、缺失单 lane 的半字、保留编码和混合格式写冲突。将 VModel 的 `lpu_mxm_bf16_direct_tb` 输出与 `mxm_bf16_direct_test` 输出分别保存为文本，再执行 `python scripts/compare_mxm_bf16_direct.py rtl.trace cmodel.trace`，以消费首拍为原点，逐项对照 528 条写入观测。
 
@@ -56,11 +68,11 @@ system.icu().launch_mxm_program(0);
 ## 数据与时序
 
 activation 占相邻两条 byte stream，低字节在前，6 bit 流号包含 E/W 方向。
-流号不能落在同方向最后一条 SR。默认权重量化值用流 0，参数用流 1..5，
-通过 `weight_q_stream/parameter_streams` 配置；参数和权重从现有 MXM weight 边界取数。
+流号不能落在同方向最后一条 SR。默认量化权重用 E0，参数用 E1～E5，BF16 直装用 E6/E7。
+`mxm.weight_ingress` 定义[编译期入口映射](hardware_configuration.zh-CN.md#权重入口)。
+新建 `MxmProgram` 继承这些值。NMX2 内的 `weight_q_stream` 和 `parameter_streams` 仍按程序显式指定。
 BF16 scale=1 的两字节是 `0x80, 0x3f`。Matrix Load 在每个 SL 本地连续接收
-`SL 数 × lane 数` 拍权重，Dequant 必须逐拍配套。权重移入链的排列与旧 Direct16 不同，
-编译器必须按新版顺序准备权重；测试中的单位矩阵覆盖了该排列。
+`SL 数 × lane 数` 拍权重，Dequant 必须逐拍配套。第 `j` 拍对应第 `N-1-j` 列。
 
 结果默认写 W16 起的连续 stream：BF16 用两条、FP32 用四条，低字节在前。
 MXM 的第 c 个结果列映射到第 c 个 SL，每个 lane 保存一个输出元素。
@@ -82,8 +94,8 @@ MXM 输出写回通常使用 1 拍 MEM 指令，因为输出相邻 SL 相差 1 �
 
 ## MoE 任务与程序加载
 
-`ExpertMacroTemplateDescriptor::mxm_programs` 保存新版 MXM 程序。
-MEM/VXM/SXM 仍放在 `queues` 中，旧 MXM queue kind 1/2/3 会被拒绝。
+`ExpertMacroTemplateDescriptor::mxm_programs` 保存原生 MXM 程序。
+MEM/SXM 放在 `queues` 中，VXM 使用 `vxm_program`。保留的 queue kind 1/2/3 会被拒绝。
 每次 expert 任务在输入 Gather、权重搬运完成后绑定模板，统一启动各条流。
 run 的 `per_token=true` 表示次数为 `count × valid_rows`；
 `task_weight_buffer=true` 将 Compute/Load 的 buffer 绑定到该任务选中的权重缓冲区。
@@ -92,14 +104,12 @@ run 的 `per_token=true` 表示次数为 `count × valid_rows`；
 MEM 的输入/输出基址、token 数仍由现有任务绑定器更新。任务完成需要同时满足：
 指令流结束、MXM/MEM/SXM/SR 等流水排空、所有有效 token 的输出提交 SRAM。
 测试重用同一模板执行 1、3、32 个 token 的任务，验证了地址绑定与提交计数。
-原来的四拍 Gate 权重绑定及 `gate_hit_cycle_advance` 属于旧格式，会明确拒绝；
-新模板必须显式安排新版 Matrix Load/Dequant。
+专家模板须显式安排 Matrix Load 和每拍对应的 Dequant。
 
-含新版 MXM 的 expert 使用 `RCU6`，内含 `NMX2`。VXM 专用模板可使用 `RCU5`。
+含 MXM 的 expert 使用 `RCU6`，内含 `NMX2`。VXM 专用模板可使用 `RCU5`。
 独立整机程序通过 `encode_mxm_program_image` 产生 `NMX2`，使用
-`ProgramStorage::NativeMxm`、`IcuQueueMode::Macro` 经 DDR/DMA ProgramLoader 加载。
+`ProgramStorage::NativeMxm`、`IcuMacroQueueKind::Mxm`、`IcuQueueMode::Macro` 经 DDR/DMA ProgramLoader 加载。
 镜像中的 unit 必须与 `ProgramImage::queue_index` 一致，字宽为 4 byte。
-旧 MXM iMEM 镜像会被拒绝。旧 kernel 的性能数字不适用于新接口。
 
 ## 验证
 
@@ -110,5 +120,4 @@ ctest --test-dir out/native --output-on-failure
 ```
 
 默认回归包含 MEM 1/3 拍切换、原生 MXM 数值/时序、MEM→MXM→MEM、MoE 模板复用、
-MXM→SXM 转置、routing、量化边界和 DMA 程序加载。旧 MXM 执行测试和旧 kernel 已退出
-构建；旧 ISA 编解码资料仅供识别历史文件，不提供旧执行通路。
+MXM→SXM 转置、routing、量化边界和 DMA 程序加载。`unit.mxm.native_datapath` 逐拍检查四种权重格式、双 Bank 原位累加和单端口冲突。

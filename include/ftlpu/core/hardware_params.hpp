@@ -70,14 +70,6 @@ constexpr std::size_t kC2cSxmBoundaryStreamRegisterColumn =
 constexpr std::size_t kMxmBoundaryStreamRegisterColumn =
     kSystemStreamRegisterColumns - 1;
 
-// Compatibility names used by the existing code.  New code should use the
-// MEM-specific names above instead of assuming that the whole chip has only
-// a fixed number of SR columns.
-constexpr std::size_t kSliceColumns = kMemSliceColumns;
-constexpr std::size_t kSlicesPerGroup = kMemSlicesPerGroup;
-constexpr std::size_t kSliceGroups = kMemGroups;
-constexpr std::size_t kStreamRegisterColumns = kSystemStreamRegisterColumns;
-
 // Figure-4 eastward path count supplied by the architecture study.  The MEM
 // region uses a mapped subset of these physical columns; it does not own them.
 constexpr std::size_t kEastPathStreamRegisterColumns = 21;
@@ -91,49 +83,16 @@ constexpr std::size_t kMxmColumns = kPhysicalVectorBytes;
 constexpr std::size_t kMxmSupercellRows = kLanesPerTile;
 constexpr std::size_t kMxmSupercellColumns = kLanesPerTile;
 constexpr std::size_t kMxmSupercellsPerPlane = kTileRows;
-constexpr std::size_t kMxmWeightBytesPerValue = 2;
-constexpr std::size_t kMxmLoadStreamsPerCycle = kMxmSupercellColumns * kMxmWeightBytesPerValue;
-constexpr std::size_t kMxmColumnLoadStreamsPerCycle = kMxmWeightBytesPerValue;
-constexpr std::size_t kMxmInt8WeightStreamsPerCycle =
-    kMxmSupercellColumns;
-constexpr std::size_t kMxmInt8LoadStreamsPerCycle =
-    kMxmInt8WeightStreamsPerCycle;
-constexpr std::size_t kMxmInt8ColumnLoadStreamsPerCycle = 1;
-constexpr std::size_t kMxmLoadStreamStride = kMxmLoadStreamsPerCycle;
-constexpr std::size_t kMxmInt8LoadStreamStride =
-    kMxmInt8LoadStreamsPerCycle;
-constexpr std::size_t kMxmActivationStreamsPerVector = 2;
-constexpr std::size_t kMxmLoadBytesPerCycle = kLanesPerTile * kMxmLoadStreamsPerCycle * kStreamRegisterBytes;
 // One partial-sum block contains a complete physical MXM output tile in FP32.
 constexpr std::size_t kMxmAccumulatorBlockCount =
     config::kMxmAccumulatorContexts;
 constexpr std::size_t kMxmAccumulatorRows =
     kMxmAccumulatorBlockCount * kMxmRows;
-constexpr std::size_t kMxmAccumulatorAddressBits =
-    std::bit_width(kMxmAccumulatorRows - 1) < 13
-    ? 13 : std::bit_width(kMxmAccumulatorRows - 1);
-constexpr std::size_t kMxmColumnBits =
-    std::bit_width(kMxmSupercellsPerPlane - 1) < 2
-    ? 2 : std::bit_width(kMxmSupercellsPerPlane - 1);
-constexpr std::size_t kMxmAccumulatorStrideBits = kMxmAccumulatorAddressBits + 1;
 constexpr std::size_t kMxmAccumulatorBytes =
     kMxmAccumulatorRows * kMxmColumns * sizeof(float);
 
-constexpr std::size_t kMxmIsColumns = config::kMxmIsColumns;
-constexpr bool kMxmSupportsWsVector = config::kMxmSupportsWsVector;
-constexpr bool kMxmSupportsWsBlock = config::kMxmSupportsWsBlock;
-constexpr bool kMxmSupportsIsVector = config::kMxmSupportsIsVector;
-constexpr bool kMxmSupportsIsBlock = config::kMxmSupportsIsBlock;
-static_assert(kMxmIsColumns > 0 && kMxmIsColumns <= kMxmSupercellsPerPlane);
-static_assert(kMxmIsColumns > 0 && kTileRows % kMxmIsColumns == 0,
-    "IS supercell column count must divide the supercell row count");
-static_assert(!kMxmSupportsIsBlock || kMxmIsColumns * kLanesPerTile <= kEastStreams,
-    "IS-block column inputs exceed the available SR streams");
-static_assert(!kMxmSupportsIsVector || kMxmIsColumns <= kEastStreams);
-
 constexpr std::size_t kVxmAluCount = config::kVxmColumns;
 constexpr std::size_t kVxmColumnsPerDirection = kVxmAluCount / 2;
-constexpr std::size_t kSxmConcurrentStreamOps = 2 * kLanesPerTile;
 
 // Distributed ICU geometry. Every functional queue owns local instruction
 // memory and a finite prefetch IQ; instruction fetch never consumes MEM/SR
@@ -158,9 +117,6 @@ constexpr std::size_t kIcuVxmImemDepth = config::kIcuVxmImemDepth;
 // Existing whole-layer schedules are emitted as one flat program image. The
 // default profile exposes a 16-entry IQ and one fetch per cycle.
 constexpr std::size_t kIcuMemImemDepth = config::kIcuMemImemDepth;
-// A Qwen2.5-1.5B seq128 decoder layer needs just over 32K compressed
-// compute commands in each MXM queue. The default reserves the next power of
-// two so one complete layer remains resident without runtime i-MEM paging.
 constexpr std::size_t kIcuMxmImemDepth = config::kIcuMxmImemDepth;
 constexpr std::size_t kIcuSxmImemDepth = config::kIcuSxmImemDepth;
 constexpr std::size_t kIcuC2cImemDepth = config::kIcuC2cImemDepth;
@@ -183,19 +139,11 @@ constexpr std::size_t kIcuC2cMacroContextDepth = config::kIcuC2cMacroContextDept
 // bitstream remains packed in i-MEM; contexts are the independently
 // addressable expansion state.
 constexpr std::size_t kIcuMemMacroContextBits = config::kIcuMemMacroContextBits;
-constexpr std::size_t kIcuMxmMacroContextBits = config::kIcuMxmMacroContextBits;
 
 // Retained in the existing ABI encoding-version field. The 32-lane ISA keeps
 // version 1; wide packets/FU fields require version 2 on both sides.
-// Version 3 also sizes MXM raw templates for tiles wider than eight lanes.
 constexpr std::size_t kIcuIsaLayoutVersion =
-    kLanesPerTile > 8 ? 3 :
-    kPhysicalVectorBytes > 32 || kMxmAccumulatorAddressBits > 13 || kMxmColumnBits > 2 ? 2 : 1;
-constexpr std::size_t kSxmLaneIndexBits =
-    std::bit_width(kPhysicalVectorBytes - 1) < 5
-    ? 5 : std::bit_width(kPhysicalVectorBytes - 1);
-constexpr std::size_t kSxmTileSelectorBits =
-    std::bit_width(kTileRows) < 3 ? 3 : std::bit_width(kTileRows);
+    kPhysicalVectorBytes > 32 ? 2 : 1;
 constexpr std::size_t kSxmGroupStrideBits =
     std::bit_width(kTileRows - 1) < 2 ? 2 : std::bit_width(kTileRows - 1);
 constexpr std::size_t kMxmsPerHemisphere = config::kMxmsPerHemisphere;
@@ -211,8 +159,6 @@ constexpr std::size_t kSramRowBytes = kPhysicalVectorBytes;
 constexpr std::size_t kSramDepthRows = config::kMemRowsPerBank;
 constexpr std::size_t kMemSliceDepthRows =
     kSramDepthRows * kMemBanksPerSlice;
-// Compatibility alias for code that historically called a vector row a word.
-constexpr std::size_t kSramDepthWords = kSramDepthRows;
 constexpr std::size_t kSramBlockBytes = kSramRowBytes * kSramDepthRows;
 constexpr std::size_t kMemSliceBytes =
     kSramBlocksPerSlice * kSramBlockBytes;
@@ -244,17 +190,13 @@ static_assert(kModeledSramBlocks
 static_assert(kEastStreams + kWestStreams == kStreams);
 static_assert(kMxmRows == kMxmSupercellRows * kMxmSupercellsPerPlane);
 static_assert(kMxmColumns == kMxmSupercellColumns * kMxmSupercellsPerPlane);
-static_assert(kMxmInt8ColumnLoadStreamsPerCycle == 1);
 static_assert(kVxmAluCount == 16,
     "The develop VXM uses two mirrored eight-stage chains");
-static_assert(kMxmLoadStreamsPerCycle <= kStreamsPerDirection);
-static_assert(kMxmInt8LoadStreamsPerCycle <= kStreamsPerDirection);
 static_assert(kMxmAccumulatorBlockCount > 0);
 static_assert(kMxmAccumulatorBlockCount <= 256,
     "the current MXM supports at most 256 accumulator blocks");
 static_assert(kMxmAccumulatorRows
     == kMxmAccumulatorBlockCount * kMxmRows);
-static_assert(kSxmConcurrentStreamOps <= kStreamsPerDirection);
 static_assert(kIcuVxmImemDepth >= kIcuVxmIqDepth);
 static_assert(kIcuMemImemDepth >= kIcuMemIqDepth);
 static_assert(kIcuMxmImemDepth >= kIcuMxmIqDepth);

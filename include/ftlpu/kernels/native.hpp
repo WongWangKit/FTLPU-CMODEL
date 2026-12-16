@@ -1,5 +1,4 @@
 #pragma once
-#include "ftlpu/vxm/default_lut.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
 #include <cmath>
 #include <memory>
@@ -20,7 +19,7 @@ public:
   };
   explicit Native(TspSliceSystem &system) : system_(system) {
     require_idle();
-    initialize_native_vxm_lut_defaults(system_);
+    initialize_luts();
   }
   std::uint64_t cycles() const { return system_.cycle(); }
   static std::uint32_t bits(float x) { return std::bit_cast<std::uint32_t>(x); }
@@ -94,10 +93,10 @@ public:
               (mirror ? 16 : 0) + (rhs ? 2 : 0) + (slice % 2);
           for (unsigned beat = 0; beat < 2; ++beat)
             for (unsigned sl = 0; sl < hw::kTileRows; ++sl)
-              for (unsigned l = 0; l < 8; ++l)
+              for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
                 mem.set_sram_lane_byte(
                     slice, sl, 2 * n + beat, l,
-                    bits((rhs ? f.rhs : f.lhs)[sl * 8 + l]) >>
+                    bits((rhs ? f.rhs : f.lhs)[sl * hw::kLanesPerTile + l]) >>
                         (16 * beat + 8 * (slice % 2)));
           const unsigned distance =
               mem.ports().output_column(slice, StreamDirection::West) -
@@ -116,15 +115,14 @@ public:
         if (!phase.last || !phase.output)
           continue;
         const unsigned length = 2u << f.command.resident.config.global.chain;
-        unsigned latency = 2 * length + 1;
+        // One registered transfer per chain stage plus the SR output edge.
+        unsigned latency = length + 1;
         for (unsigned q = 0; q < length; ++q) {
           const auto op =
               rtl::VxmLocal::decode(q, f.command.resident.config.global.chain,
                                     f.command.resident.config.words[q])
                   .operation;
-          latency += op == rtl::VxmOperation::Multiply ? 1
-                     : unsigned(op) > 5                ? 7
-                                                       : 0;
+          latency += rtl::vxm_operation_cycles(op);
         }
         const unsigned output = length - 2;
         for (unsigned b = 0; b < 2; ++b) {
@@ -146,7 +144,7 @@ public:
       drain(count * slot + 100);
       for (unsigned n = 0; n < count; ++n)
         for (unsigned sl = 0; sl < hw::kTileRows; ++sl)
-          for (unsigned l = 0; l < 8; ++l) {
+          for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
             const auto &c = frames[base + n].command;
             if (c.phase ? (!c.phase->last || !c.phase->output)
                         : !c.resident.output)
@@ -157,7 +155,7 @@ public:
                 value |= std::uint32_t(
                              mem.sram_lane_byte(8 + b, sl, 2 * n + beat, l))
                          << (16 * beat + 8 * b);
-            results[base + n][sl * 8 + l] = std::bit_cast<float>(value);
+            results[base + n][sl * hw::kLanesPerTile + l] = std::bit_cast<float>(value);
           }
     }
     return results;
@@ -175,7 +173,7 @@ public:
           "native projection scratch exceeds SRAM capacity");
     std::vector<float> y(std::size_t(rows) * columns);
     constexpr unsigned parameter = 32, load = 36, compute = load + width + 16,
-                       result = compute + 4 * hw::kTileRows + 13;
+                       result = compute + mxm_first_result_offset;
     constexpr unsigned distance =
         hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
     for (unsigned m = 0; m < rows; m += width)
@@ -188,8 +186,8 @@ public:
           const bool last = kb + width >= k;
           const auto sb = rtl::vxmath::narrow(bits(scale), rtl::Format::Bf16);
           for (unsigned sl = 0; sl < hw::kTileRows; ++sl)
-            for (unsigned l = 0; l < 8; ++l) {
-              const unsigned row = sl * 8 + l;
+            for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+              const unsigned row = sl * hw::kLanesPerTile + l;
               mem.set_sram_lane_byte(9, sl, 0, l, sb);
               mem.set_sram_lane_byte(10, sl, 0, l, sb >> 8);
               for (unsigned j = 0; j < width; ++j) {
@@ -216,16 +214,16 @@ public:
             icu.enqueue_mem_macro(q,{first,count,1,1,1,1,0,IcuInductionTarget::MemAddress},
                 MemInstruction::Read(row,StreamId::East(stream)).with_delay3());
           };
-          read(9, 0, 1, parameter + 1, 1);
-          read(10, 0, 2, parameter + 1, 1);
-          read(8, 0, 0, load + 1, width);
+          MxmProgram p;
+          read(9, 0, p.parameter_streams[0], parameter + 1, 1);
+          read(10, 0, p.parameter_streams[1], parameter + 1, 1);
+          read(8, 0, p.weight_q_stream, load + 1, width);
           read(0, 100, 8, compute + 1, batch);
           read(1, 100, 9, compute + 1, batch);
           auto op = kb == 0 ? (last ? rtl::BackendOperation::DirectOut
                                     : rtl::BackendOperation::Store)
                     : last  ? rtl::BackendOperation::AccOut
                             : rtl::BackendOperation::AccStore;
-          MxmProgram p;
           p.runs = {
               {MxmStream::Parameter, parameter, 1, 1,
                rtl::ParamLoadInstruction{}.encode()},
@@ -234,7 +232,7 @@ public:
                rtl::DequantInstruction{}.encode()},
               {MxmStream::Compute, compute, batch, 1,
                rtl::ComputeInstruction{8, false}.encode()},
-              {MxmStream::Backend, compute + 4 * hw::kTileRows + 7, batch, 1,
+              {MxmStream::Backend, compute + mxm_backend_offset, batch, 1,
                rtl::BackendInstruction{op, 0, false}.encode({}), 1}};
           if (last)
             for (unsigned b = 0; b < 4; ++b) {
@@ -254,8 +252,8 @@ public:
               for (unsigned col = 0; col < width && n + col < columns; ++col) {
                 std::uint32_t value = 0;
                 for (unsigned b = 0; b < 4; ++b)
-                  value |= std::uint32_t(mem.sram_lane_byte(2 + b, col / 8,
-                                                            200 + t, col % 8))
+                  value |= std::uint32_t(mem.sram_lane_byte(2 + b, col / hw::kLanesPerTile,
+                                                            200 + t, col % hw::kLanesPerTile))
                            << (8 * b);
                 y[(m + t) * columns + n + col] = std::bit_cast<float>(value);
               }
@@ -469,6 +467,28 @@ private:
     system_.icu().enqueue_mem_nop(q, at - cursor);
     system_.icu().enqueue_mem(q, ins);
     cursor = at + 1;
+  }
+  void initialize_luts() {
+    for (unsigned i = 0; i < hw::config::kVxmLutEntries; ++i) {
+      const double x = -0.5 + double(i) / 64, m = 1. + double(i) / 64,
+                   n = 1. + double(i % 32) / 32, odd = i / 32 ? 2. : 1.;
+      system_.initialize_native_vxm_lut(
+          0, i, std::llround(std::exp(x) * (1ull << 25)), 0xb800, 0x2400);
+      system_.initialize_native_vxm_lut(
+          1, i,
+          (std::uint64_t(std::llround(32768 / (m * m))) << 16) |
+              std::uint64_t(std::llround(32768 / m)));
+      system_.initialize_native_vxm_lut(
+          2, i,
+          (std::uint64_t(
+               std::llround(32768 / (2 * std::sqrt(odd) * n * std::sqrt(n))))
+           << 16) |
+              std::uint64_t(std::llround(32768 / std::sqrt(odd * n))));
+      system_.initialize_native_vxm_lut(
+          3, i,
+          (std::uint64_t(std::llround(std::log(m) * (1ull << 28))) << 22) |
+              std::uint64_t(std::llround((1ull << 21) / m)));
+    }
   }
   TspSliceSystem &system_;
 };

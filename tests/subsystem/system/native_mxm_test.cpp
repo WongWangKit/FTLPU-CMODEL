@@ -1,4 +1,5 @@
 #include "ftlpu/system/tsp_slice_system.hpp"
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <bit>
@@ -28,17 +29,19 @@ MxmProgram identity_program() {
   };
   return p;
 }
-void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=false) {
+void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool direct=false) {
   auto sys = std::make_unique<TspSliceSystem>();
   auto &icu = sys->icu();
   auto &mem = sys->mem_array(Hemisphere::East);
   for (unsigned sl=0;sl<S;++sl) for (unsigned lane=0;lane<K;++lane) {
-    mem.set_sram_lane_byte(9,sl,0,lane,0x80);
-    mem.set_sram_lane_byte(10,sl,0,lane,0x3f);
+    if (!direct) {
+      mem.set_sram_lane_byte(9,sl,0,lane,0x80);
+      mem.set_sram_lane_byte(10,sl,0,lane,0x3f);
+    }
     for (unsigned j=0;j<N;++j) {
-      const bool diag = j == N-1-(sl*K+lane);
-      mem.set_sram_lane_byte(8,sl,j,lane,diag ? (raw ? 0x80 : 1) : 0);
-      if (raw) mem.set_sram_lane_byte(9,sl,j,lane,diag ? 0x3f : 0);
+      const bool one = j == N-1-(sl*K+lane);
+      mem.set_sram_lane_byte(8,sl,j,lane,one ? (direct ? 0x80 : 1) : 0);
+      if (direct) mem.set_sram_lane_byte(9,sl,j,lane,one ? 0x3f : 0);
     }
     for (unsigned t=0;t<tokens;++t) for (unsigned b=0;b<2;++b)
       // Nonunit row stride exercises separate token addresses.
@@ -51,9 +54,15 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=
     auto op=MemInstruction::Read(row,StreamId::East(stream)).with_delay3(slice>1 || activation_delay3);
     icu.enqueue_mem_macro(q,{at,count,1,step,1,1,0,IcuInductionTarget::MemAddress},op);
   };
-  if (raw) read(9,0,rtl::Config::raw_weight_hi,load+1,N,1);
-  else { read(9,0,1,parameter+1,1,0); read(10,0,2,parameter+1,1,0); }
-  read(8,0,raw ? rtl::Config::raw_weight_lo : 0,load+1,N,1);
+  auto p=identity_program();
+  if (direct) {
+    read(8,0,rtl::Config::raw_weight_lo,load+1,N,1);
+    read(9,0,rtl::Config::raw_weight_hi,load+1,N,1);
+  } else {
+    read(9,0,p.parameter_streams[0],parameter+1,1,0);
+    read(10,0,p.parameter_streams[1],parameter+1,1,0);
+    read(8,0,p.weight_q_stream,load+1,N,1);
+  }
   read(0,100,8,compute+1,tokens,3); read(1,100,9,compute+1,tokens,3);
   for (unsigned b=0;b<2;++b) {
     const auto q=InstructionControlUnit::mem_queue(Hemisphere::East,2+b,0);
@@ -61,13 +70,10 @@ void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool raw=
     icu.enqueue_mem(q,MemInstruction::Write(200,StreamId::West(16+b)));
     if (tokens>1) icu.enqueue_mem_repeat(q,tokens-1,1,1);
   }
-  auto p=identity_program();
-  if (raw) {
-    p.runs[2].word = rtl::DequantInstruction{rtl::WeightFormat::Bf16Direct,false}.encode();
-    p.runs[0].start = load+N-1;
-    validate_mxm_program(p); // Parameter SR1/2 are independent of raw SR6/7.
-    p.runs.erase(p.runs.begin());
-    p = decode_mxm_program_image(encode_mxm_program_image({p,tokens,buffer})).program;
+  if (direct) {
+    std::erase_if(p.runs, [](const auto &r){return r.stream==MxmStream::Parameter;});
+    for (auto &r : p.runs) if (r.stream==MxmStream::Dequant)
+      r.word=rtl::DequantInstruction{rtl::WeightFormat::Bf16Direct,false}.encode();
   }
   icu.install_mxm_program(p,tokens,buffer); icu.launch_mxm_program(0);
   icu.prime_raw_macro_frontends();
@@ -142,18 +148,58 @@ void expert_tasks() {
     t.queues.push_back(qdesc);
   };
   for (unsigned b=0;b<2;++b) {
-    add(9+b,MemInstruction::Read(0,StreamId::East(1+b)).with_delay3(),
+    add(9+b,MemInstruction::Read(0,StreamId::East(t.mxm_programs.front().parameter_streams[b])).with_delay3(),
         parameter-distance+(9+b)/hw::kMemSlicesPerGroup,1,0,false,false);
     add(b,MemInstruction::Read(100,StreamId::East(8+b)).with_delay3(),
         compute-distance,32,3,true,false);
     add(2+b,MemInstruction::Write(200,StreamId::West(16+b)),
         result+distance+1,32,1,true,true);
   }
-  add(8,MemInstruction::Read(0,StreamId::East(0)).with_delay3(),
+  add(8,MemInstruction::Read(0,StreamId::East(t.mxm_programs.front().weight_q_stream)).with_delay3(),
       load-distance+8/hw::kMemSlicesPerGroup,N,1,false,false);
   RoutingDescriptor d; d.opcode=RoutingOpcode::ExpertTemplate; d.expert_template=t;
+  RoutingDescriptor source, dispatch;
+  source.opcode = RoutingOpcode::Address;
+  source.address = address;
+  dispatch.opcode = RoutingOpcode::Dispatch;
+  dispatch.dispatch.context_id = address.context_id;
+  dispatch.dispatch.address_template_descriptor_id = 1;
+  dispatch.dispatch.block_rows = address.max_rows;
+  const auto check_template = [&](const RoutingDescriptor &candidate) {
+    validate_routing_descriptor_references({candidate, source, dispatch}, RoutingConfig::isa_version);
+  };
+  check_template(d);
+  // An expert can reserve fixed T/P streams alongside its MEM and resident programs.
+  for (const auto kind : {IcuMacroQueueKind::SxmTranspose, IcuMacroQueueKind::SxmPermute}) {
+    auto candidate = d;
+    auto &q = candidate.expert_template.queues.emplace_back();
+    q.kind = static_cast<unsigned>(kind);
+    const auto validate = [&] { check_template(candidate); };
+    validate();
+    const auto copy = decode_routing_descriptors(encode_routing_descriptors({candidate, source, dispatch}));
+    check(copy.at(0).expert_template.queues.back().kind == q.kind, "expert SXM queue roundtrip");
+    q.index = hw::kHemispheres;
+    rejects(validate, "invalid SXM hemisphere accepted");
+    q.index = 0;
+    q.weight_base = 4;
+    rejects(validate, "SXM weight address accepted");
+    q.weight_base = 0;
+    q.bindings.push_back({0, MacroBindingTarget::InnerCount, MacroTaskParameter::Rows});
+    rejects(validate, "SXM task binding accepted");
+  }
+  for (const auto kind : {IcuMacroQueueKind::Vxm, IcuMacroQueueKind::Mxm, IcuMacroQueueKind::C2cRx}) {
+    auto invalid = d;
+    invalid.expert_template.queues.push_back({static_cast<unsigned>(kind), 0});
+    rejects([&] { check_template(invalid); },
+            "non-MEM/SXM program accepted in expert queue list");
+  }
   const auto packed=encode_routing_descriptors({d});
   check(packed[0]==0x36554352u,"native MXM/VXM expert descriptor version");
+  for (auto version : {0x34554352u, 0x35554352u}) {
+    auto invalid=packed;
+    invalid[0]=version;
+    rejects([&]{decode_routing_descriptors(invalid);},"MXM payload accepted without RCU6 header");
+  }
   auto decoded=decode_routing_descriptors(packed);
   t=decoded[0].expert_template;
   check(t.mxm_programs.size()==1 && t.mxm_programs[0].runs[3].per_token,"native expert descriptor roundtrip");
@@ -204,12 +250,21 @@ int main() try {
   check(mxm.core().accumulator(0).memory(0)[0]==0x3f800000,"SR rebinding erased accumulator SRAM");
   system.reset();
   matrix(1,false); matrix(3,true); matrix(32,false);
-  matrix(1,true,true,true); matrix(3,false,true,true); matrix(32,true,true,true);
+  matrix(1,false,true,true); matrix(3,true,true,true); matrix(32,false,true,true);
   rejects([]{matrix(1,false,false);},"one-hop activation was accepted by native MXM");
   expert_tasks();
   auto p=identity_program();
+  auto explicit_zero = p;
+  explicit_zero.runs.front().word = rtl::ParamLoadInstruction{
+      rtl::WeightScaleMode::Bf16, rtl::WeightZeroMode::Int8, false}.encode();
+  if (hw::config::kMxmZeroPointEnable)
+    validate_mxm_program(explicit_zero);
+  else
+    rejects([&]{validate_mxm_program(explicit_zero);}, "explicit zero allowed on disabled target");
   auto wire=encode_mxm_program_image({p,3,true});
   auto parsed=decode_mxm_program_image(wire);
+  check(parsed.program.weight_q_stream==p.weight_q_stream &&
+        parsed.program.parameter_streams==p.parameter_streams, "weight ingress binding roundtrip");
   check(parsed.rows==3 && parsed.weight_buffer && parsed.program.runs.size()==5,"native image roundtrip");
   check(wire[0]==0x32584d4e && wire.size()<12+7*p.runs.size(),"packed MXM macro size/version");
   auto oldWire=wire;

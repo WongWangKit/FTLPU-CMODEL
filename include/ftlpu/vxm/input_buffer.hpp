@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ftlpu/core/hardware_params.hpp"
-#include "ftlpu/vxm/lane.hpp"
 
 #include <array>
 #include <cstddef>
@@ -11,20 +10,16 @@
 namespace ftlpu {
 
 // One controller serves a VXM tile. The data plane is physically banked by
-// Lane: every Lane owns one Stream-byte Buffer, while stream-group capture and
-// Bundle issue are controlled atomically for all 16 Lanes. Stream groups may
-// arrive in different SR cycles; the controller places each complete FP16
-// group at its fixed position and exposes nothing to the ALUs until the
-// configured number of groups has arrived.
+// lane. Top-K collects fixed stream pairs across all lanes atomically.
+// Native arithmetic captures its operands directly in rtl::VxmTile.
 class VxmInputBuffer {
 public:
     static constexpr std::size_t kLaneCount = hw::kLanesPerTile;
-    static constexpr std::size_t kGroupBytes =
-        VxmLane::kStreamGroupBytes;
+    static constexpr std::size_t kGroupBytes = 2;
     static constexpr std::size_t kGroupCount =
-        VxmLane::kStreamGroupCount;
+        hw::kStreamsPerDirection / kGroupBytes;
 
-    using LaneBuffer = VxmLane::StreamBytes;
+    using LaneBuffer = std::array<std::uint8_t, hw::kStreamsPerDirection>;
     using StreamMatrix = std::array<LaneBuffer, kLaneCount>;
     using GroupBytes = std::array<std::uint8_t, kGroupBytes>;
     using GroupVector = std::array<GroupBytes, kLaneCount>;
@@ -85,8 +80,7 @@ public:
         }
     }
 
-    // Compatibility/host injection still traverses the Buffer logically. The
-    // caller supplies one already-complete physical Stream Matrix.
+    // Host injection supplies one complete physical Stream Matrix.
     void load_complete(const StreamMatrix& streams)
     {
         if (state_ != State::Empty) {

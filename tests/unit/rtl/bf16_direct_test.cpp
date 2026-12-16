@@ -3,6 +3,7 @@
 #include <iostream>
 
 using namespace ftlpu::rtl;
+constexpr auto lo = Config::raw_weight_lo, hi = Config::raw_weight_hi;
 static void check(bool ok, const char *message) {
   if (!ok) throw std::logic_error(message);
 }
@@ -21,8 +22,8 @@ static void run(bool column, bool buffer) {
       in.weight_buffer = buffer;
       for (int l=0;l<8;++l) {
         const auto v=std::uint16_t(0x8000+t*259+l*43);
-        sr[6].push_back(v & 255);
-        sr[7].push_back(v >> 8);
+        sr[lo].push_back(v & 255);
+        sr[hi].push_back(v >> 8);
       }
     }
     Supercell::Input link;
@@ -31,7 +32,7 @@ static void run(bool column, bool buffer) {
     const auto &captured=cell.tick(link);
     check(!out.fault && !captured.fault && out.accepted==(t<beats),"accept/fault");
     for (unsigned s=0;s<out.consume.size();++s)
-      check(out.consume[s]==((t<beats && (s==6 || s==7)) ? 255u : 0u),"non-atomic consume");
+      check(out.consume[s]==((t<beats && (s==lo || s==hi)) ? 255u : 0u),"non-atomic consume");
     check(captured.weight_accepted==(t>=2 && t<beats+2),"wrong first-cell edge");
     if (captured.weight_accepted) {
       check(link.weight->buffer==buffer,"wrong buffer");
@@ -46,16 +47,16 @@ static void run(bool column, bool buffer) {
 }
 int main() try {
   for (bool column:{false,true}) for (bool b:{false,true}) run(column,b);
-  for (unsigned missing : {6,7}) {
+  for (unsigned missing : {lo,hi}) {
     WeightDequantizer dq;
     WeightDequantizer::Streams sr;
-    sr[6].assign(8,0xff); sr[7].assign(8,0x7f); sr[missing][3].reset();
+    sr[lo].assign(8,0xff); sr[hi].assign(8,0x7f); sr[missing][3].reset();
     WeightDequantizer::Input in;
     in.dequant=DequantInstruction::decode(6);
     const auto &o=dq.tick(in,sr);
-    check(o.fault && !o.accepted && !o.consume[6] && !o.consume[7] && dq.idle(),"partial lane accepted");
+    check(o.fault && !o.accepted && !o.consume[lo] && !o.consume[hi] && dq.idle(),"partial lane accepted");
   }
-  // The legacy quantized path has two more pipeline stages. Directed overlap
+  // The quantized path has two more pipeline stages. Directed overlap
   // must fault and suppress both writes to the single destination port.
   WeightDequantizer ingress;
   WeightDequantizer::Streams streams;

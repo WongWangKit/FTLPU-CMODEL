@@ -27,13 +27,10 @@ enum class IcuQueueMode : std::uint8_t {
     Reserved3 = 3,
 };
 
-enum class IcuMacroQueueKind : std::uint8_t {
-    Mem,
-    MxmLoad,
-    MxmCompute,
-    MxmDequant,
-    Vxm, SxmTranspose, SxmPermute, C2cDma, C2cTx, C2cRx, Routing,
-};
+inline constexpr bool supports_packed_macro(IcuMacroQueueKind kind) noexcept {
+    return kind == IcuMacroQueueKind::Mem
+        || (hw::config::kSxmUseFifo && kind == IcuMacroQueueKind::SxmTranspose);
+}
 
 template <std::size_t Bits>
 struct IcuRawImemWord {
@@ -53,10 +50,8 @@ struct IcuRawImemWord {
 };
 
 using IcuRawImemWord96 = IcuRawImemWord<96>;
-using IcuRawImemWord128 = IcuRawImemWord<128>;
 
-// All counters are cycle-accurate frontend counters. The legacy fields remain
-// at the top so existing performance consumers keep source compatibility.
+// Per-queue frontend counters sampled on each modeled clock edge.
 struct IcuMacroDecoderStatistics {
     std::size_t fetched_words{0};
     std::size_t decoded_contexts{0};
@@ -74,7 +69,6 @@ struct IcuMacroDecoderStatistics {
     std::size_t decoder_ddb_stall_cycles{0};
     std::size_t descriptor_count{0};
     std::size_t mem_descriptor_count{0};
-    std::size_t mxm_descriptor_count{0};
     std::size_t descriptor_decode_cycles{0};
     std::size_t max_descriptor_decode_cycles{0};
     std::size_t ddb_entries_committed{0};
@@ -173,13 +167,11 @@ public:
     void configure_task_bindings(MacroTaskParameters parameters,std::vector<MacroTaskBinding> bindings) {
         if(statistics_.cycles)throw std::logic_error("binding parameters after macro fetch");
         validate_macro_task_bindings(bindings);
-        for(const auto &b:bindings)if(b.target==MacroBindingTarget::NativeRepeatCount)
-            throw std::invalid_argument("native repeat binding in macro queue");
         task_parameters_=parameters;task_bindings_=std::move(bindings);task_binding_enabled_=true;
     }
     std::uint64_t binding_cycles() const {return binding_cycles_;}
 
-    // Compatibility path for decoder unit tests: an unbounded current cycle
+    // For decoder tests, an unbounded current cycle
     // disables the timing gate while retaining one-context-per-cycle output.
     std::optional<DecodedContext> tick(bool context_available)
     {
@@ -370,7 +362,6 @@ private:
         std::size_t outer_interval{0};
         std::size_t inner_stride{absent};
         std::size_t outer_stride{absent};
-        std::size_t induction_enable{absent};
         std::size_t next_start_cycle{0};
         std::size_t next_operand{0};
         std::size_t run_count_minus_one{0};
@@ -603,20 +594,9 @@ private:
             if (kind_ != IcuMacroQueueKind::Mem)
                 throw std::invalid_argument(
                     "MEM Macro decoder has a non-MEM queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (kind_ != IcuMacroQueueKind::MxmLoad
-                && kind_ != IcuMacroQueueKind::MxmCompute)
-                throw std::invalid_argument(
-                    "MXM control Macro decoder has an invalid queue kind");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            if (kind_ != IcuMacroQueueKind::MxmDequant)
-                throw std::invalid_argument(
-                    "MXM dequant Macro decoder has an invalid queue kind");
         } else {
             if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-                if (kind_ == IcuMacroQueueKind::SxmTranspose || kind_ == IcuMacroQueueKind::SxmPermute)
+                if (kind_ == IcuMacroQueueKind::SxmTranspose && supports_packed_macro(kind_))
                     return;
             }
             throw std::invalid_argument("Macro v1 is unsupported for this ICU instruction type or queue");
@@ -627,11 +607,8 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return kMemAddressBits;
-        case IcuMacroQueueKind::MxmLoad: return isa::MxmMacroWireLayout::kLoadOperandBits;
-        case IcuMacroQueueKind::MxmCompute: return isa::MxmMacroWireLayout::kComputeOperandBits;
-        case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute:
-        case IcuMacroQueueKind::MxmDequant: return 0;
+        case IcuMacroQueueKind::SxmTranspose: return 0;
+        default: break;
         }
         throw std::logic_error("unknown Macro queue kind");
     }
@@ -640,20 +617,10 @@ private:
     {
         switch (kind_) {
         case IcuMacroQueueKind::Mem: return 32;
-        case IcuMacroQueueKind::MxmLoad: return isa::MxmMacroWireLayout::kIsTemplateBits;
-        case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute: return isa::kSxmStreamOperandBits;
-        case IcuMacroQueueKind::MxmDequant: return isa::MxmMacroWireLayout::kDequantTemplateBits;
-        case IcuMacroQueueKind::MxmCompute: return isa::MxmMacroWireLayout::kComputeTemplateBits;
+        case IcuMacroQueueKind::SxmTranspose: return isa::kSxmStreamOperandBits;
+        default: break;
         }
         throw std::logic_error("unknown Macro queue kind");
-    }
-
-    unsigned packed_native_instruction_bits(std::uint64_t opcode) const
-    {
-        if (kind_ == IcuMacroQueueKind::MxmLoad)
-            return isa::MxmMacroWireLayout::load_template_bits(opcode);
-        return native_instruction_bits();
     }
 
     DdbFieldLayout ddb_field_layout() const noexcept
@@ -672,11 +639,6 @@ private:
         if (operand_bits() != 0) {
             result.inner_stride = cursor; cursor += 32;
             result.outer_stride = cursor; cursor += 32;
-        }
-        if (kind_ == IcuMacroQueueKind::MxmLoad
-            || kind_ == IcuMacroQueueKind::MxmCompute) {
-            // Queue kind fixes which non-None induction target this bit means.
-            result.induction_enable = cursor++;
         }
         result.summary.schedule_bits = cursor - schedule_begin;
 
@@ -707,14 +669,8 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::encode_mem_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            return isa::encode_mxm_instruction(instruction);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::encode_mxm_dequant_instruction(instruction);
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::encode_sxm_macro_operand(instruction);
+            return isa::encode_sxm_stream_operand(instruction);
         }
         throw std::logic_error(
             "Macro v1 native encode is unsupported for this instruction type");
@@ -754,10 +710,6 @@ private:
             || schedule.outer_stride != 0) {
             throw std::logic_error(
                 "zero-width DDB stride fields received a non-zero stride");
-        }
-        if (layout.induction_enable != DdbFieldLayout::absent) {
-            result.payload.write(layout.induction_enable, 1,
-                schedule.induction_target != IcuInductionTarget::None);
         }
         result.payload.write(layout.next_start_cycle, 32,
             descriptor.next_start_cycle);
@@ -811,23 +763,10 @@ private:
         case IcuMacroQueueKind::Mem:
             result.induction_target = IcuInductionTarget::MemAddress;
             break;
-        case IcuMacroQueueKind::MxmLoad:
-            result.induction_target = payload.read(
-                layout.induction_enable, 1) != 0
-                ? IcuInductionTarget::MxmWeightColumn
-                : IcuInductionTarget::None;
-            break;
-        case IcuMacroQueueKind::MxmCompute:
-            result.induction_target = payload.read(
-                layout.induction_enable, 1) != 0
-                ? IcuInductionTarget::MxmAccumulatorAddress
-                : IcuInductionTarget::None;
-            break;
         case IcuMacroQueueKind::SxmTranspose:
-        case IcuMacroQueueKind::SxmPermute:
-        case IcuMacroQueueKind::MxmDequant:
             result.induction_target = IcuInductionTarget::None;
             break;
+        default: throw std::logic_error("unknown Macro queue kind");
         }
         return result;
     }
@@ -1139,8 +1078,6 @@ private:
         ++statistics_.descriptor_count;
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>)
             ++statistics_.mem_descriptor_count;
-        else
-            ++statistics_.mxm_descriptor_count;
         run_decode_start_cycle_ = statistics_.cycles;
         if (*long_run == 0) {
             run_remaining_ = 1;
@@ -1208,16 +1145,11 @@ private:
                 plan.payload_bits = compact_schedule_bits(plan.shape);
             }
         } else {
-            const auto opcode_header = peek_bits(3);
-            if (!opcode_header.has_value()) return;
-            const auto native_bits = packed_native_instruction_bits(
-                bit_field(*opcode_header, 1, 2));
+            const auto native_bits = native_instruction_bits();
             header_bits = 1 + native_bits + (plan.extended ? 0 : 4);
             const auto header = peek_bits(header_bits);
             if (!header.has_value()) return;
             plan.native = bit_field(*header, 1, native_bits);
-            if (kind_ == IcuMacroQueueKind::MxmLoad)
-                plan.native = isa::unpack_mxm_load_template(plan.native);
             if (plan.extended) {
                 plan.payload_bits = kExtendedTemplatePayloadBits;
             } else {
@@ -1372,16 +1304,8 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             return isa::decode_mem_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                          MxmControlInstruction>) {
-            return isa::decode_mxm_instruction(native);
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmDequantInstruction>) {
-            return isa::decode_mxm_dequant_instruction(
-                static_cast<std::uint16_t>(native));
         } else if constexpr (std::is_same_v<FuncInstruction, SxmInstruction>) {
-            return isa::decode_sxm_macro_operand(kind_ == IcuMacroQueueKind::SxmTranspose
-                ? SxmOpcode::LocalTransposeToStream : SxmOpcode::VectorRotate, native);
+            return isa::decode_sxm_stream_operand(SxmOpcode::LocalTransposeToStream, native);
         } else {
             throw std::logic_error(
                 "Macro v1 native decode is unsupported for this instruction type");
@@ -1614,28 +1538,11 @@ private:
             case MacroBindingTarget::Operand:
                 if(!operand_bits())throw StaticScheduleError("operand binding on zero-width macro operand");
                 d.next_operand=macro_task_binding_value(b,task_parameters_,static_cast<std::uint64_t>(d.next_operand));break;
-            case MacroBindingTarget::ScaleBf16:
-                if constexpr(std::is_same_v<FuncInstruction,MxmDequantInstruction>) {
-                    const auto value=macro_task_binding_value(b,task_parameters_,d.descriptor_template.instruction.scale_bf16);
-                    if(value>65535)throw StaticScheduleError("scale binding exceeds BF16 field");
-                    d.descriptor_template.instruction.scale_bf16=static_cast<std::uint16_t>(value);
-                } else throw StaticScheduleError("scale binding on non-dequant queue");
-                break;
             default: throw StaticScheduleError("unsupported macro task field");
             }
             return;
         }
         if(ddb_size_==DdbDepth)return;
-        if (d.descriptor_template.schedule.inner_count == 0 &&
-            std::ranges::any_of(task_bindings_, [&](const auto& b) {
-                return b.record == d.first_record_index &&
-                       b.parameter == MacroTaskParameter::GateLoadCount;
-            })) {
-            // Decode this record normally to preserve the packed Delta
-            // history, then omit its physical weight issue.
-            binding_descriptor_.reset();
-            return;
-        }
         auto instruction=d.descriptor_template.instruction;
         set_operand(instruction,static_cast<std::size_t>(d.next_operand));
         auto schedule=d.descriptor_template.schedule;schedule.start_cycle=d.next_start_cycle;
@@ -1775,16 +1682,6 @@ private:
     {
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
             instruction.address = operand;
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            const bool decode_load =
-                instruction.opcode == MxmControlOpcode::IS
-                && instruction.decode_operation
-                    == MxmIsOperation::LoadActivation;
-            if (kind_ == IcuMacroQueueKind::MxmLoad && !decode_load)
-                instruction.weight_column = operand;
-            else if (kind_ == IcuMacroQueueKind::MxmCompute)
-                instruction.accumulator_address = operand;
         } else {
             if (operand != 0)
                 throw StaticScheduleError(
@@ -1810,41 +1707,6 @@ private:
                 != IcuInductionTarget::MemAddress)
                 throw StaticScheduleError(
                     "decoded MEM Macro has an invalid induction target");
-        } else if constexpr (std::is_same_v<FuncInstruction,
-                                 MxmControlInstruction>) {
-            if (kind_ == IcuMacroQueueKind::MxmLoad) {
-                const bool decode_load = context.instruction.opcode
-                        == MxmControlOpcode::IS
-                    && context.instruction.decode_operation
-                        == MxmIsOperation::LoadActivation;
-                if ((context.instruction.opcode != MxmControlOpcode::IW
-                        && !decode_load)
-                    || (decode_load
-                            ? schedule.induction_target
-                                    != IcuInductionTarget::None
-                                || schedule.inner_stride != 0
-                                || schedule.outer_stride != 0
-                            : schedule.induction_target
-                                      != IcuInductionTarget::None
-                                && schedule.induction_target
-                                      != IcuInductionTarget::MxmWeightColumn))
-                    throw StaticScheduleError(
-                        "decoded MXM load Macro is invalid");
-            } else if ((context.instruction.opcode
-                            != MxmControlOpcode::Compute
-                        && context.instruction.opcode
-                            != MxmControlOpcode::AccumulatorRead
-                        && !(context.instruction.opcode
-                                == MxmControlOpcode::IS
-                            && context.instruction.decode_operation
-                                == MxmIsOperation::StreamCompute))
-                || (schedule.induction_target
-                        != IcuInductionTarget::None
-                    && schedule.induction_target
-                        != IcuInductionTarget::MxmAccumulatorAddress)) {
-                throw StaticScheduleError(
-                    "decoded MXM compute Macro is invalid");
-            }
         } else {
             if (schedule.induction_target != IcuInductionTarget::None
                 || schedule.inner_stride != 0

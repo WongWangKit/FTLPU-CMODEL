@@ -46,9 +46,7 @@
 | MXM Backend | 3 + clog2(depth) bit；默认 13 bit：BF16 输出[12]、address[11:2]、operation[1:0] |
 | VXM | Global 15 bit；Q0..Q7 分别为 6/5/7/6/7/5/7/6 bit，镜像到另一半物理级 |
 
-MEM raw map 位可输入，但按当前适配器约定忽略；生成的 canonical 指令将其清零。
-旧 47 bit MEM packet、旧 MXM 计算/累加混合指令和旧 VXM packet 属于 legacy ABI。
-新模型不把这些旧编码当作当前指令解析。
+普通读写的 raw map 位可输入，译码时忽略。Gather 的行地址由路由侧 FIFO 提供。
 
 MXM 的 enqueue 与 launch 分离：空队列同拍 enqueue + launch 不能执行新入队指令。
 `Output.enqueue_ready/launch_ready` 的顺序为 Compute、Weight Load、Parameter Load、Dequant、Backend。
@@ -65,10 +63,35 @@ MXM 的 enqueue 与 launch 分离：空队列同拍 enqueue + launch 不能执�
 和 [MEM 指令](mem_instructions.md)。可用 [MEM 数据波前](visualizations/mem-stream-edge.html)
 与 [MEM/MXM 时序图](visualizations/mem-mxm-phase-3d.html)查看层间相位。
 
-`MemBankColumn` 是一条逻辑单口 Bank 的完整纵向列：每个 Superlane 独立存储 8 byte/行，
-每拍至多一个读或写请求。读取在本次采样沿后可见，写入接收本沿 Stream 数据。
-Write 消耗数据；WriteTap 保存数据的继续传播资格，缺失数据时不写入。
-valid 与命令一起向上传播，每条输入只执行一次；连续相同的 valid 指令仍是不同操作。
+整机 `TspSliceSystem::mem_array()` 和独立端口 `CModel::mem(i)` 共用
+[MemArrayModel::Bank](../include/ftlpu/mem/mem_array.hpp)。每个 Superlane 每行存储 8 字节。
+Bank 持有 SRAM、指令和两级中继。整机由 ICU 发射指令，通过 SR fabric 交付数据。
+[MemPort](../include/ftlpu/mem/port.hpp) 只连接一列 Bank 的 32 位命令和每个 SL 的 64 位数据。
+`tick()` 在采样沿返回读结果，`reset()` 排空端口并保留 SRAM。
+
+### 端口示例
+
+使用 `ftlpu/mem/instruction.hpp` 中的 `ftlpu::MemInstruction` 构造指令。
+独立端口与整机共用 `ftlpu::isa::encode_mem_instruction` 和 `decode_mem_instruction`。
+使用 CMake 目标 `ftlpu_cmodel` 链接 SRAM 实现。示例见 [schedule_demo.cpp](../examples/rtl/schedule_demo.cpp)。
+
+```cpp
+ftlpu::CModel model(ftlpu::rtl::Config::profile(32));
+auto op = ftlpu::MemInstruction::Read(0, ftlpu::StreamId::East(3)).with_delay3();
+auto word = ftlpu::isa::encode_mem_instruction(op, model.config().mem_depth);
+auto result = model.mem().tick(word);
+```
+
+| 操作 | CModel 行为 | 本地 `rtl/mem_native` 对拍范围 |
+|---|---|---|
+| Read、Write、WriteTap | 逐 SL 读写。WriteTap 保留输入流，输入无效时跳过写入 | 已覆盖 |
+| DiagonalRead、DiagonalWrite | 每经过一个 SL 在当前对齐行组内循环前进一行 | C++ 扩展 |
+| Gather | 消费 Bank 的 8 项地址 FIFO 中的一个向量地址 | C++ 扩展 |
+| Scatter | 仅支持编解码。执行时整机报错，端口置 fault | 未实现 |
+
+整机的 Gather 由 RCU 提供地址、所有者和传输标签，地址暂缺时保留队首指令。
+独立端口没有 RCU，调用方先用 `model.mem().push_gather_address(row, tag)` 送入地址，
+再发射 Gather。若缺少地址，端口置 `fault[0]`，调用方需要重新发射。
 
 delay3=0 每层 1 拍，delay3=1 每层 3 拍，中间保留两个仅供长路径使用的寄存器。
 从 3 拍切回 1 拍需满足编译器留空约定。若最后一条长指令在 T 发射，下一条短指令
@@ -104,12 +127,12 @@ BF16 scale 搭配显式 zero 加载到参数 Buffer 0/1 时使用 `01000`/`01001
 
 D1 快照所选参数，使用整数尾数保留完整乘积并一次 RNE 到 BF16。
 CModel 在 D1 计算位模式，经固定流水延迟到 D4 输出，Supercell 在 D5 采样。
-硬件在 D1 接收后第四个上升沿写入，所有合法模式均可逐拍切换。
+以上 5 拍适用于量化权重。`110` 从 E6/E7 直装 BF16，在 L1 同时采样两字节，L3 写入首列。混合发射时须错开写入沿。
 D1 后下一拍即可重载旧参数 Buffer，同拍读写同一组时双方拒绝并置 fault。
 
 每个返回输出组绑定一个累加器，包含 8 个 FP32 加法器和两块 256 bit 单口 Bank。
 逻辑地址 a 映射为 Bank=`a%2`、Bank 内 row=`a/2`；默认每块 512 行。
-后端四种操作为 DirectOut、Store、AccStore、AccOut，无累加结果反馈。
+后端支持 DirectOut、Store、AccStore、AccOut。AccStore 原位写回预读地址，AccOut 只输出，累加结果没有反馈旁路。
 新部分和与预读 B 在 A1 直接相遇，前面没有额外的宽 A 缓冲。
 原语 launch 到读服务为 1 拍，到 A1 为 3 拍，到写回/输出为 6 拍；读到写相差 5 拍。
 可选 FP32→BF16 与 FP32 直通输出具有相同延迟。
@@ -129,7 +152,7 @@ RTL 数据通路和指令见 [VXM 架构](vmodel_architecture.md#vxm-module-boun
 
 FP16/BF16 输入使用固定的两条 byte Stream，一拍组装；FP32 使用低半字、高半字两拍，
 随后一拍才参与执行。LHS/RHS 分别维护组装状态。输出也保留 FP32 两拍及背压状态。
-格式转换中的 DAZ、FTZ、NaN 规范化和无需转换时的原始位模式保留均按 RTL 区分。
+FP32 运算保留非规格化数，FP16 和 BF16 运算使用冲零。
 VXM 跨类型转换对 NaN 保留符号并规范化 payload；它与 MXM 输出量化的规则不同。
 
 基础操作的外部延迟为 1 拍，Multiply 为 2 拍，特殊函数为 8 拍且单事务在途。
@@ -145,6 +168,9 @@ LUT 编程接口要求 Tile 空闲，向各 Lane 副本广播写入。
 cmake -S . -B build-rtl -G Ninja -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-rtl
 ctest --test-dir build-rtl --output-on-failure
+# 仅比较 MEM，覆盖 2、4、8 个 SL
+python scripts/test_rtl_alignment.py --mem-only --vmodel <VMODEL目录> --probe build-rtl/rtl_probe.exe --output build-rtl/mem-compare
+# 完整对拍
 python scripts/test_rtl_alignment.py --vmodel <VMODEL目录> --probe build-rtl/rtl_probe.exe --output build-rtl/compare --samples 1024
 python scripts/test_rtl_edges.py --vmodel <VMODEL目录> --probe build-rtl/rtl_probe.exe --output build-rtl/edges
 ```
@@ -154,7 +180,7 @@ python scripts/test_rtl_edges.py --vmodel <VMODEL目录> --probe build-rtl/rtl_p
 不调用 RTL 内部算术函数。输入、两侧逐拍 trace、日志及 SHA256 写到指定输出目录。
 原生 C++ 单测还独立检查 50,000 组 FP32 加乘除，并包含数值相消测试。
 MXM 入口对拍覆盖全部 13 种权重/scale/zero 组合、双缓冲交替、
-非法指令、字节缺失及同组冲突。已有存档的 `rtl_alignment_verification.json` 对应此前的验证快照。
+非法指令、字节缺失及同组冲突。
 
 Icarus 对 VXM 原代码的 package 常量、packed struct cast 和组合逻辑调度存在兼容问题。
 runner 只在测试输出目录生成副本：补全 package 名、将等宽 packed struct 的恒等 cast
@@ -162,13 +188,8 @@ runner 只在测试输出目录生成副本：补全 package 名、将等宽 pac
 运算语句和寄存器不变，VModel 原文件不改；结果文件记录原文件和副本的 hash。
 这不是商业仿真器或形式等价验证的替代品。
 
-## 兼容边界
+## 整机边界
 
-`TspSliceSystem` 已采用同一个 `rtl::MxmCore`，通过五条独立指令流接入 ICU，
-MEM 增加逐指令的 3 拍传播，并迁移 MoE expert 模板。整机 VXM 也已切换为
-`rtl::VxmTile` 和驻留控制器；本地 MEM、SXM 及 C2C/DMA 保持原有组织。
-VXM 接口、MoE 扩展及限制见 [原生 VXM 整机说明](native_vxm_system.zh-CN.md)。
-接口、SR 字节布局、程序镜像及回归范围见
-[整机与 MoE 新版接口](native_mxm_system.zh-CN.md)。
-旧 MXM 执行路径和对应 kernel 构建目标已移除，历史 ISA 编解码资料保留用于识别旧程序。
-本次 C++ 整机测试不等于重新完成了 VMODEL 的整芯片 RTL 对拍。
+独立端口和 `TspSliceSystem` 共用 MEM Bank、MXM Core 和 VXM Tile。
+整机通过 `SxmSlice` 接入两种 SXM 转置路径。指令、镜像和发射前端见[整机执行入口](fu_instruction_frontends.zh-CN.md)。
+C++ 整机回归与 VMODEL 的 RTL 仿真分别运行。

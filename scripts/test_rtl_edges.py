@@ -28,7 +28,7 @@ def main():
         if phase==480:mask^=1<<9 # incomplete scale load
         if phase in (492,493):zero_mode=phase-490 # reserved zero modes
         if phase==494:scale_mode,zero_mode=3,1 # NVFP4 with explicit zero
-        if phase==495:fmt=3 # reserved format
+        if phase==495:fmt=3 # pb=1 sends illegal 111 to the raw dequantizer pins
         if phase==496:scale_mode,zero_mode=2,1;mask^=1<<16 # missing explicit zero
         if phase==498:scale_mode,zero_mode=0,1
         if phase==499:fmt=2 # FP8 reading the explicit zero entry loaded above

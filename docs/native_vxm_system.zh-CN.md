@@ -1,8 +1,11 @@
 # 整机原生 VXM 接口
 
 `TspSliceSystem::vxm_unit()` 现在使用每个 superlane 一个 `rtl::VxmTile`
-和 `rtl::VxmController`。旧 `VxmLane/VxmSuperlane` 不再执行整机指令。
-本地 MEM/SXM 和此前迁移的三拍 MXM 保持原有实现。
+和 `rtl::VxmController`。端口模型 `CModel::vxm()` 使用同一个 Tile 实现。
+整机算术路径为 `VxmProgramQueue → VxmSlice → rtl::VxmTile → rtl::VxmAlu`。
+程序编码位于 `vxm/program.hpp`，运算和延迟位于 `vxm/native_datapath.hpp`。
+
+FP32 运算保留非规格化输入和可表示的非规格化结果。Log、Reciprocal 和 Rsqrt 等运算对非规格化输入先归一化，再按指数修正结果。FP16 和 BF16 沿用冲零规则，见机型配置的 `vxm.subnormals`。输出端口仍按原有固定连线选择。Log 保持 8 拍输出，模型没有逐拍拆分内部算术。
 
 ## 指令与调度
 
@@ -31,15 +34,9 @@ ALU 执行各自占用实际边沿；不能把 `start` 当作 MEM 输入或输�
 字段上限为 count=1023、interval=255。多个 command 的 start 必须递增，上一条尚未
 排空时发下一条会报调度错误，不会暗中推迟 MEM 时间线。
 
-默认 `resident.output_each=false`，保持原有反馈行为。累加模式只在最后一次输出。
-独立向量可设 `resident.output_each=true`，此时必须同时满足 `output=true`、
-`accumulate=false`，且不能覆盖 phase。每次迭代都发送结果，只有最后一次返回完成标记。
-NVX1 的 flags 位 0、1、2 分别表示 accumulate、output、output_each，仍为每条 25 个字。
-FP32 每次仍占低、高两个输出拍。interval 是最小执行间隔，编译器还需按链延迟、
-execute-ready 及两侧输入错拍安排实际 MEM 访问。
-
-对应 RTL 控制器的 `command_output_each_i` 传到内部 repeat 控制位 4。单次执行的
-`lpu_vxm_slice` 仍将该位固定为 0，控制器和 Tile 的测试不覆盖顶层程序加载。
+重复的 first/last、累加与反馈语义直接来自原生控制器。累加模式仅在最后一次输出；
+普通命令也受 phase.output/last 控制。逐 token 独立输出应安排独立 command，并给出
+输入/输出时刻。
 
 ## SR 与时序
 
@@ -74,8 +71,13 @@ Exp 的 minimum/width 是 FP16 位模式。执行使用原生定点系数、舍�
 不直接调用宿主 `exp/log`。测试里的数学库只用于生成初始系数和独立数值参考。
 
 同一 SL、同一 lane、同一函数的 LUT 只有一个读口。C1/C9 等级同时查同一 bank 会抛异常，
-调度需将相应输入错拍；不同 lane 或不同函数互不占用这个读口。旧版 128 行 FP16 k/b LUT
-不是原生格式，旧初始化接口明确报错。
+调度需将相应输入错拍。不同 lane 或不同函数互不占用这个读口。
+LUT 以 64 行打包系数初始化。
+
+Log 在 Q3 或 Q7 使用 `0x26`，对应 C3、C7、C11、C15。bank 3 的高 28 位
+保存定点对数基值，低 22 位保存倒数。`VxmArithmetic::log` 在请求接受时完成数值计算，
+`VxmAlu` 在第 8 个边沿返回结果。模型没有单独模拟 Log 内部各级寄存器。
+初始化查表数据不会触发 Log，运行时需要显式下发该操作。
 
 ## MoE 与程序加载
 
@@ -86,17 +88,19 @@ Exp 的 minimum/width 是 FP16 位模式。执行使用原生定点系数、舍�
 - Combine 使用原生 `Multiply → accumulator Add`，保留跨 expert 的 FP32 累加。
   末次贡献的结果按 FP32 两拍收集，再按目标格式转换为 FP16/BF16，最后写回 MEM。
 - Top-K 的候选筛选、expert ID、平分规则和 RCU 提交仍是 MoE 控制扩展，不属于
-  `rtl::VxmTile` 原有 local ISA；它不再实例化旧算术 lane，并保留获选原始分数位模式。
+  `rtl::VxmTile` 的 local ISA。筛选保留获选原始分数位模式。
 - DMA 程序加载使用 `ProgramStorage::NativeVxm`，payload 由 `encode_vxm_program_image`
   生成（NVX1、32 位小端 words）。加载完成之前不执行，start 后才运行。
-  带原生 VXM 的路由模板使用 RCU5 描述符，要求 routing ISA 11。
+  VXM 专用模板使用 RCU5，含 MXM 的模板使用 RCU6，要求 routing ISA 11。
 
-旧 compact VXM 执行、旧 VXM iMEM 镜像、expert 的旧 VXM queue 均显式拒绝。
-旧 lane/superlane 与 codec 文件只供历史测试/资料使用；依赖旧整机 VXM 的调度保留为历史参考。
-投影、SwiGLU、RMSNorm、Softmax、FFN 和量化 KV Attention 已用原生接口重新调度，见
-[兼容说明](native_compatibility.zh-CN.md)。旧字节码不自动翻译。
+输出固定连接到链尾对应的 SR，专家模板的输出保留字必须为零。
+`VxmProgram::runs` 指定起拍，`resident.count/interval` 指定重复配置。
+控制队列处理同步，`enqueue_vxm_topk` 仅向队列 0 发送 Top-K。见[算子与回归](native_compatibility.zh-CN.md)。
 
 ## 回归范围
+
+`unit.vxm.native_datapath` 检查 4 个 Log 位置、3 种精度、第 8 拍返回、LUT 读取、
+任务重复及原生 Tile 的 2/4/8 级链。测试直接向各链头提供不同的输入，检查每个链尾的输出流和字节顺序。
 
 默认构建覆盖真实 MEM→VXM 的三种格式与四种特殊函数、FP32 两拍输出、SL 传播、非法 LUT
 读口冲突、路由 softmax 权重、FP16/BF16 Combine，以及 1/3/32 行 expert 的原生 MXM/VXM

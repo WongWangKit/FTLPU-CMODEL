@@ -1,12 +1,13 @@
 # Parameterized BF16 Supercell
 
+RTL paths and simulation commands in this document refer to the external FTLPU-VMODEL repository.
+
 The compiler/RTL timing and input obligations are defined in
 [MXM scheduling contract](mxm_scheduling_contract.md). This document describes
 the Supercell datapath, arithmetic and implementation-level timing.
 
 The new `lpu_mxm_supercell` is standalone and is also instantiated by the new
-`lpu_mxm_frontend` array. The legacy `lpu_mxm_slice` and `lpu_top` are not yet
-migrated to the new accumulator/stream backend. Defaults live in
+`lpu_mxm_frontend` array. Defaults live in
 `rtl/mxm/lpu_mxm_config_pkg.sv`: four-by-four Supercells, eight input Lanes,
 eight output groups, BF16 operands, and FP32 result/accumulator storage.
 The existing accumulator capacity stays 32 FP32 elements by 1024 addresses.
@@ -39,7 +40,7 @@ alignment is required. Four link cycles do not mean four-cycle dot latency.
 All vectors and outputs are packed with element/group zero in the low bits.
 
 Every group has its own `TERMS` multipliers. An 8x8 cell therefore has 64
-8x8-bit significand multipliers. It does not replicate these for Block8 mode.
+8x8-bit significand multipliers.
 There are two private weight shift-register sets and parallel compute taps.
 The matrix/one-column load instructions and their control implementation are
 specified in [mxm_instructions.md](mxm_instructions.md). Both use the same shift
@@ -144,7 +145,8 @@ read-to-write contract are recorded in [mxm_accumulator.md](mxm_accumulator.md).
 Weight dequantization occurs once at each Superlane ingress; this
 standalone cell's write/forward ports and both buffers remain BF16. The D5
 normalization/RNE result is captured directly by the cell's existing weight
-register, avoiding a separate dequant output register and an extra write cycle.
+register. Raw BF16 from E6/E7 bypasses arithmetic and writes at L3. Both
+paths share this write port and must arrive on different edges.
 Scale and zero values are loaded into independent parameter ping-pong
 registers. D1 snapshots the selected parameters; subsequent stages never reread those
 registers. Parameter-load and per-beat dequant-execute commands have separate

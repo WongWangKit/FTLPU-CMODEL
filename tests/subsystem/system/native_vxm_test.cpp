@@ -67,8 +67,8 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
     const unsigned stream = slice < 2 ? slice : 16 + slice - 2;
     for (unsigned beat = 0; beat < beats; ++beat)
       for (unsigned t = 0; t < hw::kTileRows; ++t)
-        for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
-          const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
+        for (unsigned l = 0; l < 8; ++l) {
+          const float x = function == 0 ? float(l) / 8 : 1.f + float(l) / 8;
           const auto bits =
               rtl::vxmath::narrow(std::bit_cast<std::uint32_t>(x), format);
           mem.set_sram_lane_byte(slice, t, beat, l,
@@ -84,30 +84,35 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
     if (beats == 2)
       sys->icu().enqueue_mem_repeat(q, 1, 1, 1);
   }
-  std::array<unsigned, hw::kTileRows> seen{}, first{};
-  std::array<std::array<std::uint32_t, hw::kLanesPerTile>, hw::kTileRows> results{};
+  std::array<unsigned, 2 * hw::kTileRows> seen{}, first{};
+  std::array<std::array<std::uint32_t, 8>, 2 * hw::kTileRows> results{};
   const unsigned output = c.resident.config.global.chain ? 2 : 0;
   for (unsigned cycle = 0; cycle < 150; ++cycle) {
     sys->tick({});
-    for (unsigned t = 0; t < hw::kTileRows; ++t)
-      for (const auto &o : v.outputs_at(t))
-        if (o.stream == output) {
-          if (!seen[t])
-            first[t] = cycle;
-          for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
-            results[t][l] |= (unsigned(o.byte_values[l][0]) |
-                              (unsigned(o.byte_values[l][1]) << 8))
-                             << (16 * seen[t]);
-          ++seen[t];
-        }
+    for (unsigned tile = 0; tile < hw::kTileRows; ++tile)
+      for (const auto &o : v.outputs_at(tile)) {
+        check(o.stream == output || o.stream == output + 8, "unexpected VXM tail");
+        const auto t = tile + (o.stream == output ? 0 : hw::kTileRows);
+        check(o.byte_count == 2 && seen[t] < beats, "unexpected VXM beat");
+        if (seen[t])
+          check(cycle == first[t] + 1, "FP32 high beat must follow low beat");
+        if (!seen[t])
+          first[t] = cycle;
+        for (unsigned l = 0; l < 8; ++l)
+          results[t][l] |= (unsigned(o.byte_values[l][0]) |
+                            (unsigned(o.byte_values[l][1]) << 8))
+                           << (16 * seen[t]);
+        ++seen[t];
+      }
   }
   check(v.idle() && sys->icu().program_queues_done(),
         "native VXM did not drain");
-  for (unsigned t = 0; t < hw::kTileRows; ++t) {
-    check(seen[t] == beats, "FP32 pair beat count");
-    check(first[t] == first[0] + t, "VXM SL command wave");
-    for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
-      const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
+  for (unsigned t = 0; t < seen.size(); ++t) {
+    check(seen[t] == beats, "native pair beat count");
+    check(first[t] == first[0] + t % hw::kTileRows + (t >= hw::kTileRows),
+          "VXM SL command wave or mirrored lookup timing");
+    for (unsigned l = 0; l < 8; ++l) {
+      const float x = function == 0 ? float(l) / 8 : 1.f + float(l) / 8;
       const float expected = function == 0   ? std::exp(x)
                              : function == 1 ? 1.f / x
                              : function == 2 ? 1.f / std::sqrt(x)
@@ -158,13 +163,32 @@ void codec_and_rejection() {
   auto c = command(0);
   c.resident.config.words[0] = 0x80;
   rejects([&] { validate_vxm_command(c); });
+  const VxmTopKInstruction topk{8, 16, 2, 0x8081, true};
+  auto packet = isa::encode_vxm_icu_instruction(topk);
+  check(isa::decode_vxm_icu_instruction(packet) == topk, "Top-K roundtrip");
+  packet.lanes[2] = 1;
+  rejects([&] { isa::decode_vxm_icu_instruction(packet); });
+  // Arithmetic must be sent through NVX1. Reject the old ALU opcode here.
+  rejects([&] { isa::decode_vxm_icu_instruction({{1u << 2, 0, 0}}); });
+  auto icu = std::make_unique<InstructionControlUnit>();
   VxmSlice v;
-  rejects([&] { v.issue_south(0, {}); });
+  icu->enqueue_vxm_topk(topk);
+  for (unsigned n = 0; n < 16 && !v.topk().active(); ++n)
+    icu->dispatch_vxm(v);
+  check(v.topk().active(), "ICU did not dispatch Top-K");
   RoutingDescriptor d;
   d.opcode = RoutingOpcode::ExpertTemplate;
   d.expert_template.vxm_program = p;
   auto encoded = encode_routing_descriptors({d});
   check(encoded[0] == 0x35554352, "RCU5 version");
+  std::vector<std::uint32_t> view;
+  routing_pack_view(view, d.expert_template.output);
+  const auto fixed_output = 3 + view.size(); // magic, count, opcode, output view
+  for (auto offset : {fixed_output, fixed_output + 1}) {
+    auto invalid = encoded;
+    invalid.at(offset) = 1;
+    rejects([&] { decode_routing_descriptors(invalid); });
+  }
   auto r = decode_routing_descriptors(encoded);
   check(encode_vxm_program_image(*r[0].expert_template.vxm_program) ==
             encode_vxm_program_image(p),

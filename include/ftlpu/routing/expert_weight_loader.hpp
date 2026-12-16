@@ -165,7 +165,7 @@ public:
           C2cMemNotifyRoute::Mem(static_cast<Hemisphere>(segment_.hemisphere),
                                  segment_.slice, segment_.bank));
       (void)C2cIcuPacketCodec::encode(rx);
-      endpoint->rx().issue(rx.to_legacy(segment_.base_row));
+      endpoint->rx().issue(rx.to_endpoint(segment_.base_row));
       auto load =
           C2cDmaInstruction::Load(segment_.ddr_address, segment_.vector_count,
                                   hw::kPhysicalVectorBytes, ++next_tag_, 0);

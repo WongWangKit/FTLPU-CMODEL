@@ -1,16 +1,17 @@
-# 新版 MXM 指令与控制流
+# MXM 指令与控制流
 
-2026-11-19 修订，参数加载为 5 位，独立编码 scale 和 zero。反量化执行为 3 位，入口统一为五级流水。
+文中 RTL 脚本和路径以外部 FTLPU-VMODEL 仓库根目录为准。
+
+参数加载为 5 位，独立编码 scale 和 zero。执行指令为 3 位，量化权重走 5 拍反量化，原始 BF16 走 3 拍直装。
 编译器、数据供应方和RTL共同遵守的规则见
 [时序与输入调度约定](mxm_scheduling_contract.md)。
 
 ## 实现边界
 
 `lpu_mxm_core` 连接五条独立指令队列、多格式入口反量化、BF16 Supercell阵列、向下/向左结果回传、
-FP32累加器、两个单端口Bank及可选BF16输出。旧 `lpu_top` 仍使用legacy路径，
-没有迁移新版指令及最终stream打包/输出目的地。
+FP32 累加器、两个单端口 Bank 及可选 BF16 输出。整机接口见 [原生 MXM](native_mxm_system.zh-CN.md)。
 
-计算和后端每次有效launch各发射一拍操作，不再把一条指令展开成多批。
+计算和后端每次有效 launch 各发射一拍操作。
 连续计算由编译器逐拍发射；相同指令内容也必须以独立有效发射表示。
 没有launch的周期是空拍，寄存器保留的字不会自动重复执行。
 最少32批连续计算、隐藏换权重延迟及偶数地址轮转仍是编译器约定，未取消。
@@ -27,10 +28,10 @@ FP32累加器、两个单端口Bank及可选BF16输出。旧 `lpu_top` 仍使用
 | 0 | weight_buffer | 使用Buffer 0或1 |
 
 队列身份已表示计算，不含操作码、版本位、保留位或COUNT。128种二值编码均有定义。
-例如流5、Buffer0为 `(5<<1)|0 = 0x0a`。长度不受旧10位数量字段限制。
+例如流5、Buffer0为 `(5<<1)|0 = 0x0a`。
 每条有效操作由独立16位事务标签标记，标签随指令一起延迟，每次接受发射加1并回绕。
 标签不表示指令内索引，不参与执行结束或最小粒度判断。
-原 `compute_row_index_o` 已删除，公开监测口改为 `compute_row_tag_o`。
+公开监测口为 `compute_row_tag_o`。
 
 ### 权重加载队列：2位
 
@@ -39,7 +40,7 @@ FP32累加器、两个单端口Bank及可选BF16输出。旧 `lpu_top` 仍使用
 | 1 | weight_buffer | 写入Buffer 0或1 |
 | 0 | column_mode | 0=MATRIX，1=COLUMN |
 
-权重及参数的 SR 编号由配置固定。MATRIX 固定消费 MATRIX_N 拍压缩权重，COLUMN 固定一拍。两者共用入口反量化与 BF16 移位链，从加载指令本地生效到首次写入为 5 拍。
+MATRIX 固定消费 MATRIX_N 拍权重，COLUMN 固定一拍。从本行入口采样的 L1 算起，量化和 BF16 直装分别在 L5 和 L3 写入同一条 BF16 移位链。
 
 ### 参数加载队列（5位）
 
@@ -51,25 +52,24 @@ FP32累加器、两个单端口Bank及可选BF16输出。旧 `lpu_top` 仍使用
 
 每次 launch 同拍消费所需 SR 字节并原子更新一整行参数。隐式零只消费 scale，显式零额外消费一个 INT8 字节。NVFP4 仅允许隐式零。`WEIGHT_ZERO_POINT_ENABLE=0` 的配置拒绝显式零。
 
-BF16 scale 和 INT8 zero 写 Buffer 0/1 时分别使用 `01000`/`01001`，SR1/2/3 的字节位置保持原排布。旧 3 位字 `000`/`001` 扩成 `00000`/`00001` 表示隐式零，编译器须按新位域重新发射。参数 Buffer 和内部权重 Buffer 分别选择。
+BF16 scale 和 INT8 zero 写 Buffer 0/1 时分别使用 `01000`/`01001`，SR1/2/3 的字节位置保持原排布。参数 Buffer 和内部权重 Buffer 分别选择。
 
 ### 反量化执行队列（3位）
 
 | 位域 | 字段 | 含义 |
 |---|---|---|
-| 2:1 | format | 0=INT8，1=FP4 E2M1，2=FP8 E4M3FN，3=原始 BF16（CModel 扩展，仅 bit 0=0） |
-| 0 | param_buffer | 量化模式读取参数 Buffer 0 或 1。原始 BF16 必须为 0，不读参数 |
+| 2:1 | format | 0=INT8，1=FP4 E2M1，2=FP8 E4M3FN，3=BF16 直装 |
+| 0 | param_buffer | 量化时选择参数 Buffer 0 或 1，BF16 直装必须为 0 |
 
-MATRIX 每拍配一条执行指令，COLUMN 配一条。执行模式由 `format` 与所选 Buffer 保存的 scale 和 zero 模式共同决定。
+MATRIX 每拍配一条执行指令，COLUMN 配一条。`110` 从 E6/E7 直装 BF16，`111` 非法。量化权重的合法参数组合见下表。
 
 | 权重编码 | scale 模式 | zero 模式 |
 |---|---|---|
 | INT8 | BF16、FP32 或 UE8M0 | 隐式零或 INT8 zero |
 | FP4 E2M1 | BF16、FP32、UE8M0 或 NVFP4 | 隐式零 |
 | FP8 E4M3FN | BF16、FP32 或 UE8M0 | 隐式零 |
-| 原始 BF16 | 无，原始高低字节同拍输入 | 无 |
 
-D1 锁存实际参数，valid 与目标权重 Buffer 传到 D5。不同格式可逐拍切换。缺少必需字节、未初始化、同组读写、保留编码或模式组合非法均置 fault。见 [反量化入口约定](mxm_weight_ingress.md)。
+量化路径在 D1 锁存参数，D5 写入。缺少必需字节、参数未初始化、同组读写、保留编码、非法模式和混合路径写口冲突均置 fault。见 [权重入口约定](mxm_weight_ingress.md)。
 
 ### 后端队列：默认13位
 
@@ -83,8 +83,7 @@ D1 锁存实际参数，valid 与目标权重 Buffer 传到 D5。不同格式可
 
 不含COUNT、版本位或保留位。地址位宽 `A=max(1,$clog2(DEPTH))`，总宽度为 `A+3`。
 一般布局为 `out_bf16[A+2] / address[A+1:2] / opcode[1:0]`。
-每拍由编译器直接提供实际地址，不再保存base_address、不再生成批次index，
-也不再使用base+index加法器。默认深度1024映射到两个512×256bit Bank：
+每拍由编译器直接提供实际地址。默认深度1024映射到两个512×256bit Bank：
 最低地址位选择Bank，余下9位选择Bank内位置。
 四种操作统一检查address<DEPTH；非2的幂深度的多余编码被拒绝。
 DIRECT_OUT的地址是结果批次标识，不是最终输出目的地。
@@ -97,12 +96,10 @@ STORE/ACC_STORE的out_bf16必须为0，违规置fault。
 
 默认深度16时，五条FIFO的指令数据位为 `16×(7+2+5+3+13)=480bit`；
 这是指令payload，不包含指针、valid和控制，也不代表整体面积或功耗比例。
-旧17/8/23位及7/8/13位格式与新7/2/13位格式不兼容，禁止靠截断转换。
 
 ## 固定延迟的指令传播
 
-`lpu_mxm_instruction_wave` 不再保存duration、remaining、批次index、pending或传播年龄。
-每拍推进指令和发射有效位；有效位为0传播空拍，指令内容相同仍能连续更新。
+`lpu_mxm_instruction_wave` 每拍推进指令和发射有效位。有效位为0传播空拍，指令内容相同仍能连续更新。
 
 ```text
 SL0本地寄存器 → 中继1 → 中继2 → SL1本地寄存器

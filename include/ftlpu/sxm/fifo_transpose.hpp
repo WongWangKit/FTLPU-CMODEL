@@ -1,6 +1,7 @@
 #pragma once
 #include "ftlpu/core/stream_port.hpp"
-#include "ftlpu/sxm/fifo_timing.hpp"
+#include "ftlpu/sxm/transpose_shift_array.hpp"
+#include "ftlpu/sxm/stream_port_map.hpp"
 #include "ftlpu/sxm/instruction.hpp"
 #include <array>
 #include <deque>
@@ -12,7 +13,8 @@ namespace ftlpu {
 class SxmFifoTranspose {
     static constexpr int S = sxm_fifo::superlanes, K = sxm_fifo::lanes;
     static_assert(S > 0 && K > 0);
-    using Pair = std::array<StreamTileSegment, 2>;
+    using Pair = SxmTransposeShiftArray::Planes;
+    using Direction = SxmTransposeShiftArray::Direction;
     struct Packet {
         Pair data;
         int target, position;
@@ -34,14 +36,12 @@ class SxmFifoTranspose {
     struct Command {
         std::size_t start;
         StreamId src, dst;
-        int first_bank;
+        int first_direction;
     };
-    using Bank = std::array<Pair, K>;
-    std::array<std::array<Bank, 2>, S> banks_;
     std::array<Delay, S> before_, after_;
     std::array<Wave, sxm_fifo::exchange_stages> stages_{};
     std::deque<Command> commands_;
-    int next_bank_{};
+    int next_direction_{};
 
     // For an ingress wave emitted at t, source s and target d obey
     // t = issue + K + K*(s+d) + local_column. Two overlapping
@@ -103,7 +103,11 @@ public:
             after_[sl].slots.resize(sxm_fifo::output_delay(sl));
         }
     }
-    static bool accepts(const SxmInstruction& op) { return op.is_fifo_transpose(); }
+    static bool accepts(const SxmInstruction& op) {
+        if (op.opcode != SxmOpcode::FifoTranspose) return false;
+        op.validate_stream_operation();
+        return true;
+    }
     bool idle() const { return commands_.empty(); }
     bool can_issue(const SxmInstruction& op, std::size_t t) const {
         return accepts(op) && (idle() || t >= commands_.back().start + sxm_fifo::width);
@@ -112,32 +116,51 @@ public:
         if (!accepts(op)) throw std::invalid_argument("SXM supports only a complete FIFO transpose on two byte streams");
         if (!can_issue(op,t)) throw std::logic_error("SXM FIFO transpose input busy");
         commands_.push_back({t,StreamId::from_packed(op.src_streams[0].stream),
-                               StreamId::from_packed(op.dst_streams[0].stream), next_bank_});
-        next_bank_ = (next_bank_ + S) % 2;
+                               StreamId::from_packed(op.dst_streams[0].stream), next_direction_});
+        next_direction_ = (next_direction_ + S) % 2;
     }
-    template<class Ports>
-    void clock(StreamRegisterFabric& fabric, const Ports& ports, std::size_t t) {
+    // The local block array is shared with LocalTranspose. Every K rows
+    // change shift direction, draining the previous block into the FIFOs.
+    void clock(StreamRegisterFabric& fabric, const SxmStreamPortMap& ports, std::size_t t,
+               std::array<SxmTransposeShiftArray, S>& arrays) {
         if (idle()) return;
-        Wave input{};
+        std::array<const Command*, S> fills{}, drains{};
         for (const auto& cmd : commands_) {
-            for (int sl=0; sl<S; ++sl) {
-                if (t<cmd.start+sl) continue;
-                const auto row=t-cmd.start-sl;
-                if (row<sxm_fifo::width) {
-                    StreamInputPort port(fabric,ports.input_column(cmd.src.direction()),cmd.src.direction(),"FIFO transpose");
-                    for (int p=0;p<2;++p) if (!port.segment_valid(sl,cmd.src.index()+p))
-                        throw std::logic_error("SXM FIFO transpose scheduled input missing");
-                    auto& bank=banks_[sl][(cmd.first_bank + row/K)%2];
-                    for (int p=0;p<2;++p) bank[row%K][p]=port.consume_segment(sl,cmd.src.index()+p);
+            for (int sl = 0; sl < S; ++sl) {
+                if (t < cmd.start + sl) continue;
+                const auto row = t - cmd.start - sl;
+                if (row < sxm_fifo::width) {
+                    fills[sl] = &cmd;
+                    // Validate the entire wave before consuming any SR cells.
+                    StreamInputPort port(fabric,ports.input_column(cmd.src.direction()),
+                                         cmd.src.direction(),"FIFO transpose");
+                    for (int p = 0; p < 2; ++p)
+                        if (!port.segment_valid(sl, cmd.src.index() + p))
+                            throw std::logic_error("SXM FIFO transpose scheduled input missing");
                 }
-                if (row>=K && row<sxm_fifo::width+K) {
-                    const int local=int(row)-K, group=local/K;
-                    const auto& bank=banks_[sl][(cmd.first_bank + group)%2];
-                    Packet packet{{},group,sl,cmd.dst};
-                    for (int p=0;p<2;++p) for (int i=0;i<K;++i)
-                        packet.data[p][i]=bank[i][p][local%K];
-                    input[sl].emplace(std::move(packet));
-                }
+                if (row >= K && row < sxm_fifo::width + K) drains[sl] = &cmd;
+            }
+        }
+        Wave input{};
+        for (int sl = 0; sl < S; ++sl) {
+            const auto* fill = fills[sl];
+            const auto* drain = drains[sl];
+            if (!fill && !drain) continue;
+            const auto* cmd = fill ? fill : drain;
+            const auto group = (t - cmd->start - sl) / K;
+            const auto direction = (cmd->first_direction + group) % 2
+                ? Direction::Left : Direction::Up;
+            Pair data{};
+            if (fill) {
+                StreamInputPort port(fabric, ports.input_column(fill->src.direction()),
+                                     fill->src.direction(), "FIFO transpose");
+                for (int p = 0; p < 2; ++p)
+                    data[p] = port.consume_segment(sl, fill->src.index() + p);
+            }
+            auto shifted = arrays[sl].clock(direction, data);
+            if (drain) {
+                const int target = static_cast<int>((t - drain->start - sl - K) / K);
+                input[sl].emplace(Packet{std::move(shifted), target, sl, drain->dst});
             }
         }
         for (int sl=0;sl<S;++sl) input[sl]=before_[sl].clock(std::move(input[sl]));
@@ -148,7 +171,8 @@ public:
             StreamOutputPort port(fabric,ports.output_column(out->dest.direction()),out->dest.direction(),"FIFO transpose");
             for (int p=0;p<2;++p) port.write_segment(sl,out->dest.index()+p,out->data[p]);
         }
-        if (t+1==commands_.front().start+sxm_fifo::execution_cycles) commands_.pop_front();
+        if (t + 1 == commands_.front().start + sxm_fifo::execution_cycles)
+            commands_.pop_front();
     }
 };
-}
+} // namespace ftlpu

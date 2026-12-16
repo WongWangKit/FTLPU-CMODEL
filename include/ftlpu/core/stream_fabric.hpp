@@ -466,7 +466,6 @@ private:
         None,
         MemRead,
         Sxm,
-        SxmBlock,
         External,
         C2c,
         Other,
@@ -522,8 +521,7 @@ private:
         const std::string_view name = producer != nullptr
             ? std::string_view(producer) : std::string_view {};
         if (name == "MEM Read") return ProducerKind::MemRead;
-        if (name == "SXM") return ProducerKind::Sxm;
-        if (name == "SXM parallel block output") return ProducerKind::SxmBlock;
+        if (name == "SXM" || name == "SXM stream result") return ProducerKind::Sxm;
         if (name == "external stream input") return ProducerKind::External;
         if (name.find("c2c") != std::string_view::npos
             || name.find("C2C") != std::string_view::npos)
@@ -537,7 +535,6 @@ private:
         case ProducerKind::None: return "none";
         case ProducerKind::MemRead: return "MEM Read";
         case ProducerKind::Sxm: return "SXM";
-        case ProducerKind::SxmBlock: return "SXM parallel block output";
         case ProducerKind::External: return "external stream input";
         case ProducerKind::C2c: return "C2C";
         case ProducerKind::Other: return "other functional producer";

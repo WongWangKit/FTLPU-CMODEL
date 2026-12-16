@@ -1,7 +1,6 @@
 #include "ftlpu/c2c/ddr4.hpp"
 #include "ftlpu/c2c/link.hpp"
 #include "ftlpu/icu/distributed_queue.hpp"
-#include "ftlpu/mxm/accumulator.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -17,39 +16,6 @@ void require(bool condition, const char* message)
 int main() try
 {
     using namespace ftlpu;
-    const auto address = hw::kMxmAccumulatorRows - 1;
-    const auto column = hw::kMxmSupercellsPerPlane - 1;
-    const auto iw = MxmControlInstruction::IWDirect16(1, column);
-    require(isa::decode_mxm_instruction(isa::encode_mxm_instruction(iw)).weight_column == column,
-        "FU lost the highest MXM supercell column");
-    const auto compute = MxmControlInstruction::Compute(1, 0, 0, address, 1,
-        MxmAccumulatorDestination::Stream, MxmDataFormat::BFloat16, false,
-        MxmAccumulatorOutputFormat::BFloat16);
-    const auto decoded = isa::decode_mxm_instruction(isa::encode_mxm_instruction(compute));
-    require(decoded.accumulator_address == address && !decoded.accumulator_clear
-        && decoded.accumulator_output_format == MxmAccumulatorOutputFormat::BFloat16,
-        "FU accumulator address overlapped stride or control fields");
-    const auto read = MxmControlInstruction::AccumulatorRead(address,0,false);
-    require(isa::decode_mxm_instruction(isa::encode_mxm_instruction(read)).accumulator_address == address,
-        "FU accumulator-read lost its highest address");
-    const auto streamAddress = address - (column + hw::kMxmIsColumns - 1) / hw::kMxmSupercellsPerPlane;
-    const auto stream = MxmControlInstruction::IsStreamCompute(0,0,
-        MxmDataFormat::BFloat16,streamAddress,column,MxmAccumulatorDestination::Sram,false,MxmIsMode::Block);
-    const auto decodedStream = isa::decode_mxm_instruction(isa::encode_mxm_instruction(stream));
-    require(decodedStream.accumulator_address == streamAddress && decodedStream.weight_column == column
-        && decodedStream.data_format == MxmDataFormat::BFloat16 && !decodedStream.accumulator_clear,
-        "FU stream-compute fields overlapped after widening");
-    const auto half = static_cast<std::int64_t>(hw::kMxmAccumulatorRows / 2);
-    MxmAccumulator accumulator;
-    MxmAccumulator::Segment segment{};
-    segment.fill(2.5f);
-    accumulator.accumulate(address,column,segment);
-    require(accumulator.read(address,column)==segment && accumulator.value(address,hw::kMxmColumns-1)==2.5f,
-        "last context/column is not physically backed by accumulator storage");
-    bool rejected = false;
-    try { accumulator.accumulate(hw::kMxmAccumulatorRows, column, segment); }
-    catch (const std::out_of_range&) { rejected = true; }
-    require(rejected, "accumulator accepted the first row beyond configured capacity");
     C2cVector vector;
     vector.vector_tag=91;
     for (std::size_t i=0;i<hw::kPhysicalVectorBytes;++i)
@@ -111,7 +77,6 @@ int main() try
         && independent.read_bytes_transferred()==2*hw::kPhysicalVectorBytes,
         "per-lane arbitration unnecessarily serialized independent C2C lanes");
     std::cout << "wide_transport_codec_test passed: lanes=" << hw::kPhysicalVectorBytes
-        << " address_bits=" << hw::kMxmAccumulatorAddressBits << " column_bits=" << hw::kMxmColumnBits
         << " c2c_beats=" << beats << '\n';
     return 0;
 } catch (const std::exception& error) {

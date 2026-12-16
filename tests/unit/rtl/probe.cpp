@@ -1,4 +1,4 @@
-#include "ftlpu/mem/bank_column.hpp"
+#include "ftlpu/cmodel.hpp"
 #include "ftlpu/mxm/native_core.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
 #include "ftlpu/vxm/native_datapath.hpp"
@@ -121,8 +121,12 @@ int main(int argc, char **argv) {
         dq.flush();
       WeightDequantizer::Input i;
       if (run && !reset) {
-        if (request)
-          i.dequant = DequantInstruction::decode(dq_word);
+        if (request) {
+          // This probe drives the raw RTL pins, including the illegal 111
+          // stimulus. The program decoder would reject it before the DUT.
+          if (dq_word > 7) throw std::invalid_argument("dequant pin width");
+          i.dequant = DequantInstruction{WeightFormat(dq_word >> 1), bool(dq_word & 1)};
+        }
         if (load)
           i.load = ParamLoadInstruction::decode(param_word);
         i.weight_buffer = wb;
@@ -271,7 +275,8 @@ int main(int argc, char **argv) {
     const auto rows = unsigned(std::stoi(argv[2]));
     auto cfg = Config::profile(rows * 8);
     cfg.mem_depth = 64;
-    MemBankColumn mem(cfg);
+    ftlpu::CModel model(cfg);
+    auto& mem = model.mem();
     std::ofstream output(argv[3]);
     const unsigned s = 32 + 3 * (rows - 1) + 2,
                    short_start = s + 32 + 2 * (rows - 1);
@@ -289,7 +294,7 @@ int main(int argc, char **argv) {
         q = 0x40000000 | ((t - short_start - 64) << 15) | (6 << 3);
       if (t == 245)
         q = 0;
-      std::vector<MemBankColumn::Stream> stream(rows);
+      std::vector<MemPort::Stream> stream(rows);
       for (unsigned r = 0; r < rows; ++r)
         stream[r] = {((t + r) % 13) != 0,
                      0x1020304050607080ull ^

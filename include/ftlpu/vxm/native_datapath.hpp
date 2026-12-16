@@ -18,6 +18,12 @@ enum class VxmOperation : std::uint8_t {
   Special1,
   Log
 };
+constexpr unsigned vxm_operation_cycles(VxmOperation op) {
+  if (op == VxmOperation::Multiply) return hw::config::kVxmMultiplyCycles;
+  return op >= VxmOperation::Special0 ? hw::config::kVxmSpecialCycles
+                                    : hw::config::kVxmBasicCycles;
+}
+
 struct VxmGlobalConfig {
   bool right_to_left = false;
   unsigned chain = 0, active_width = 0;
@@ -264,14 +270,16 @@ inline std::uint32_t coefficient_multiply(std::uint32_t stored,
   return f == Format::Fp16 ? round(result, f) : result;
 }
 } // namespace vxmath
+static_assert(hw::config::kVxmLutEntries == 64 && hw::config::kVxmLutFunctions == 4,
+              "VXM uses a six-bit address and four function banks");
 struct LutBank {
   bool configured = false;
   std::uint16_t minimum = 0, width = 0x3c00;
-  std::array<std::uint64_t, 64> row{};
+  std::array<std::uint64_t, hw::config::kVxmLutEntries> row{};
 };
 // Physically independent per-lane storage. Tile configuration may broadcast
 // writes; no shared_ptr or shared request port across different lanes.
-using LaneLuts = std::array<LutBank, 4>;
+using LaneLuts = std::array<LutBank, hw::config::kVxmLutFunctions>;
 class VxmArithmetic {
 public:
   static bool requires_lut(unsigned function, Format f, std::uint32_t raw) {
@@ -540,11 +548,10 @@ public:
         throw std::logic_error("VXM request while ALU not ready");
       const auto &r = *request;
       Result y{0, r.tag, false};
-      unsigned latency = 1;
+      const unsigned latency = vxm_operation_cycles(r.operation);
       if (unsigned(r.operation) <= 5)
         y.bits = vxmath::basic(r.operation, r.format, r.lhs, r.rhs);
       else {
-        latency = 8;
         if (stage_ % 4 == 1 && r.operation == VxmOperation::Special0)
           y.bits = VxmArithmetic::exp(r.format, r.lhs, luts[0], y.fault);
         else if (stage_ % 4 == 3 && r.operation == VxmOperation::Special0)
@@ -559,8 +566,6 @@ public:
           throw std::invalid_argument(
               "unsupported special opcode at physical stage");
       }
-      if (r.operation == VxmOperation::Multiply)
-        latency = 2;
       if (latency == 1) {
         if (result)
           throw std::logic_error("VXM completing output collision");

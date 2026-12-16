@@ -54,9 +54,7 @@ public:
         bool capture_mem_trace{false};
     };
 
-    explicit TspSliceSystem(
-        SystemHardwareConfiguration hardware = {},
-        SxmTransposeArchitecture sxm_architecture = kDefaultSxmArchitecture)
+    explicit TspSliceSystem(SystemHardwareConfiguration hardware = {})
         : hardware_configuration_(hardware)
         , stream_layout_(make_configured_stream_layout())
         , active_stream_routes_ {
@@ -72,8 +70,8 @@ public:
             StreamRegisterFabric(stream_layout_.topology.column_count()),
         }
         , sxms_ {
-            SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
-            SxmSlice(stream_layout_.sxm_ports,sxm_architecture),
+            SxmSlice(stream_layout_.sxm_ports, SystemHardwareConfiguration::sxm_transpose_architecture),
+            SxmSlice(stream_layout_.sxm_ports, SystemHardwareConfiguration::sxm_transpose_architecture),
         }
     {
         if (stream_layout_.vxm_input.column != stream_layout_.vxm_output.column)
@@ -317,14 +315,6 @@ public:
                                    std::uint16_t minimum=0, std::uint16_t width=0x3c00)
     {
         vxm_.configure_native_lut(bank,row,word,minimum,width);
-    }
-
-    void initialize_vxm_lut(
-        VxmSpecialAluOpcode opcode,
-        VxmLutConfig config,
-        const std::vector<VxmLutEntry>& entries)
-    {
-        vxm_.configure_special_lut(opcode, config, entries);
     }
 
     void configure_vxm_input_group_source(
@@ -707,7 +697,6 @@ private:
         for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
             try {
                 auto& fabric = streams_[hemisphere];
-                sxms_[hemisphere].set_trace_enabled(sinks.sxm != nullptr);
                 if (sinks.mem != nullptr) {
                     *sinks.mem << "mem." << hemisphere_short_name(static_cast<Hemisphere>(hemisphere))
                                << " cycle " << cycle_ << '\n';
@@ -892,9 +881,9 @@ private:
         }
 
         for (std::size_t group = 0;
-             group < VxmLane::kStreamGroupCount;
+             group < VxmInputBuffer::kGroupCount;
              ++group) {
-            const auto base = group * VxmLane::kStreamGroupBytes;
+            const auto base = group * VxmInputBuffer::kGroupBytes;
             if (!(*required_streams)[base]
                 && !(*required_streams)[base + 1]) {
                 continue;
@@ -906,7 +895,7 @@ private:
                  lane < hw::kLanesPerTile;
                  ++lane) {
                 for (std::size_t byte = 0;
-                     byte < VxmLane::kStreamGroupBytes;
+                     byte < VxmInputBuffer::kGroupBytes;
                      ++byte) {
                     if (!fabric.cell(
                             stream_layout_.vxm_input.column,
@@ -933,7 +922,7 @@ private:
         if (!required.has_value() || !(*required)[stream]) {
             return false;
         }
-        const auto group = stream / VxmLane::kStreamGroupBytes;
+        const auto group = stream / VxmInputBuffer::kGroupBytes;
         return vxm_.input_group_source(group) == source;
     }
 
@@ -952,8 +941,8 @@ private:
                     *sinks.vxm << "  MEM.edge -> VXM tile " << tile
                                << " incomplete:";
                     for (std::size_t group = 0;
-                         group < VxmLane::kStreamGroupCount; ++group) {
-                        const auto base = group * VxmLane::kStreamGroupBytes;
+                         group < VxmInputBuffer::kGroupCount; ++group) {
+                        const auto base = group * VxmInputBuffer::kGroupBytes;
                         if (!(*required)[base] && !(*required)[base + 1])
                             continue;
                         const auto source = vxm_.input_group_source(group);
@@ -963,7 +952,7 @@ private:
                         for (std::size_t lane = 0;
                              lane < hw::kLanesPerTile && !missing; ++lane) {
                             for (std::size_t byte = 0;
-                                 byte < VxmLane::kStreamGroupBytes; ++byte) {
+                                 byte < VxmInputBuffer::kGroupBytes; ++byte) {
                                 missing = !fabric.cell(
                                     stream_layout_.vxm_input.column,
                                     tile, lane,
@@ -987,9 +976,9 @@ private:
             const auto& required = *vxm_.required_streams_at(tile);
             auto required_groups = std::size_t {0};
             for (std::size_t group = 0;
-                 group < VxmLane::kStreamGroupCount;
+                 group < VxmInputBuffer::kGroupCount;
                  ++group) {
-                const auto base = group * VxmLane::kStreamGroupBytes;
+                const auto base = group * VxmInputBuffer::kGroupBytes;
                 if (required[base] || required[base + 1]) {
                     ++required_groups;
                 }
@@ -997,9 +986,9 @@ private:
             vxm_.configure_input_buffer(tile, required_groups);
 
             for (std::size_t group = 0;
-                 group < VxmLane::kStreamGroupCount;
+                 group < VxmInputBuffer::kGroupCount;
                  ++group) {
-                const auto base = group * VxmLane::kStreamGroupBytes;
+                const auto base = group * VxmInputBuffer::kGroupBytes;
                 if (!required[base] && !required[base + 1]) {
                     continue;
                 }
@@ -1015,7 +1004,7 @@ private:
                      lane < hw::kLanesPerTile;
                      ++lane) {
                     for (std::size_t byte = 0;
-                         byte < VxmLane::kStreamGroupBytes;
+                         byte < VxmInputBuffer::kGroupBytes;
                          ++byte) {
                         const auto cell = input.consume_cell(
                             tile, lane, base + byte);
