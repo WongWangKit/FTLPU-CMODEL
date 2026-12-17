@@ -1,8 +1,6 @@
 # C2C 共享 SR 接收通路
 
-外部 C2C 接口每方向可配置 1..8 条 lane，每条 lane 每 cycle 搬运一个完整的
-32-byte vector。lane ID 只是传输通道号；RX 在 MEM/C2C 边界把它映射到普通
-westbound SR。配置 8 条 lane 时默认使用 `W24..W31`。
+默认 LPU32 的 D 口和 Peer 口分别接入不同的普通 SR。绑定、方向及兼容转送见[分布式 AXI](distributed_axi.zh-CN.md)。
 
 系统不再提供直写 SRAM 或专用 C2C stream 的接收旁路：
 
@@ -26,19 +24,8 @@ runtime loader 在 launch 之前把这条两字指令插入 MEM 程序；launch 
 全局/绝对 cycle。连续 vector 因而可以每拍写一个；DDR 延迟抖动产生气泡时，
 唯一的 MEM 命令流会停在当前指令，不会读取无效 SR segment。
 
-每条 `MEM_WRITE_SYNC` 还会为 MEM ICU 保留一个静态调度 ownership window。
-如果所有 vector 提前到达并完成写入，该指令仍保持在队头直到窗口结束，保证后续
-静态时序不提前；如果数据迟到，该指令则越过窗口末尾继续占用队列，直到最后一次
-write 发出。C2C 数据仍受普通 MEM 端口、SR 生产者和路由冲突约束。page ready
-表示最后一条 MEM write 已发出，而不是 DMA 刚把最后一个 vector 送到 RX。
+普通同步写仍受 MEM 单口、SR 生产者和路由冲突约束。发出最后一条写指令不能发布页；
+要等对应代次、序号、slice 和 Bank 的最后一个 tile 实际提交。显式窗口另有限期。
 
-## DDR 时序模型
-
-DDR 是外部 backing store，不是初始化 LPU MEM 的旁路。`initialize_vector` 和
-`read_vector` 只表示 host 侧访问 DDR；进入 LPU 的数据仍必须经过 DMA、C2C、SR
-和 MEM Write。
-
-默认平台采用 500 MHz LPU 和双通道 DDR4-3200，51.2 GB/s 峰值在模型中表示为
-读写共享的 102.4 bytes/cycle 小数 token budget。默认读延迟为 35 cycle 加
-0..15 cycle 确定性抖动，写延迟为 25 cycle 加 0..10 cycle。queue depth、通道数、
-带宽、基础延迟、抖动范围和 seed 均可配置。
+DDR 服务、预取及整机时序见[分布式 AXI](distributed_axi.zh-CN.md)。host 的 `initialize_vector` 和
+`read_vector` 只访问外存，不能绕过片内路径。

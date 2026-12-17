@@ -66,7 +66,7 @@ int main() {
   std::fesetround(FE_TONEAREST);
   test_vxm_fp32_gradual_underflow();
   ftlpu::CModel native_model(Config::profile(32));
-  assert(native_model.config().mem_depth == 2048 &&
+  assert(native_model.config().mem_depth == (ftlpu::hw::kPhysicalVectorBytes==32 ? ftlpu::hw::kSramDepthRows : 2048) &&
          native_model.config().accumulator_depth == 1024);
   Macro<BackendInstruction> macro{
       3, 32, 1, {BackendOperation::Store, 0, false}, 1};

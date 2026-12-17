@@ -160,6 +160,11 @@ public:
     readiness(out_, false);
   }
   const Output &output() const { return out_; }
+  // A Load command starts a whole row transfer. The launch pulse alone
+  // is not the per-cycle load-valid seen by the dequantizer.
+  bool load_active(std::size_t row) const {
+    return remaining_.at(row) != 0 || bool(load_.row(row));
+  }
   bool idle() const {
     if (!compute_queue_.empty() || !load_queue_.empty() ||
         !parameter_queue_.empty() || !dequant_queue_.empty() ||
@@ -218,7 +223,7 @@ public:
       const auto arrival = load_.row(r);
       if (arrival)
         load_word_[r] = *arrival;
-      const bool load_active = bool(arrival) || remaining_[r] != 0;
+      const bool load_active = this->load_active(r);
       const auto &dq = dequant_.row(r);
       if (load_active != bool(dq))
         next.fault = true;

@@ -12,7 +12,7 @@ struct ExpertWeightStatistics {
 };
 
 // Area-oriented indirect control adapter. Uses the existing RX and MEM Write
-// datapaths; one RX notification/vector may be outstanding. No host pager runs.
+// datapaths; bounded waves are retired on per-tile commits, not DMA completion.
 class ExpertWeightBufferLoader final : public ExpertWeightService {
 public:
   static constexpr std::uint64_t owner = UINT64_MAX;
@@ -72,18 +72,15 @@ public:
            tag == sync_tag;
   }
   bool can_receive() const {
-    return state_ == State::Transfer && !pending_vector_ &&
+    return state_ == State::Transfer && waves_.size()<pins::d_waves &&
            received_ < segment_.vector_count;
   }
   void notify_vector(std::uint64_t vector_tag) {
     if (!can_receive())
       throw std::logic_error("weight RX without credit");
-    pending_vector_ = true;
-    write_issued_ = false;
-    pending_tag_ = vector_tag;
-    due_ = clock_ + hw::kMemEastBoundaryStreamRegisterColumn -
+    auto due=clock_ + hw::kMemEastBoundaryStreamRegisterColumn -
            (segment_.slice / hw::kMemSlicesPerGroup + 1) + 2;
-    ++received_;
+    waves_.push_back({due,vector_tag,received_++,false});
   }
   void tick(std::array<MemArrayModel, hw::kHemispheres> &mems,
             const std::array<C2cEndpoint *, hw::kHemispheres> &endpoints,
@@ -157,10 +154,11 @@ public:
         ++statistics_.wait_cycles;
         break;
       }
-      // RX is installed before DMA. Lane 0 and the configured West SR burst
-      // are reserved by the program for this serial transfer.
+      const auto pin=std::find(std::begin(pins::data_sr),std::end(pins::data_sr),segment_.fabric_stream);
+      const auto port=AxiProfile::distributed?std::size_t(pin-std::begin(pins::data_sr)):0;
+      if(port>=dma->stream_count()) throw std::invalid_argument("disabled expert D port");
       const auto rx = C2cRxIcuInstruction::Receive(
-          static_cast<Hemisphere>(segment_.hemisphere), 0,
+          static_cast<Hemisphere>(segment_.hemisphere), port,
           segment_.fabric_stream, segment_.vector_count, sync_tag,
           C2cMemNotifyRoute::Mem(static_cast<Hemisphere>(segment_.hemisphere),
                                  segment_.slice, segment_.bank));
@@ -168,38 +166,35 @@ public:
       endpoint->rx().issue(rx.to_endpoint(segment_.base_row));
       auto load =
           C2cDmaInstruction::Load(segment_.ddr_address, segment_.vector_count,
-                                  hw::kPhysicalVectorBytes, ++next_tag_, 0);
+                                  hw::kPhysicalVectorBytes, ++next_tag_, port);
+      load.station=segment_.slice*7/hw::kMemSliceColumns;
       next_tag_ += segment_.vector_count;
       load.sync_tag = sync_tag;
       dma->issue(load);
       received_ = written_ = 0;
-      pending_vector_ = false;
+      waves_.clear();
       ++statistics_.dma_segments;
       state_ = State::Transfer;
       break;
     }
     case State::Transfer: {
       auto &mem = mems[segment_.hemisphere];
-      if (pending_vector_) {
-        if (!write_issued_ && clock_ >= due_) {
-          auto write =
-              MemInstruction::Write(segment_.base_row + written_,
-                                    StreamId::West(segment_.fabric_stream));
-          write.routing_owner = owner;
-          write.routing_transfer = pending_tag_;
-          mem.enqueue_instruction(segment_.slice, segment_.bank, write);
-          write_issued_ = true;
-        } else if (write_issued_ &&
-                   mem.routing_commit_count(owner, pending_tag_) ==
-                       hw::kTileRows &&
-                   mem.routing_bank_idle(segment_.slice, segment_.bank)) {
-          mem.retire_routing_commit(owner, pending_tag_);
-          pending_vector_ = false;
-          ++written_;
-          ++statistics_.committed_vectors;
-        }
+      for(auto& wave:waves_) if(!wave.issued && clock_>=wave.due) {
+          auto write=MemInstruction::Write(segment_.base_row+wave.index,
+                                          StreamId::West(segment_.fabric_stream));
+          write.routing_owner=owner;
+          write.routing_transfer=wave.tag;
+          mem.enqueue_instruction(segment_.slice,segment_.bank,write);
+          wave.issued=true;
+          break;
       }
-      if (written_ == segment_.vector_count && !pending_vector_ &&
+      while(!waves_.empty() && waves_.front().issued &&
+            mem.routing_commit_count(owner,waves_.front().tag)==hw::kTileRows) {
+          mem.retire_routing_commit(owner,waves_.front().tag);
+          waves_.pop_front(); ++written_; ++statistics_.committed_vectors;
+      }
+      if (written_ == segment_.vector_count && waves_.empty() &&
+          mem.routing_bank_idle(segment_.slice,segment_.bank) &&
           dmas[segment_.hemisphere]->drained() &&
           endpoints[segment_.hemisphere]->rx().idle()) {
         if (++segment_index_ == entry_[1]) {
@@ -262,10 +257,12 @@ private:
   std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> banks_;
   std::optional<std::size_t> read_request_;
   std::optional<std::uint32_t> read_response_;
-  std::uint64_t clock_{}, due_{}, pending_tag_{}, next_tag_{};
+  struct Wave { std::uint64_t due,tag; std::size_t index; bool issued; };
+  std::deque<Wave> waves_;
+  std::uint64_t clock_{},next_tag_{};
   std::uint32_t field_{}, segment_index_{}, received_{}, written_{},
       resident_expert_{}, bank_xor_{};
-  bool pending_vector_{}, write_issued_{}, resident_{};
+  bool resident_{};
 };
 
 // A/B leases are independent. Only one buffer can be loading through the

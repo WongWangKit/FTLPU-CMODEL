@@ -1,5 +1,8 @@
 # Documentation layout
 
+- [新 AXI/DMA 模型：手写 CModel 程序与现有测试入门](axi_dma_quickstart.zh-CN.md)
+- [Distributed AXI: default LPU32 configuration, timing and test evidence](distributed_axi.zh-CN.md).
+
 - [FU programs and issue paths](fu_instruction_frontends.zh-CN.md) covers MXM, MEM, VXM, SXM and MoE.
 - [Hardware configuration](hardware_configuration.zh-CN.md) describes the shared JSON and the two SXM architectures.
 - [Team merge-audit commands](github-merge-audit-commands.md): check current implementation

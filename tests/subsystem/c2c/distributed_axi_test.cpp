@@ -1,0 +1,523 @@
+#include "ftlpu/system/dual_chip_c2c_system.hpp"
+#include <fstream>
+#include <iostream>
+#include <memory>
+using namespace ftlpu;
+namespace {
+void check(bool b,const char* s) {if(!b) throw std::runtime_error(s);}
+template<class F> void rejects(F f) {
+    try { f(); } catch(const std::exception&) {return;}
+    throw std::runtime_error("invalid request accepted");
+}
+C2cVector pattern(unsigned n) {
+    C2cVector v;
+    for(unsigned t=0;t<4;++t) for(unsigned l=0;l<8;++l)
+        v.payload[t][l]=1+(13*n+8*t+l)%253;
+    return v;
+}
+void service() {
+    Ddr4Config cfg;
+    cfg.ports=44;cfg.locality=false;
+    cfg.read_latency_cycles=cfg.write_latency_cycles=0;
+    cfg.read_latency_jitter_cycles=cfg.write_latency_jitter_cycles=0;
+    for(unsigned mode=0;mode<3;++mode) {
+        Ddr4Model d(cfg);
+        for(unsigned p=0;p<44;++p) {
+            auto a=512*p+256*(mode==2?0:p%2);
+            if(mode==1 && p>=22) d.request_write(a,pattern(p),2*p+1);
+            else d.request_read(a,2*p);
+        }
+        d.tick();
+        check(d.grants().size()==(mode==2?22:44),"capacity");
+        std::cout<<"DDR mode="<<mode<<" bytes="<<d.bytes_transferred()<<'\n';
+    }
+    cfg.locality=true;
+    Ddr4Model d(cfg);
+    for(auto a:{0u,32u,256u,262144u}) d.request_read(a);
+    for(unsigned i=0;i<20;++i) d.tick();
+    auto& h=d.histogram();
+    check(h.at({false,0,1,0,4})==1 && h.at({false,0,0,0,0})==1 &&
+          h.at({false,0,1,2,7})==1 && h.at({false,0,2,0,10})==1,"conditional latency");
+    cfg.locality=false;cfg.peak_bandwidth_bytes_per_second=51200000000ULL;
+    Ddr4Model fixture(cfg);
+    for(unsigned p=0;p<32;++p) fixture.request_read(p*256);
+    for(unsigned i=0;i<5;++i) {
+        fixture.tick();
+        for(unsigned c=0;c<2;++c) {
+            unsigned n=0;
+            for(auto g:fixture.grants()) n+=g.channel==c;
+            auto phase=(i+2*c)%5;
+            check(n==1+(phase==1 || phase==3 || phase==4),"fixture service phase");
+        }
+    }
+}
+void read_order() {
+    struct Result {std::size_t hol,cycles; std::vector<unsigned> ids;};
+    auto run=[](bool ordered,unsigned stride) {
+        Ddr4Config cfg;
+        cfg.locality=false;
+        cfg.oldest_ready=ordered;
+        Ddr4Model d(cfg);
+        C2cDmaEngine m(d,128);
+        AxiLimits a;
+        a.rid_base=128;
+        a.registered_credit=true;
+        m.configure(a);
+        constexpr unsigned n=512;
+        for(unsigned j=0;j<n;++j)d.initialize_vector(j*stride,pattern(j));
+        m.issue(C2cDmaInstruction::Load(0,n,stride));
+        Result result{};
+        unsigned got=0;
+        std::array<unsigned,24> beats{};
+        for(unsigned t=0;t<3000 && got<n;++t) {
+            d.ready(0).ar=t!=3 && t!=4;
+            d.ready(0).r=t%31!=0;
+            m.tick();
+            if(m.receive_ready() && t%19!=0) {
+                auto v=m.pop_received();
+                check(v.payload==pattern(got).payload && v.vector_tag==got,"RX reordered");
+                ++got;
+            }
+            d.tick();
+            for(auto g:d.grants()) {
+                check(g.id>=128 && g.id<152,"RID namespace");
+                auto& count=beats[g.id-128];
+                check(g.burst_last==(++count==(stride==32?32:1)),"RLAST");
+                if(g.burst_last) count=0;
+                result.ids.push_back(g.id);
+            }
+        }
+        check(got==n && d.drained() && m.drained() && m.counters().peak_rx<=128,"RX drain");
+        result.hol=m.counters().hol_wait;
+        result.cycles=d.cycle();
+        return result;
+    };
+    auto rr=run(false,32),age=run(true,32);
+    check(age.hol<rr.hol && age.cycles<rr.cycles,"burst head starvation");
+    auto single=run(false,64),other=run(true,64);
+    check(single.ids==other.ids && single.cycles==other.cycles,"single-beat arbitration changed");
+    std::cout<<"R order: cycles "<<rr.cycles<<" -> "<<age.cycles<<" HOL "<<rr.hol<<" -> "<<age.hol<<'\n';
+}
+void nominal_timing() {
+    Ddr4Config cfg;
+    cfg.locality=false;
+    for(bool write:{false,true}) {
+        Ddr4Model d(cfg);
+        C2cDmaEngine m(d);
+        if(write) {
+            m.issue(C2cDmaInstruction::Store(0));
+            m.send(pattern(37));
+        } else m.issue(C2cDmaInstruction::Load(0));
+        unsigned issue=0,service=0,completed=0;
+        for(unsigned t=0;t<100 && !m.idle();++t) {
+            m.tick();
+            if(m.idle()) completed=t;
+            d.tick();
+            if(!d.grants().empty()) {
+                issue=d.grants()[0].issue;
+                service=t;
+            }
+        }
+        check(m.idle() && completed-issue==(write?25:35) && service-issue==(write?0:34),
+              "registered response timing");
+        std::cout<<(write?"WLAST-to-B=":"AR-to-R=")<<completed-issue<<'\n';
+    }
+    cfg.read_latency_cycles=cfg.write_latency_cycles=0;
+    cfg.read_latency_jitter_cycles=cfg.write_latency_jitter_cycles=0;
+    cfg.locality=true;
+    cfg.row_penalty={};cfg.route_penalty={};
+    Ddr4Model d(cfg);
+    d.request_read(0);d.request_write(32,pattern(0));
+    d.tick();
+    check(d.grants().size()==1 && !d.grants()[0].write,"read/write turnaround");
+    d.tick();check(d.grants().empty(),"missing direction wait");
+    d.tick();check(d.grants().size()==1 && d.grants()[0].write,"stuck direction switch");
+}
+void data() {
+    Ddr4Model d;
+    C2cDmaEngine m(d);
+    m.enable_cycle_trace();
+    rejects([&]{m.issue(C2cDmaInstruction::Store(31,1));});
+    rejects([&]{m.issue(C2cDmaInstruction::Load(32,2,16));});
+    for(unsigned i=0;i<256;++i) d.initialize_vector(i*64,pattern(i));
+    m.issue(C2cDmaInstruction::Load(0,64,64,1));
+    m.issue(C2cDmaInstruction::Load(4096,192,64,65));
+    unsigned n=0,streak=0,best=0;
+    for(unsigned t=0;t<2000 && n<256;++t) {
+        m.tick();
+        if(m.last_read_request()) best=std::max(best,++streak);else streak=0;
+        d.tick();
+        if(t>500 && m.receive_ready()) {
+            auto v=m.pop_received();
+            check(v.payload==pattern(n).payload && v.vector_tag==n+1,"reorder or data loss");++n;
+        }
+    }
+    check(n==256 && m.drained() && best>=16 && m.counters().peak_reads==24 &&
+          m.counters().peak_rx==128 && m.counters().rx_wait,"read credits");
+    std::cout<<"stride AR streak="<<best<<" O="<<m.counters().peak_reads
+             <<" RX="<<m.counters().peak_rx<<" HOL="<<m.counters().hol_wait<<'\n';
+    for(auto count:{1u,31u,32u,33u,128u}) {
+        m.reset(); d.reset_execution_state();
+        const unsigned a=4096-32;
+        d.initialize_vector(a-32,pattern(221));
+        d.initialize_vector(a+count*32,pattern(222));
+        m.issue(C2cDmaInstruction::Store(a,count));
+        unsigned sent=0;
+        for(unsigned t=0;t<2000 && !m.drained();++t) {
+            if(sent<count && m.can_send()) {m.send(pattern(sent));++sent;}
+            m.tick();d.tick();
+        }
+        check(m.drained() && m.counters().b==1+(count-1+31)/32,"AW carry or missing B");
+        for(unsigned i=0;i<count;++i)
+            check(d.read_vector(a+i*32).payload==pattern(i).payload,"store data");
+        check(d.read_vector(a-32).payload==pattern(221).payload &&
+              d.read_vector(a+count*32).payload==pattern(222).payload,"store escaped extent");
+        m.issue(C2cDmaInstruction::Load(a,count));
+        n=0;
+        for(unsigned t=0;t<2000 && !m.drained();++t) {
+            m.tick();d.tick();
+            if(m.receive_ready()) check(m.pop_received().payload==pattern(n++).payload,"read burst");
+        }
+        check(n==count && m.counters().ar==m.counters().aw,"4KiB split");
+    }
+    m.reset();d.reset_execution_state();
+    C2cVector index{};index.payload[0][4]=3;
+    d.initialize_vector(0,index);d.initialize_vector(1024+3*512,pattern(19));
+    auto indexed=C2cDmaInstruction::Load(1024);
+    indexed.indexed=true;indexed.index_address=4;indexed.index_limit=4;
+    m.issue(indexed);
+    for(int t=0;t<200 && !m.receive_ready();++t){m.tick();d.tick();}
+    check(m.pop_received().payload==pattern(19).payload && d.read_bytes_transferred()==64,"metadata");
+    indexed.index_limit=3;
+    rejects([&]{m.issue(indexed);for(int t=0;t<200;++t){m.tick();d.tick();}});
+}
+void stalls() {
+    Ddr4Model d;
+    C2cDmaEngine m(d);
+    auto& ready=d.ready(0);
+    ready.ar=false;ready.aw=false;ready.r=false;ready.b=false;
+    m.issue(C2cDmaInstruction::Store(0,1));
+    m.issue(C2cDmaInstruction::Load(0,1));
+    m.send(pattern(37));
+    for(int i=0;i<20;++i){m.tick();d.tick();}
+    check(m.counters().w_before_aw==1 && !m.counters().aw && !d.bytes_transferred(),"write skid");
+    ready.w=false;ready.aw=true;
+    for(int i=0;i<100;++i){m.tick();d.tick();}
+    check(d.write_bytes_transferred()==32 && !m.counters().b && !m.counters().ar,"B or alias violation");
+    ready.b=true;
+    for(int i=0;i<10;++i){m.tick();d.tick();}
+    check(m.counters().b==1 && m.counters().addr_wait && !m.counters().ar,"held AR changed state");
+    ready.ar=true;
+    for(int i=0;i<100;++i){m.tick();d.tick();}
+    check(!d.read_bytes_transferred() && !m.receive_ready(),"R stalled");
+    ready.r=true;
+    for(int i=0;i<5;++i){m.tick();d.tick();}
+    check(m.pop_received().payload==pattern(37).payload && m.drained(),"post-stall data");
+    ready.w=true;
+    m.reset();d.reset_execution_state();
+    m.issue(C2cDmaInstruction::Load(0,32));
+    m.issue(C2cDmaInstruction::Load(1024,32));
+    for(int i=0;i<5;++i){m.tick();d.tick();}
+    check(m.counters().ar==2 && m.counters().r==0,"second load serialized");
+    for(int i=0;i<500 && !m.idle();++i){m.tick();d.tick();}
+    check(m.receive_queue_size()==64 && m.completions().size()==2,"context credit leak");
+}
+void store(bool locality) {
+    constexpr auto h=Hemisphere::West;
+    constexpr unsigned port=7,slice=20,tag=0x8f01,count=128;
+    NativeWindow w{1,0,1,port,slice,0,100,132,14};
+    check(w.distance()==7 && w.capacity(true)==14,"store first-launch interval");
+    Ddr4Config cfg;
+    cfg.locality=locality;
+    auto sys=std::make_unique<C2cDmaSystem>(cfg);
+    auto& icu=sys->chip().icu();
+    auto& ddr=sys->ddr4();
+    const auto queue=InstructionControlUnit::mem_queue(h,slice);
+    for(unsigned i=0;i<count;++i) for(unsigned t=0;t<4;++t) for(unsigned l=0;l<8;++l)
+        sys->chip().initialize_mem_sram_lane_byte(h,slice,t,i,l,pattern(i).payload[t][l]);
+    icu.enqueue_mem_synchronized_read(queue,MemInstruction::Read(0,StreamId::East(19)),
+                                     count,tag,0,1,count);
+    icu.enqueue_c2c_tx_raw(h,C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
+        h,port,19,count,tag,C2cMemNotifyRoute::Mem(h,slice,0))));
+    icu.enqueue_c2c_dma(h,C2cDmaInstruction::Store(0,count,32,port));
+    icu.enqueue_control(IcuLocation::C2cDma(h),IcuControlInstruction::Sync());
+    auto& ready=ddr.ready(8+port);
+    ready.aw=false;
+    unsigned consecutive=0,best=0;
+    for(unsigned t=0;t<1000;++t) {
+        if(t==150) {
+            check(icu.mem_iq(queue).synchronized_issued_count()==64 &&
+                  !ddr.write_bytes_transferred(),"TX capacity exceeded or stalled too early");
+            ready.aw=true;
+        }
+        sys->tick();
+        if(!ddr.grants().empty()) best=std::max(best,++consecutive);
+        else consecutive=0;
+        if(icu.c2c_dma_iq(h).done() && sys->dma(h).counters().b==4) break;
+    }
+    std::cout<<"D7 store locality="<<locality<<" TX=64 W_streak="<<best
+             <<" B="<<sys->dma(h).counters().b<<" cycles="<<sys->cycle()
+             <<" bytes="<<ddr.write_bytes_transferred()<<" drain="<<sys->dma(h).drained()<<'\n';
+    check((locality || best>=64) && sys->dma(h).drained() && ddr.write_bytes_transferred()==4096 &&
+          sys->dma(h).counters().b==4,"TX credit loss or write bubble");
+    for(unsigned i=0;i<count;++i) check(ddr.read_vector(i*32).payload==pattern(i).payload,
+                                      "MEM to TX transfer lost data");
+
+}
+void rates() {
+    for(unsigned den:{4u,2u,1u}) for(unsigned bytes:{256u,512u,1024u}) {
+        Ddr4Model d; C2cDmaEngine m(d,128,8);
+        AxiLimits limits;limits.denominator=den;
+        if(den==1) {rejects([&]{m.configure(limits);});limits.input_bits=512;}
+        m.configure(limits);
+        for(unsigned i=0;i<1024;++i)d.initialize_vector(32*i,pattern(i));
+        unsigned offered=0,done=0,t=0;
+        std::array<unsigned,8> pos{};
+        for(;t<5000 && done<1024;++t) {
+            if(offered<32768/bytes && m.can_issue()) {
+                m.issue(C2cDmaInstruction::Load(offered*bytes,bytes/32,32,offered*bytes/32,offered%8));
+                ++offered;
+            }
+            m.tick();d.tick();
+            for(unsigned p=0;p<8;++p) if(m.receive_ready(p)) {
+                auto v=m.pop_received(p); auto j=pos[p]++, len=bytes/32;
+                auto ix=(p+8*(j/len))*len+j%len;
+                check(v.vector_tag==ix && v.payload==pattern(ix).payload,"rate sweep data");
+                ++done;
+            }
+        }
+        check(done==1024 && m.drained(),"descriptor stalled");
+        std::cout<<"rate,1/"<<den<<','<<bytes<<','<<t<<','<<m.counters().desc_wait<<'\n';
+    }
+}
+void peer() {
+    Ddr4Config cfg;
+    cfg.oldest_ready=false;
+    cfg.peak_bandwidth_bytes_per_second=51200000000ULL;
+    auto dual=std::make_unique<DualChipC2cSystem>(C2cLinkConfig{},cfg);
+    for(unsigned chip=0;chip<2;++chip) {
+        const auto& actual=dual->system(chip).ddr4().config();
+        check(!actual.oldest_ready && actual.peak_bandwidth_bytes_per_second==
+              cfg.peak_bandwidth_bytes_per_second,"dual DDR configuration");
+    }
+    auto h=Hemisphere::East,w=Hemisphere::West;
+    auto& a=dual->chip(0);auto& b=dual->chip(1);
+    auto& other=dual->system(1);
+    auto src=pattern(82);
+    for(unsigned t=0;t<4;++t)for(unsigned l=0;l<8;++l)
+        a.initialize_mem_sram_lane_byte(h,48,t,19,l,src.payload[t][l]);
+    a.icu().enqueue_mem(InstructionControlUnit::mem_queue(h,48),
+                        MemInstruction::Read(19,StreamId::East(31)));
+    a.icu().enqueue_c2c_send(h,1,1,31);
+    rejects([&]{dual->enqueue_relay(1,{5,3,19,w,16,0,42});});
+    dual->enqueue_relay(1,{5,1,19,w,16,0,42});
+    for(unsigned i=0;i<32;++i) other.ddr4().initialize_vector(32*i,pattern(i));
+    other.submit_load(w,{1,0,1,6,18,1,0,500,32},0,0);
+    unsigned seen=0,stage=0,first=0;
+    for(unsigned t=0;t<300;++t) {
+        dual->tick();
+        if(!stage && b.read_mem_sram_lane_byte(w,16,3,42,7)) stage=t;
+        for(unsigned k=0;k<4;++k) {
+            auto& f=b.stream_fabric(w);
+            check(!f.segment_valid(4,k,StreamId::West(5)),"Peer clobbered W5");
+            if(!f.segment_valid(4,k,StreamId::West(19)))continue;
+            if(!seen) first=t;
+            check(k==seen,"Peer tile order");
+            for(unsigned l=0;l<8;++l)
+                check(f.cell(4,k,l,StreamId::West(19)).data==src.payload[k][l],"relay payload");
+            ++seen;
+        }
+    }
+    check(stage && first>stage && seen==4,"relay did not consume committed MEM");
+    check(other.ddr4().bytes_transferred()==1024 && !dual->system(0).ddr4().bytes_transferred()
+        && b.loads(w).receipts().size()==1,"Peer stole DDR or D lost progress");
+    std::cout<<"relay lane5 E31-P1-W31-MEM-W19 last_tile="<<stage<<" W19_first="<<first<<'\n';
+}
+void images(bool overlap) {
+    auto dual=std::make_unique<DualChipC2cSystem>();
+    auto* s=&dual->system(1);
+    auto& loader=s->program_loader();
+    auto native=std::make_unique<InstructionControlUnit>();
+    for(int i=0;i<64;++i) native->mem_iq(0).append_control(IcuControlInstruction::Nop(4));
+    ProgramImage a{0x1000,IcuMacroQueueKind::Mem,0,768,IcuQueueMode::Native};
+    a.transport_abi=AxiProfile::abi();
+    const auto bytes=native->read_program_image(a);
+    std::vector<ProgramImage> images;
+    for(unsigned i:{0u,1u,104u,105u,2u}) {
+        auto im=a;
+        im.queue_index=i;im.source_address=4096*(images.size()+1);
+        for(unsigned j=0;j<768;j+=32) {
+            C2cVector v;
+            for(unsigned k=0;k<32;++k)v.payload[k/8][k%8]=bytes[j+k];
+            s->ddr4().initialize_vector(im.source_address+j,v);
+        }
+        images.push_back(im);
+    }
+    const auto h=Hemisphere::East,w=Hemisphere::West;
+    if(overlap) {
+        // Encode all receiver queues before launch; runtime iMEM is immutable.
+        auto q=InstructionControlUnit::mem_queue(w,18,1);
+        const auto distance=hw::kMemEastBoundaryStreamRegisterColumn-(18/hw::kMemSlicesPerGroup+1);
+        native->enqueue_mem_synchronized_write(q,MemInstruction::Write(100,StreamId::West(18)),64,distance,1);
+        native->enqueue_c2c_receive(w,6,w,18,1,true,100,64,1,18);
+        native->enqueue_c2c_receive(w,1,w,16,0,true,42,1,1,31);
+        native->enqueue_c2c_dma(w,C2cDmaInstruction::Load(65536,64,32,0,6));
+        auto relay=InstructionControlUnit::mem_queue(w,16,0);
+        native->enqueue_control(IcuLocation::Mem(w,16,0),IcuControlInstruction::Sync());
+        native->enqueue_mem_nop(relay,7);
+        native->enqueue_mem(relay,MemInstruction::Write(42,StreamId::West(31)));
+        native->enqueue_mem_nop(relay,4);
+        native->enqueue_mem(relay,MemInstruction::Read(42,StreamId::West(19)));
+        auto stage=[&](IcuMacroQueueKind kind,std::size_t index) {
+            auto im=a;im.kind=kind;im.queue_index=index;
+            im.source_address=4096*(images.size()+1);
+            native->visit_program_queue(kind,index,false,[&](auto& queue) {
+                im.byte_count=queue.imem_occupancy()*im.word_bytes();
+            });
+            auto raw=native->read_program_image(im);
+            for(unsigned j=0;j<raw.size();j+=32) {
+                C2cVector v{};
+                for(unsigned k=0;k<32 && j+k<raw.size();++k)v.payload[k/8][k%8]=raw[j+k];
+                s->ddr4().initialize_vector(im.source_address+j,v);
+            }
+            images.push_back(im);
+        };
+        stage(IcuMacroQueueKind::Mem,q);
+        stage(IcuMacroQueueKind::Mem,relay);
+        stage(IcuMacroQueueKind::C2cRx,1);
+        stage(IcuMacroQueueKind::C2cDma,1);
+    }
+    auto invalid=a;invalid.transport_abi^=1;
+    rejects([&]{loader.submit({invalid},0);});
+    loader.submit(images,0);
+    loader.set_dependencies_ready(true);loader.start();
+    while(!loader.started()) {s->tick();check(s->cycle()<800,"I timeout");}
+    auto& records=loader.statistics().images;
+    for(unsigned i=0;i<5;++i) {
+        check(records[i].chain==i%4 && records[i].written_words==64,"chain or count");
+        check(*records[i].first_ddr_request<*records[0].image_committed,"serialized I");
+        check(s->chip().icu().read_program_image(images[i])==bytes,"I data");
+    }
+    if(!overlap) {
+        rejects([&]{s->submit_load(h,{7,0,1,6,0,0,200,1000,1},65536,0);});
+        // No stray commit owner may be installed by this rejected append.
+        rejects([&]{(void)s->chip().mem_array(h).transport_committed_segments(7,1,0,0);});
+    }
+    loader.prefetch({a},s->cycle());
+    rejects([&]{loader.activate_prefetched();});
+    if(overlap) {
+        auto& a_chip=dual->chip(0);
+        for(unsigned t=0;t<4;++t) for(unsigned l=0;l<8;++l)
+            a_chip.initialize_mem_sram_lane_byte(h,48,t,11,l,pattern(90).payload[t][l]);
+        auto send=InstructionControlUnit::mem_queue(h,48);
+        a_chip.icu().enqueue_mem_nop(send,50);
+        a_chip.icu().enqueue_mem(send,MemInstruction::Read(11,StreamId::East(31)));
+        a_chip.icu().enqueue_c2c_send(h,1,1,31);
+        for(unsigned i=0;i<64;++i) s->ddr4().initialize_vector(65536+i*32,pattern(i));
+    }
+    unsigned joint=0,peer=0,last=0;
+    while(!loader.kernel_done()) {
+        dual->tick();
+        check(s->cycle()<2000,"drain timeout");
+        if(!overlap) continue;
+        bool data=false,code=false;
+        for(auto& g:s->ddr4().grants()) (g.port>=16?code:data)=true;
+        joint+=code && data;
+        if(s->chip().read_mem_sram_lane_byte(w,18,1,3,163,7) && !last) last=s->cycle()-1;
+        auto& f=s->chip().stream_fabric(w);
+        if(f.segment_valid(4,0,StreamId::West(19))) peer=s->cycle()-1;
+    }
+    if(overlap) {
+        check(joint && peer && last,"missing concurrent traffic");
+        for(unsigned t=0;t<4;++t) for(unsigned l=0;l<8;++l) {
+            check(s->chip().read_mem_sram_lane_byte(w,16,0,t,42,l)==pattern(90).payload[t][l],"staging");
+            for(unsigned i=0;i<64;++i)
+                check(s->chip().read_mem_sram_lane_byte(w,18,1,t,100+i,l)==pattern(i).payload[t][l],"D/I data");
+        }
+        std::cout<<"joint I+D service="<<joint<<" Peer_W19="<<peer<<" D_last="
+                 <<last<<'\n';
+    }
+    auto before=loader.prefetched_statistics();
+    check(before.images[0].source_done && !before.written_words,"live slot overwritten");
+    auto end=s->cycle();loader.activate_prefetched();
+    while(!loader.ready_to_start()) {dual->tick();check(s->cycle()<3000,"staged timeout");}
+    check(*loader.statistics().first_ddr_request<end && *loader.statistics().images[0].first_write_committed>=end,
+          "prefetch missed active interval");
+    std::cout<<"I A_end="<<end<<" B_AR="<<*loader.statistics().first_ddr_request
+             <<" B_commit="<<*loader.statistics().all_images_committed<<'\n';
+}
+void native(const char* path) {
+    auto machine=std::make_unique<C2cDmaSystem>();
+    auto& s=*machine;
+    s.ddr4().dump(std::cout);std::cout<<'\n';
+    auto& chip=s.chip();
+    auto side=Hemisphere::East;
+    check(hw::kSramDepthRows==8192 && hw::kPhysicalVectorBytes==32,"default config");
+    chip.initialize_mem_sram_lane_byte(side,0,0,8191,0,123);
+    rejects([&]{chip.initialize_mem_sram_lane_byte(side,0,0,8192,0,1);});
+    check(chip.read_mem_sram_lane_byte(side,0,0,8191,0)==123,"highest legal row");
+    NativeWindow invalid{1,0,1,7,16,0,100,101,1};
+    rejects([&]{s.submit_load(side,invalid,0,0);});
+    rejects([&]{s.submit_load(side,{1,0,1,7,16,0,1,200,2},0,8191);});
+    check(s.dma(side).idle(),"rejection side effects");
+    constexpr unsigned n=128;
+    for(unsigned h=0;h<2;++h) for(unsigned p=0;p<8;++p) {
+        auto base=(8*h+p)*8192;
+        for(unsigned i=0;i<n;++i) s.ddr4().initialize_vector(base+i*32,pattern((8*h+p)*n+i));
+        s.submit_load(Hemisphere(h),{1,0,p+1,p,20+p,1,90,2000,n},base,0);
+    }
+    std::ofstream log,sr,grants;
+    if(path) {
+        log.open(path);
+        sr.open(std::string(path)+".sr.csv");
+        grants.open(std::string(path)+".ddr.csv");
+        check(log && sr && grants,"cannot open trace");
+        log<<"cycle,east_r,west_r,ch0,ch1,commit_e,commit_w\n";
+        sr<<"cycle,hemisphere,direction,native_mask,transport_mask\n";
+        grants<<"request,address,issue,due,service,port,channel,bank,row_state,distance,id,access,write\n";
+    }
+    unsigned t=0;
+    for(;t<2000;++t) {
+        s.tick();
+        unsigned ch[2]{};
+        for(auto g:s.ddr4().grants()) {
+            ++ch[g.channel];
+            if(path) grants<<g.request<<','<<g.address<<','<<g.issue<<','<<g.ready<<','<<g.service<<','
+                <<g.port<<','<<g.channel<<','<<g.bank<<','<<g.hit<<','<<g.distance<<','<<g.id<<','
+                <<g.access<<','<<g.write<<'\n';
+        }
+        // OR all valid lanes, tiles and columns after the fabric commit edge.
+        if(path) for(unsigned h=0;h<2;++h) for(unsigned dir=0;dir<2;++dir) {
+            auto& f=chip.stream_fabric(Hemisphere(h));
+            std::uint32_t busy[2]{};
+            for(unsigned k=0;k<32;++k) {
+                auto id=dir?StreamId::West(k):StreamId::East(k);
+                for(unsigned c=0;c<f.column_count();++c) for(unsigned row=0;row<hw::kTileRows;++row)
+                    for(unsigned l=0;l<hw::kLanesPerTile;++l) {
+                        const auto& x=f.cell(c,row,l,id);
+                        if(x.valid) busy[x.transport?1:0]|=std::uint32_t{1}<<k;
+                    }
+            }
+            sr<<t<<','<<h<<','<<dir<<','<<busy[0]<<','<<busy[1]<<'\n';
+        }
+        if(path) log<<t<<','<<s.dma(side).counters().r<<','<<s.dma(Hemisphere::West).counters().r
+            <<','<<ch[0]<<','<<ch[1]<<','<<chip.mem_array(side).last_transport_commit_segments()
+            <<','<<chip.mem_array(Hemisphere::West).last_transport_commit_segments()<<'\n';
+        if(chip.loads(side).receipts().size()==8 && chip.loads(Hemisphere::West).receipts().size()==8) break;
+    }
+    check(t<2000 && s.ddr4().bytes_transferred()==65536,"missing tile receipt or wrong byte count");
+    check(!path || (log && sr && grants),"trace write failed");
+    for(unsigned h=0;h<2;++h) for(unsigned p=0;p<8;++p) {
+        auto& r=chip.loads(Hemisphere(h)).receipts()[p];
+        check(r.window.sequence==p+1 && *r.first_native>=90 && *r.last_tile>*r.last_native &&
+              r.committed==n*4,"native ownership");
+        std::cout<<"receipt,"<<h<<','<<p<<','<<*r.first_native<<','<<*r.last_native<<','<<*r.last_tile<<','<<*r.retired<<'\n';
+        for(unsigned i=0;i<n;++i) for(unsigned k=0;k<4;++k) for(unsigned l=0;l<8;++l)
+            check(chip.read_mem_sram_lane_byte(Hemisphere(h),20+p,1,k,i,l)==pattern((8*h+p)*n+i).payload[k][l],"native load data");
+    }
+}
+}
+int main(int argc,char** argv) try {
+    service();read_order();nominal_timing();data();stalls();store(false);store(true);rates();peer();images(false);images(true);native(argc>1?argv[1]:nullptr);
+    std::cout<<"distributed AXI PASS\n";
+} catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

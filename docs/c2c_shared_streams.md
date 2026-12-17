@@ -1,9 +1,6 @@
 # Shared C2C Receive Path
 
-The external C2C interface has a runtime-selectable 1..8 lanes per direction.
-Each lane transfers one complete 32-byte vector per cycle. Lane IDs are
-transport channels; RX maps them onto ordinary westbound SR IDs at the
-MEM/C2C edge. With eight lanes the default mapping is `W24..W31`.
+See [distributed AXI](distributed_axi.zh-CN.md) for the LPU32 D and Peer bindings on ordinary SRs.
 
 There is no direct-to-SRAM or dedicated-stream receive path:
 
@@ -32,22 +29,9 @@ absolute cycle. Consecutive vectors therefore write one per cycle, while a DDR
 latency bubble stalls the sole MEM command stream instead of reading an invalid
 SR segment.
 
-Each `MEM_WRITE_SYNC` also reserves a statically scheduled ownership window for
-the MEM ICU. If all vectors arrive and are written early, the command remains
-at the queue head until that window expires, preserving the following static
-schedule. If data arrives late, the command keeps the queue past the reserved
-end until its final write issues. C2C traffic still obeys the ordinary MEM port,
-SR producer, and route conflicts. Page readiness means the final MEM write was
-issued, not merely that DMA delivered the final vector to RX.
+MEM ports, SR producers and route conflicts still apply. Publication requires
+the last tile commit for the matching generation, sequence, slice and bank;
+neither RX delivery nor issuing the last write is sufficient.
 
-## DDR timing model
-
-DDR is an external backing store, not an LPU-MEM initialization shortcut.
-`Ddr4Model::initialize_vector` and `read_vector` represent host-side DDR
-access; all LPU-bound data still crosses DMA, C2C, SR, and MEM Write.
-
-The default platform assumes a 500 MHz LPU and dual-channel DDR4-3200. Its
-51.2 GB/s aggregate peak is modeled as a fractional 102.4-byte-per-cycle token
-budget shared by reads and writes. Read latency is 35 cycles plus 0..15 cycles
-of deterministic jitter; write latency is 25 cycles plus 0..10 cycles. Queue
-depth, channel count, bandwidth, base latency, jitter, and seed are configurable.
+See [distributed AXI](distributed_axi.zh-CN.md) for the memory service and prefetch contract.
+Host `initialize_vector` and `read_vector` access external memory only.

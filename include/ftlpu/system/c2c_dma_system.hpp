@@ -9,8 +9,7 @@
 
 namespace ftlpu {
 
-// One chip with a DMA-controlled external C2C port on each hemisphere.
-// Both DMA engines share the modeled DDR4 command/data interface.
+// One physical clock, shared I+D service. Peer links attach independently.
 class C2cDmaSystem {
 public:
     explicit C2cDmaSystem(
@@ -48,6 +47,50 @@ public:
     const C2cDmaEngine& dma(Hemisphere hemisphere) const noexcept
     {
         return dmas_[hemisphere_index(hemisphere)];
+    }
+
+    // Both helpers below program existing iMEM queues. Reject a late plan
+    // before reserving a commit owner or appending half of the queue pair.
+    void check_receive_setup(Hemisphere h, std::size_t queue, std::size_t words) {
+        auto& icu=chip_.icu();
+        auto& mem=icu.mem_iq(queue);
+        auto& rx=icu.c2c_rx_iq(h);
+        if(icu.program_loading() || mem.cycle() || rx.cycle() ||
+           mem.imem_occupancy()+words>InstructionControlUnit::MemIcu::imem_depth ||
+           rx.imem_occupancy()>=InstructionControlUnit::C2cRxIcu::imem_depth)
+            throw std::logic_error("plan requires idle, writable MEM and RX queues with space");
+    }
+
+    // Link a timed native MEM write to the real RX queue. No host SRAM copy.
+    // The completion below is distinct from the AXI source completion.
+    void submit_load(Hemisphere h, NativeWindow w, std::uint64_t address,
+                     std::size_t row, std::size_t stride=32, std::size_t row_step=1) {
+        if(hemisphere_index(h)>=hw::kHemispheres || !AxiProfile::distributed || address%32 || !stride || stride%32 ||
+            w.port>=dma(h).stream_count() || !row_step || chip_.icu().program_loading())
+            throw std::invalid_argument("invalid D load binding");
+        auto& table=chip_.loads(h);
+        table.validate(w,cycle_);
+        auto depth=chip_.hardware_configuration().sram_depth_rows;
+        if(row>=depth || w.quota-1>(depth-1-row)/row_step || !dma(h).can_issue())
+            throw std::invalid_argument("D extent or descriptor credit");
+        auto& icu=chip_.icu();
+        const auto sr=AxiProfile::data_sr(w.port);
+        const auto q=InstructionControlUnit::mem_queue(h,w.slice,w.bank);
+        check_receive_setup(h,q,2);
+        const auto pc=icu.mem_iq(q).imem_occupancy();
+        auto load=C2cDmaInstruction::Load(address,w.quota,stride,
+            std::uint64_t(w.sequence)<<32,w.port);
+        load.station=w.slice*7/hw::kMemSliceColumns;
+        auto write=MemInstruction::Write(row,StreamId::West(sr));
+        auto rx=C2cInstruction::Receive(w.port,h,w.slice,w.bank,true,row,w.quota,row_step,sr);
+        (void)C2cIcuPacketCodec::encode(C2cRxIcuInstruction::FromEndpoint(h,rx));
+        (void)InstructionControlUnit::encode_mem_synchronized_packet(w.quota,sr,w.distance(),row_step,write);
+        chip_.mem_array(h).configure_transport_commit(w.generation,w.sequence,w.slice,w.bank,w.quota);
+        icu.configure_mem_transport_owner(q,pc,w.generation,w.sequence,false);
+        icu.enqueue_mem_synchronized_write(q,write,w.quota,w.distance(),row_step);
+        icu.enqueue_c2c(h,rx);
+        table.arm(w,cycle_);
+        dma(h).issue(load);
     }
 
     std::size_t cycle() const noexcept { return cycle_; }

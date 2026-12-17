@@ -3,6 +3,7 @@
 #include "ftlpu/core/instruction_codec.hpp"
 #include "ftlpu/core/port_config.hpp"
 #include "ftlpu/mem/mem_array.hpp"
+#include <type_traits>
 
 namespace ftlpu::rtl {
 
@@ -10,9 +11,13 @@ namespace ftlpu::rtl {
 // here. Storage, Gather, command propagation and execution belong to Bank.
 class MemPort {
 public:
+    // Keep the 8-lane scalar pins. Wider targets expose a byte per lane
+    // without truncating the top half of the SRAM segment.
+    using Word = std::conditional_t<hw::kLanesPerTile == 8, std::uint64_t,
+                                    StreamPayloadTileSegment>;
     struct Stream {
         bool valid = false;
-        std::uint64_t data = 0;
+        Word data{};
     };
     struct Event {
         bool valid = false;
@@ -21,7 +26,7 @@ public:
     struct Response {
         bool valid = false, west = false;
         std::uint8_t stream = 0;
-        std::uint64_t data = 0;
+        Word data{};
     };
     struct Outputs {
         std::vector<Event> executed;
@@ -34,11 +39,11 @@ public:
         : tiles_(checked_tiles(config)), bank_(tiles_, config.mem_depth, 1) {}
 
     void reset() { bank_.reset_execution_state(); }
-    void initialize(std::size_t tile, std::size_t row, std::uint64_t value)
+    void initialize(std::size_t tile, std::size_t row, Word value)
     {
         bank_.sram.write_segment(tile, row, unpack(value));
     }
-    std::uint64_t memory(std::size_t tile, std::size_t row) const
+    Word memory(std::size_t tile, std::size_t row) const
     {
         return pack(bank_.sram.read_segment(tile, row));
     }
@@ -89,29 +94,37 @@ public:
     }
 
 private:
-    static_assert(hw::kLanesPerTile == 8);
     static constexpr std::uint64_t owner = 1;
 
     static std::size_t checked_tiles(const Config& config)
     {
         config.validate();
-        if (config.rows != 2 && config.rows != 4 && config.rows != 8)
-            throw std::invalid_argument("MEM supports 2/4/8 Superlanes");
+        if (config.rows != hw::kTileRows && config.rows != 2 && config.rows != 4 && config.rows != 8)
+            throw std::invalid_argument("unsupported MEM superlane count");
         return config.rows;
+    }
+    static StreamPayloadTileSegment unpack(const StreamPayloadTileSegment& bytes)
+    {
+        return bytes;
     }
     static StreamPayloadTileSegment unpack(std::uint64_t data)
     {
         StreamPayloadTileSegment bytes{};
-        for (std::size_t i = 0; i < bytes.size(); ++i)
+        for (std::size_t i = 0; i < bytes.size() && i < sizeof(data); ++i)
             bytes[i] = static_cast<std::uint8_t>(data >> (8 * i));
         return bytes;
     }
-    static std::uint64_t pack(const StreamPayloadTileSegment& bytes)
+    template<class T = Word>
+    static T pack(const StreamPayloadTileSegment& bytes)
     {
-        std::uint64_t data = 0;
-        for (std::size_t i = 0; i < bytes.size(); ++i)
-            data |= std::uint64_t(bytes[i]) << (8 * i);
-        return data;
+        if constexpr (std::is_same_v<T, StreamPayloadTileSegment>) {
+            return bytes;
+        } else {
+            T data = 0;
+            for (std::size_t i = 0; i < bytes.size(); ++i)
+                data |= T(bytes[i]) << (8 * i);
+            return data;
+        }
     }
 
     std::size_t tiles_;

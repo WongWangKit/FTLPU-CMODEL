@@ -8,6 +8,38 @@
 #include <string_view>
 
 namespace ftlpu::hw::config {
+namespace axi {
+inline constexpr unsigned version = @AXI_VERSION@;
+inline constexpr unsigned data_sr[]{@AXI_DATA_SR@}, peer_sr[]{@AXI_PEER_SR@};
+inline constexpr unsigned mem_records=@AXI_mem_records@, mxm_records=@AXI_mxm_records@,
+    sxm_records=@AXI_sxm_records@, vxm_records=@AXI_vxm_records@, qctl_targets=@AXI_qctl_targets@;
+inline constexpr char profile_hash[] = "@AXI_PROFILE_HASH@";
+inline constexpr unsigned i_outstanding = @AXI_i_outstanding@;
+inline constexpr unsigned i_rx_beats = @AXI_i_rx_beats@;
+inline constexpr unsigned d_read_outstanding = @AXI_d_read_outstanding@;
+inline constexpr unsigned d_write_outstanding = @AXI_d_write_outstanding@;
+inline constexpr unsigned d_tx_beats = @AXI_d_tx_beats@;
+inline constexpr unsigned d_waves = @AXI_d_waves@;
+inline constexpr unsigned desc_fifo = @AXI_desc_fifo@;
+inline constexpr unsigned desc_rate_num = @AXI_desc_rate_num@;
+inline constexpr unsigned desc_rate_den = @AXI_desc_rate_den@;
+inline constexpr bool oldest_ready = @AXI_OLDEST_READY@;
+inline constexpr unsigned turn_cycles = @AXI_turn_cycles@;
+inline constexpr unsigned ddr_banks = @AXI_ddr_banks@;
+inline constexpr unsigned row_bytes = @AXI_row_bytes@;
+inline constexpr unsigned closed_cycles = @AXI_closed_cycles@;
+inline constexpr unsigned conflict_cycles = @AXI_conflict_cycles@;
+inline constexpr unsigned far_cycles = @AXI_far_cycles@;
+inline constexpr unsigned cross_cycles = @AXI_cross_cycles@;
+inline constexpr unsigned lpu_clock_mhz = @AXI_lpu_clock_mhz@;
+inline constexpr unsigned ddr_peak_bandwidth_mbytes_per_second = @AXI_ddr_peak_bandwidth_mbytes_per_second@;
+inline constexpr unsigned ddr_read_latency_cycles = @AXI_ddr_read_latency_cycles@;
+inline constexpr unsigned ddr_write_latency_cycles = @AXI_ddr_write_latency_cycles@;
+inline constexpr unsigned ddr_read_latency_jitter_cycles = @AXI_ddr_read_latency_jitter_cycles@;
+inline constexpr unsigned ddr_write_latency_jitter_cycles = @AXI_ddr_write_latency_jitter_cycles@;
+inline constexpr unsigned ddr_request_queue_depth = @AXI_ddr_request_queue_depth@;
+inline constexpr unsigned ddr_latency_random_seed = @AXI_ddr_latency_random_seed@;
+} // namespace axi
 inline constexpr bool kRoutingEnabled = @FTLPU_HW_ROUTING_ENABLED@;
 inline constexpr std::size_t kRoutingControlLatency = @FTLPU_HW_ROUTING_CONTROL_LATENCY@;
 

@@ -22,17 +22,17 @@ The central vector shape is:
 | External C2C lanes | 8 eastward + 8 westward (runtime-selectable subset) |
 | External C2C bandwidth | 32 bytes/lane/cycle, 256 bytes/cycle per direction |
 | Stream-register width | 1 byte |
-| SRAM capacity | 2 x 64 KiB single-port banks per slice, 13 MiB full chip |
+| SRAM capacity | 2 x 256 KiB single-port banks per slice, 52 MiB full chip |
 | MXM units | 4 total, 2 per hemisphere |
 | MXM array | 32 x 32 BF16 multiplication with FP32 accumulation |
 | VXM | 1 central slice, 16 ALUs per lane |
 | SXM | 1 four-tile slice per hemisphere |
 
 SRAM geometry is selected by the hardware target JSON. The default target has
-two independent `2048 x 32-byte = 64 KiB` single-port banks per MEM slice.
+two independent `8192 x 32-byte = 256 KiB` single-port banks per MEM slice.
 Each row spans all four tiles; one tile accesses its local 8-byte segment when
 the instruction wave reaches that tile. The model has 104 homogeneous slices
-across two hemispheres, for `104 x 2 x 64 KiB = 13 MiB` total SRAM. Bank
+across two hemispheres, for `104 x 2 x 256 KiB = 52 MiB` total SRAM. Bank
 selection belongs to the ICU queue identity; the MEM instruction carries a
 bank-local row address.
 
@@ -48,8 +48,7 @@ Both hemispheres use the same local orientation:
 - Thirteen MEM groups occupy the boundaries `sreg0..sreg13`.
 - Compute traffic retains `E0..E31/W0..W31`. External C2C lane IDs are
   independent, but shared-mode DMA ingress maps them onto selected ordinary SRs.
-- Each C2C TX/RX pair connects directly either to another chip's `C2cLink`
-  or to an ICU-controlled DMA.
+- [Distributed AXI](distributed_axi.zh-CN.md) attaches Peer and DMA simultaneously on disjoint fixed SRs.
 - A shared-mode DMA `Load` moves `DDR4 -> per-lane DMA RX FIFO -> C2C RX ->
   west SR -> MEM Write -> SRAM`. Up to eight 32-byte vectors can enter selected
   SRs in one cycle and target independent slice/bank rows. The lane count is

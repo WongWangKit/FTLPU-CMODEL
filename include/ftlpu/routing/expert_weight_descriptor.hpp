@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/core/hardware_params.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -13,7 +13,7 @@ struct ExpertWeightEntry {
 struct ExpertWeightSegment {
   std::uint64_t ddr_address{};
   std::uint32_t vector_count{}, hemisphere{}, slice{}, bank{}, base_row{},
-      fabric_stream{30};
+      fabric_stream{pins::data_sr[0]};
 };
 // Stored in the existing finite Routing descriptor RAM, not in host pointers.
 // Entries occupy two u32 words each; physical segments occupy eight words each.
@@ -69,6 +69,8 @@ validate_expert_weight_table(const ExpertWeightTableDescriptor &t,
         s.hemisphere >= hw::kHemispheres || s.slice >= hw::kMemSliceColumns ||
         s.bank >= hw::kMemBanksPerSlice ||
         s.fabric_stream >= hw::kStreamsPerDirection ||
+        (AxiProfile::distributed && std::find(std::begin(pins::data_sr),std::end(pins::data_sr),
+                                             s.fabric_stream)==std::end(pins::data_sr)) ||
         std::uint64_t(s.base_row) + s.vector_count > depth)
       throw std::invalid_argument(
           "invalid expert weight segment address/layout");

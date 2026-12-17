@@ -87,14 +87,14 @@ void compare(C2cDmaSystem& system, const ProgramImage& image,
 }
 
 ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
-    bool weight_reads = false)
+    bool weight_reads = false, std::uint64_t source = 3)
 {
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), depth,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
     const auto bytes = mem_image_bytes(160);
-    stage(*system, 3, bytes); // Deliberately unaligned DDR source.
-    loader.submit({{3, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
+    stage(*system, source, bytes); // Include unaligned and 4 KiB crossing legacy images.
+    loader.submit({{source, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
     C2cDmaEngine weights(system->ddr4(), 16);
     if (weight_reads) weights.issue(C2cDmaInstruction::Load(0x10000, 120));
     loader.start(); // Early start must stay held until every gate is satisfied.
@@ -128,7 +128,8 @@ ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
     require(*stats.images[0].source_done <= *stats.images[0].image_committed,
         "source_done occurred after image_committed");
     require(*stats.frontend_ready > *stats.all_images_committed, "prefetch did not consume time");
-    require(stats.effective_bytes == bytes.size() && stats.dma_bytes == 1920
+    const auto physical = AxiProfile::distributed && source%32 ? 1952u : 1920u;
+    require(stats.effective_bytes == bytes.size() && stats.dma_bytes == physical
         && stats.written_words == 160, "incorrect physical transfer accounting");
     loader.set_dependencies_ready(true);
     const auto start = system->cycle();
@@ -276,6 +277,9 @@ int main() try
     config.route_latency_cycles = config.imem_write_ii_cycles
         = config.imem_write_commit_latency_cycles = 1;
     const auto baseline = sweep(config);
+    require(sweep(config,16,false,0x1000).dma_bytes==1920,"aligned image traffic changed");
+    if(AxiProfile::distributed)
+        require(sweep(config,16,false,4093).dma_bytes==1952,"4 KiB split did not cover byte range");
     const auto configured = sweep(ProgramLoadConfig{}, hw::config::kDmaFifoDepthVectors);
     std::cout << "configured_load_cycles="
         << *configured.all_images_committed - *configured.request_accepted
@@ -361,7 +365,9 @@ int main() try
     auto mixed=a;mixed.storage=ProgramStorage::Barr;mixed.byte_count=0;mixed.generation=1;
     rejects([&]{loader.submit({a,qctl,mixed},0);});
     require(system->cycle() == 0, "validation advanced physical time");
-    loader.submit({a,b}, system->cycle());
+    auto dependent=b;
+    dependent.wait_for_previous=true;
+    loader.submit({a,dependent}, system->cycle());
     rejects([&] { loader.submit({a}, system->cycle()); });
     rejects([&] { system->chip().icu().mem_iq(0).read_raw_imem(0); });
     while (!loader.ready_to_start()) {

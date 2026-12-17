@@ -1,5 +1,7 @@
 # 公共分页屏障 CModel 协议
 
+当前默认配置与测试边界见[分布式 AXI](distributed_axi.zh-CN.md)。
+
 全局 BARR 与[按队列执行的 QCTL](queue_control_shared_pool.zh-CN.md) 分别控制全片暂停与局部等待。
 
 更新日期：2026-10-27。当前目标 `icu.common_transport_overlap_version=1` 支持

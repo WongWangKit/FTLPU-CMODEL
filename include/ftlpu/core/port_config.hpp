@@ -12,7 +12,7 @@ struct Config {
               terms = hw::kLanesPerTile, outputs = hw::kLanesPerTile;
   std::size_t mem_depth = hw::kSramDepthRows,
               accumulator_depth = hw::kMxmAccumulatorRows, queue_depth = hw::kIcuMxmIqDepth;
-  static constexpr std::size_t lanes = 8, streams = hw::config::kMxmWeightStreamCount;
+  static constexpr std::size_t lanes = hw::kLanesPerTile, streams = hw::config::kMxmWeightStreamCount;
   static constexpr std::size_t weight_buffers = hw::config::kMxmWeightBuffers;
   static constexpr std::size_t parameter_buffers = hw::config::kMxmParameterBuffers;
   // Byte stream bindings at each MXM row ingress. The last five bindings
@@ -42,7 +42,7 @@ struct Config {
       c.mem_depth = 1024;
     } else if (width == 32) {
       c.rows = c.columns = 4;
-      c.mem_depth = 2048;
+      c.mem_depth = hw::kPhysicalVectorBytes==32 ? hw::kSramDepthRows : 2048;
     } else if (width == 64) {
       c.rows = c.columns = 8;
       c.mem_depth = 2048;

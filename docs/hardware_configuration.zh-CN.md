@@ -50,7 +50,7 @@ CMake 直接读取所选 JSON，校验实现名、固定时序和指令约束，
     "implementation": "ftlpu::MemArrayModel::Bank",
     "slices_per_hemisphere": 52,
     "banks_per_slice": 2,
-    "rows_per_bank": 2048,
+    "rows_per_bank": 8192,
     "bytes_per_lane": 1,
     "ports_per_bank": 1,
     "hops": [1, 3],
@@ -176,10 +176,7 @@ Backend 用 `ceil(log2(accumulator_depth))` 位表示地址，默认深度 1024 
 32 B（小于 32 B 的物理 vector 使用其自身宽度）；值必须为正且不大于
 物理 vector 宽度。默认配置及 8-tile 实验都保持 32 B，因此 32 B vector
 一拍完成，64 B vector 两拍完成；完整 vector 收到后才交给片内 SR。
-DDR 使用同一 beat 宽度，字节带宽与延时仍由 `external_memory` 独立配置。
-DMA 请求携带物理 C2C hemisphere/lane/direction 身份，DDR 调度每周期最多
-服务该方向的同一 lane 一次；增加 outstanding 请求不会增加链路带宽。
-不同 lane 仍可并行，且共享 DDR 总字节预算和 request queue。
+分布式 LPU32 按[接口参数与时序](distributed_axi.zh-CN.md)逐通道分配整拍额度。I 与 D 共享服务和请求容量；Peer 不访问 DDR。
 在 RTL LPU16/32/64 配置中，每个 MXM 有 1024 行 FP32 累加存储，总容量分别为 64、128 和 256 KiB。
 
 `fabric` 名称 `east`/`west` 表示全局物理 hemisphere；`flow` 不使用 east/west，避免
@@ -219,7 +216,7 @@ row_lanes = tiles_per_slice × lanes_per_tile
 | --- | --- | ---: |
 | `mem.slices_per_hemisphere` | 每个 hemisphere 的 MEM slice 数 | 52 |
 | `mem.banks_per_slice` | 每个 MEM slice 的 bank 数 | 2 |
-| `mem.rows_per_bank` | 单个 bank 的 row depth | 2048 |
+| `mem.rows_per_bank` | 单个 bank 的 row depth | 8192 |
 | `mem.bytes_per_lane` | 一个 row 中每条 lane 的字节数 | 1 |
 
 容量按照以下关系派生：
@@ -235,9 +232,9 @@ chip_capacity_bytes  = hemispheres × slices_per_hemisphere × slice_capacity_by
 
 ```text
 row_bytes        = 4 × 8 × 1 = 32 bytes
-slice_depth      = 2 × 2048 = 4096 rows
-单 slice 容量   = 32 × 4096 = 128 KiB
-全芯片 MEM 容量 = 2 × 52 × 128 KiB = 13 MiB
+slice_depth      = 2 × 8192 = 16384 rows
+单 slice 容量   = 32 × 16384 = 512 KiB
+全芯片 MEM 容量 = 2 × 52 × 512 KiB = 52 MiB
 ```
 
 显式选择 `ftlpu-lpu32.json` 时，8192 行配置使用同一个 Bank 实现。
@@ -445,7 +442,7 @@ vxm_alus = 16
 
 | 字段 | 默认值 |
 | --- | ---: |
-| `external_memory.dma_fifo_depth_vectors` | 16 |
+| `external_memory.dma_fifo_depth_vectors` | 128（无此字段的旧配置为 16） |
 | `program_load.bus_bytes_per_cycle` | 32 |
 | `program_load.route_latency_cycles` | 1 |
 | `program_load.imem_write_ii_cycles` | 1 |
@@ -457,8 +454,7 @@ vxm_alus = 16
 程序读取与权重/数据读取共同受其请求容量和带宽限制。
 
 32 bytes/cycle 和两个 1-cycle 延迟是首版建模假设，不表示已经确认的 RTL 位宽和延迟。
-装载器固定单活动程序、单活动目标，并按 runtime 提交清单的顺序处理；上一个目标最后
-一次写入提交后才允许下一个目标开始 DDR 读取。
+[四条 I 链](distributed_axi.zh-CN.md)允许无依赖目标提前取数。显式依赖等待先行目标提交。下一程序可以预取到 RX，活跃单槽禁止覆盖。
 
 硬件接口位于 `include/ftlpu/system/program_loader.hpp`：
 
@@ -477,7 +473,7 @@ MEM Macro 映像使用 96 位字。MXM 使用 `ProgramStorage::NativeMxm` 和 `I
 
 接收 FIFO 与 outstanding 共用同一 DMA credit 上限；64-byte 重组缓存、每拍最多接收
 一个 packet 的弹性传输流水线、提交延迟决定容量的写流水线都是有限资源。完整 word
-才会请求写入，每拍最多接受一个；内容在接受周期加 commit latency 时才可见。
+才会请求写入，每链每拍最多接受一个；内容在接受周期加 commit latency 时才可见。
 传输流水线末端受阻时逐级反压，最终停止发出新的 DDR 请求。
 
 `all_images_committed()` 后，各 Macro 前端每个物理周期并行预取一拍。

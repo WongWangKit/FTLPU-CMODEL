@@ -19,16 +19,16 @@
 | Stream-register column | 每侧 16 个（`sreg0..sreg15`） |
 | 每 lane stream | 32 条 eastward + 32 条 westward |
 | Stream-register 位宽 | 1 byte |
-| SRAM 容量 | 每 slice 两个 64 KiB 单口 bank，全芯片 13 MiB |
+| SRAM 容量 | 每 slice 两个 256 KiB 单口 bank，全芯片 52 MiB |
 | MXM | 共 4 个，每侧 2 个 |
 | MXM 阵列 | 32 × 32 BF16 乘法、FP32 累加 |
 | VXM | 中心 1 个 slice，每 lane 16 个 ALU |
 | SXM | 每侧 1 个四-tile slice |
 
 SRAM 几何参数由硬件 target JSON 选择。默认配置中，每个 MEM slice 拥有两个独立的
-`2048 x 32-byte = 64 KiB` 单口 bank。每个 row 横跨 4 个 tile；指令波到达某个
+`8192 x 32-byte = 256 KiB` 单口 bank。每个 row 横跨 4 个 tile；指令波到达某个
 tile 时，该 tile 只访问自己的 8-byte segment。两个 hemisphere 共 104 个同构
-slice，总容量为 `104 x 2 x 64 KiB = 13 MiB`。bank 由 ICU queue 身份选择，
+slice，总容量为 `104 x 2 x 256 KiB = 52 MiB`。bank 由 ICU queue 身份选择，
 MEM 指令携带 bank-local row address。
 
 ## 2. 完整芯片拓扑
@@ -42,8 +42,7 @@ MXM2/MXM3 <-> SXM.W <-> C2C.W <-> MEM.W(52) <-> VXM <-> MEM.E(52) <-> C2C.E <-> 
 - `sreg0` 靠近 VXM；
 - 13 个 MEM group 位于 `sreg0..sreg13`；
 - 每个 hemisphere 在 MEM 边界 `sreg13` 各有独立的 C2C TX/RX endpoint；
-- 外部 C2C lane ID 与片内 stream ID 独立；默认 shared 模式把 RX 映射到选定的
-  普通 west stream，数据沿 SR 传播后由目标 MEM `Write` 写入 SRAM；
+- [分布式接口](distributed_axi.zh-CN.md)中，D 与 Peer 同时连接，分别使用固定的普通 west stream，数据沿 SR 传播后由目标 MEM `Write` 写入 SRAM；
 - C2C 与 SXM 之间增加一拍 SR，`sreg14` 是 C2C/SXM 边界；
 - SXM 把 `sreg14` 连接到 MXM 边界 `sreg15`；
 - topology 的 `forward` flow 从 VXM 流向 MXM，runtime/ISA 使用 `E0..E31`

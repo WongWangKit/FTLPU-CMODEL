@@ -40,19 +40,21 @@ public:
         Ddr4Model& ddr4,
         std::size_t fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
         std::size_t stream_count = 1,
-        std::size_t transport_lane_base = 0)
+        std::size_t transport_lane_base = 0,
+        bool instruction_port = false)
         : ddr4_(ddr4)
         , fifo_depth_vectors_(fifo_depth_vectors)
         , stream_count_(stream_count)
-        , transport_lane_base_(transport_lane_base)
+        , transport_lane_base_(transport_lane_base), instruction_port_(instruction_port)
     {
+        limits_.validate();
         if (fifo_depth_vectors_ == 0) {
             throw std::invalid_argument(
                 "C2C DMA FIFO depth must be non-zero");
         }
         if (stream_count_ == 0
             || stream_count_ > hw::kC2cStreamsPerDirection
-            || transport_lane_base_ + stream_count_ > hw::kHemispheres * hw::kC2cStreamsPerDirection) {
+            || transport_lane_base_ + stream_count_ > ddr4_.config().ports) {
             throw std::invalid_argument(
                 "C2C DMA stream count exceeds the physical fabric");
         }
@@ -60,12 +62,13 @@ public:
 
     void reset()
     {
-        cycle_trace_.clear();
+        cycle_trace_.clear(); events_.clear();
         for (auto& queue : queues_) queue.clear();
-        for (auto& active : active_) active.reset();
+        for (auto& p:ports_) p={};
+        input_.clear(); phase_=0; serial_=0; stats_={};
         for (auto& fifo : outbound_) fifo.clear();
         for (auto& fifo : inbound_) fifo.clear();
-        for (auto& pending : pending_requests_) pending.clear();
+
         last_beat_.reset();
         completions_.clear();
         pending_completion_notifications_ = 0;
@@ -75,18 +78,44 @@ public:
         cycle_ = 0;
     }
 
+    struct Event {
+        std::uint64_t sequence{}, address{};
+        std::size_t stream{}, count{};
+        bool returned{};
+        unsigned id{};
+    };
+    const auto& events() const {return events_;}
+    struct Counters {
+        std::size_t offered{},published{},desc_wait{},queue_wait{},ar{},aw{},read_id_wait{},
+                    write_id_wait{},rx_wait{},tx_wait{},hol_wait{},r{},b{},peak_rx{},peak_reads{},
+                    addr_wait{},w_before_aw{},alias_wait{};
+    };
+    const Counters& counters() const {return stats_;}
+    void configure(AxiLimits limits) {
+        if(!drained()) throw std::logic_error("cannot change live AXI limits");
+        limits.validate(); limits_=limits;
+    }
+    std::size_t stream_count() const {return stream_count_;}
+    bool can_issue() const {return input_.size()<pins::desc_fifo*stream_count_;}
     void issue(C2cDmaInstruction instruction)
     {
         instruction.validate();
         require_stream(instruction.stream_index);
-        queues_[instruction.stream_index].push_back(std::move(instruction));
+        if(AxiProfile::distributed && (instruction.ddr4_address%AxiProfile::beat ||
+            !instruction.address_stride_bytes || instruction.address_stride_bytes%AxiProfile::beat))
+            throw std::invalid_argument("AXI v1 requires full aligned beats");
+        if(!can_issue()) throw std::overflow_error("descriptor input full");
+        if(instruction_port_ && instruction.direction!=C2cDmaDirection::Ddr4ToC2c)
+            throw std::invalid_argument("read-only instruction chain");
+        input_.push_back(instruction);
+        ++stats_.offered;
     }
 
     bool idle() const noexcept
     {
+        if(!input_.empty()) return false;
         for (std::size_t stream = 0; stream < stream_count_; ++stream) {
-            if (!queues_[stream].empty() || active_[stream].has_value()
-                || !pending_requests_[stream].empty())
+            if (!queues_[stream].empty() || !ports_[stream].contexts.empty())
                 return false;
         }
         return true;
@@ -101,10 +130,10 @@ public:
 
     std::size_t queued_instruction_count() const noexcept
     {
-        std::size_t count = 0;
+        std::size_t count = input_.size();
         for (std::size_t stream = 0; stream < stream_count_; ++stream)
             count += queues_[stream].size()
-                + (active_[stream].has_value() ? 1U : 0U);
+                + ports_[stream].contexts.size();
         return count;
     }
 
@@ -114,7 +143,7 @@ public:
     bool load_credit_wait() const noexcept { return load_credit_wait_; }
     std::size_t fifo_depth_vectors() const noexcept { return fifo_depth_vectors_; }
     std::size_t outstanding_reads(std::size_t stream = 0) const noexcept
-    { return stream < stream_count_ ? pending_requests_[stream].size() : 0; }
+    { return stream < stream_count_ ? ports_[stream].reads.size() : 0; }
     const std::optional<BeatTrace>& last_beat() const noexcept
     {
         return last_beat_;
@@ -144,11 +173,11 @@ public:
     void clear_completion_history() noexcept { completions_.clear(); }
 
     // C2C TX-facing FIFO.
-    bool can_send(std::size_t stream = 0) const noexcept
-    {
+    std::size_t tx_free(std::size_t stream) const noexcept {
         return stream < stream_count_
-            && outbound_[stream].size() < fifo_depth_vectors_;
+            ? limits_.tx - outbound_[stream].size() - ports_[stream].sending : 0;
     }
+    bool can_send(std::size_t stream = 0) const noexcept { return tx_free(stream)!=0; }
 
     void send(C2cVector vector, std::size_t stream = 0)
     {
@@ -196,144 +225,236 @@ public:
 
     void tick()
     {
-        cycle_trace_.clear();
+        cycle_trace_.clear(); events_.clear();
         last_beat_.reset();
         last_read_request_.reset();
         load_credit_wait_ = false;
-        for (std::size_t stream = 0; stream < stream_count_; ++stream) {
-            if (!active_[stream].has_value() && !queues_[stream].empty()) {
-                active_[stream] = ActiveTransfer {
-                    std::move(queues_[stream].front()), 0, 0};
-                queues_[stream].pop_front();
-                trace("activate",stream,active_[stream]->instruction.ddr4_address,0,0);
+        // No idle token accumulation. The head owns both descriptor halves.
+        if(!input_.empty()) {
+            auto& q=queues_[input_.front().stream_index];
+            const auto cost=instruction_port_?1:limits_.denominator;
+            if(q.size()>=pins::desc_fifo) ++stats_.queue_wait;
+            else if((phase_+=instruction_port_?1:limits_.numerator)>=cost) {
+                phase_-=cost;
+                q.push_back(input_.front()); input_.pop_front(); ++stats_.published;
+            } else ++stats_.desc_wait;
+        }
+        for(std::size_t s=0;s<stream_count_;++s) {
+            auto& p=ports_[s];
+            auto& q=queues_[s];
+            if(!q.empty()) {
+                const bool store=q.front().direction==C2cDmaDirection::C2cToDdr4;
+                auto n=std::count_if(p.contexts.begin(),p.contexts.end(),[&](auto& c){return c.store()==store;});
+                if(n<(store?1:2)) {
+                    p.contexts.push_back({q.front(),++serial_});q.pop_front();
+                    trace("activate",s,p.contexts.back(),0);
+                }
             }
-            if (!active_[stream].has_value()) continue;
-            trace("active",stream,active_[stream]->instruction.ddr4_address,active_[stream]->next_vector_index,0);
-            if (active_[stream]->instruction.direction
-                == C2cDmaDirection::Ddr4ToC2c) {
-                tick_load(stream);
-            } else {
-                tick_store(stream);
+            if(p.contexts.empty()) {
+                p.rx_reserved=inbound_[s].size();
+                continue;
+            }
+            if(limits_.registered_credit) p.ar_busy=p.rid;
+            collect(s,p);
+            bool ar=false,aw=false;
+            for(auto& c:p.contexts) {
+                if(c.next==c.inst.vector_count) continue;
+                bool hazard=false;
+                for(auto& prev:p.contexts) {
+                    if(&prev==&c) break;
+                    if(prev.done==prev.inst.vector_count || (!prev.store() && !c.store())) continue;
+                    const auto last=[](const auto& d){return d.vector_address(d.vector_count-1)+hw::kPhysicalVectorBytes-1;};
+                    if(prev.inst.indexed || c.inst.indexed ||
+                        (prev.inst.ddr4_address<=last(c.inst) && c.inst.ddr4_address<=last(prev.inst))) hazard=true;
+                }
+                if(hazard) {
+                    ++stats_.alias_wait;
+                    (c.store()?aw:ar)=true;
+                    continue;
+                }
+                trace("active",s,c,c.next);
+                if(c.store()) {
+                    if(!aw) write(s,p,c);
+                    aw=true;
+                } else {
+                    if(!ar) read(s,p,c);
+                    ar=true;
+                }
+            }
+            // The legacy mover prepares the next AR from the credit level
+            // before this tick's native dequeue. It does not yet hold an ID.
+            p.rx_reserved=p.reads.size()+inbound_[s].size();
+            while(!p.contexts.empty()) {
+                auto& c=p.contexts.front();
+                if(c.done!=c.inst.vector_count) break;
+                const auto& i=c.inst;
+                completions_.push_back({i.direction,i.ddr4_address,i.vector_count,i.sync_tag});
+                ++pending_completion_notifications_;
+                pending_completion_sync_tags_.push_back(i.sync_tag);
+                trace("complete",s,c,c.done);
+                p.contexts.pop_front();
             }
         }
         ++cycle_;
     }
 
 private:
-    void trace(const char *stage,std::size_t stream,std::uint64_t address,std::size_t index,std::uint64_t tag) {
-        if(!cycle_trace_enabled_)return;
-        const auto &a=*active_[stream];
-        cycle_trace_.push_back({stage,a.instruction,address,tag,index,a.next_vector_index,a.completed_vectors,pending_requests_[stream].size(),inbound_[stream].size()});
-    }
-    struct ActiveTransfer {
-        C2cDmaInstruction instruction{};
-        std::size_t next_vector_index{0};
-        std::size_t completed_vectors{0};
+    struct Context {
+        C2cDmaInstruction inst;
+        std::uint64_t serial;
+        std::size_t next{},done{};
+        std::optional<Ddr4Model::RequestId> metadata;
+        unsigned meta_id{};
+        bool store() const {return inst.direction==C2cDmaDirection::C2cToDdr4;}
     };
-
-    struct PendingRequest {
-        Ddr4Model::RequestId id{0};
-        std::size_t vector_index{0};
-        std::uint64_t vector_tag{0};
+    struct Pending {
+        Ddr4Model::RequestId key;
+        std::uint64_t owner;
+        std::size_t index;
+        unsigned id;
+        bool last;
+        std::optional<C2cVector> value;
     };
-
-    void tick_load(std::size_t stream)
-    {
-        auto& active = *active_[stream];
-        auto& pending = pending_requests_[stream];
-        while (!pending.empty()
-            && ddr4_.read_completion_ready(pending.front().id)
-            && inbound_[stream].size() < fifo_depth_vectors_) {
-            const auto request = pending.front();
-            pending.pop_front();
-            auto completion = ddr4_.pop_read_completion(request.id);
-            completion.vector.vector_tag =
-                active.instruction.vector_tag_base + request.vector_index;
-            last_beat_ = BeatTrace {
-                active.instruction.direction,
-                completion.address,
-                request.vector_index,
-                completion.vector.vector_tag,
-            };
-            trace("data_return",stream,completion.address,request.vector_index,completion.vector.vector_tag);
-            inbound_[stream].push_back(std::move(completion.vector));
-            ++active.completed_vectors;
-        }
-        if (active.next_vector_index < active.instruction.vector_count
-            && pending.size() + inbound_[stream].size() < fifo_depth_vectors_
-            && ddr4_.can_accept_request()) {
-            const auto vector_index = active.next_vector_index++;
-            last_read_request_ = active.instruction.vector_address(vector_index);
-            trace("ddr_read_request",stream,*last_read_request_,vector_index,active.instruction.vector_tag_base+vector_index);
-            pending.push_back(PendingRequest {
-                ddr4_.request_read(
-                    active.instruction.vector_address(vector_index),
-                    2 * (transport_lane_base_ + stream)),
-                vector_index,
-                0});
-        }
-        else if (active.next_vector_index < active.instruction.vector_count
-            && pending.size() + inbound_[stream].size() >= fifo_depth_vectors_)
-            {load_credit_wait_ = true;trace("credit_wait",stream,active.instruction.ddr4_address,active.next_vector_index,0);}
-        finish_transfer_if_complete(stream);
+    struct Port {
+        std::deque<Context> contexts;
+        std::deque<Pending> reads,writes;
+        std::array<bool,48> rid{},ar_busy{};
+        std::array<bool,32> wid{};
+        std::size_t sending{},rx_reserved{};
+        std::optional<unsigned> held_read,held_write;
+        bool skid{};
+    };
+    void trace(const char* stage,std::size_t s,const Context& c,std::size_t index) {
+        if(!cycle_trace_enabled_) return;
+        auto address=c.inst.vector_address(std::min(index,c.inst.vector_count-1));
+        cycle_trace_.push_back({stage,c.inst,address,c.inst.vector_tag_base+index,index,
+            c.next,c.done,ports_[s].reads.size(),inbound_[s].size()});
     }
-
-    void tick_store(std::size_t stream)
-    {
-        auto& active = *active_[stream];
-        auto& pending = pending_requests_[stream];
-        while (!pending.empty()
-            && ddr4_.write_completion_ready(pending.front().id)) {
-            const auto completion =
-                ddr4_.pop_write_completion(pending.front().id);
-            const auto request = pending.front();
-            pending.pop_front();
-            last_beat_ = BeatTrace {
-                active.instruction.direction,
-                completion.address,
-                request.vector_index,
-                request.vector_tag,
-            };
-            trace("write_complete",stream,completion.address,request.vector_index,request.vector_tag);
-            ++active.completed_vectors;
-        }
-        finish_transfer_if_complete(stream);
-        if (!active_[stream].has_value()) return;
-        while (!outbound_[stream].empty()
-            && pending.size() < fifo_depth_vectors_
-            && ddr4_.can_accept_request()) {
-            auto vector = std::move(outbound_[stream].front());
-            outbound_[stream].pop_front();
-            const auto vector_index = active.next_vector_index++;
-            const auto tag = vector.vector_tag;
-            trace("ddr_write_request",stream,active.instruction.vector_address(vector_index),vector_index,tag);
-            pending.push_back(PendingRequest {
-                ddr4_.request_write(
-                    active.instruction.vector_address(vector_index),
-                    std::move(vector),2 * (transport_lane_base_ + stream) + 1),
-                vector_index,
-                tag});
-        }
+    static Context& owner(Port& p,std::uint64_t seq) {
+        for(auto& c:p.contexts) if(c.serial==seq) return c;
+        throw std::logic_error("orphan AXI response");
     }
-
-    void finish_transfer_if_complete(std::size_t stream)
-    {
-        auto& active = active_[stream];
-        if (!active.has_value()
-            || active->completed_vectors != active->instruction.vector_count) {
+    void collect(std::size_t s,Port& p) {
+        for(auto& r:p.reads) {
+            if(r.value || !ddr4_.read_completion_ready(r.key)) continue;
+            auto& c=owner(p,r.owner);
+            auto got=ddr4_.pop_read_completion(r.key);
+            if(got.address!=c.inst.vector_address(r.index) || !p.rid.at(r.id))
+                throw std::logic_error("unexpected R response");
+            r.value=std::move(got.vector);
+            r.value->vector_tag=c.inst.vector_tag_base+r.index;
+            if(r.last) p.rid[r.id]=false;
+            if(instruction_port_) events_.push_back({c.inst.vector_tag_base,got.address,s,1,true});
+            ++stats_.r;
+        }
+        if(!p.reads.empty() && !p.reads.front().value && std::any_of(p.reads.begin(),p.reads.end(),
+              [](auto& r){return bool(r.value);})) ++stats_.hol_wait;
+        while(!p.reads.empty() && p.reads.front().value) {
+            auto& r=p.reads.front(); auto& c=owner(p,r.owner);
+            last_beat_={c.inst.direction,c.inst.vector_address(r.index),r.index,r.value->vector_tag};
+            inbound_[s].push_back(std::move(*r.value));
+            ++c.done; trace("data_return",s,c,r.index);
+            p.reads.pop_front();
+        }
+        for(const auto& g:ddr4_.grants()) if(g.write && g.port==transport_lane_base_+s && p.sending &&
+             g.tail)
+            --p.sending;
+        std::erase_if(p.writes,[&](auto& w){
+            if(!ddr4_.write_completion_ready(w.key)) return false;
+            auto got=ddr4_.pop_write_completion(w.key);
+            auto& c=owner(p,w.owner);
+            if(got.address!=c.inst.vector_address(w.index) || !p.wid.at(w.id))
+                throw std::logic_error("unexpected B response");
+            if(w.last) {p.wid[w.id]=false;++stats_.b;}
+            ++c.done;
+            last_beat_={c.inst.direction,got.address,w.index,w.value->vector_tag};
+            trace("write_complete",s,c,w.index);
+            return true;
+        });
+    }
+    void read(std::size_t s,Port& p,Context& c) {
+        auto& i=c.inst;
+        const auto port=transport_lane_base_+s;
+        auto count=instruction_port_?pins::i_outstanding:limits_.read_ids;
+        const auto& busy=limits_.registered_credit?p.ar_busy:p.rid;
+        auto id=unsigned(std::find(busy.begin(),busy.begin()+count,false)-busy.begin());
+        if(i.indexed && c.metadata) {
+            if(!ddr4_.read_completion_ready(*c.metadata)) return;
+            auto m=ddr4_.pop_read_completion(*c.metadata);
+            unsigned idx=0;
+            for(unsigned j=0;j<4;++j) {
+                auto off=(i.index_address%32)+j;
+                idx|=unsigned(m.vector.payload[off/hw::kLanesPerTile][off%hw::kLanesPerTile])<<(8*j);
+            }
+            if(idx>=i.index_limit || i.vector_address(i.vector_count-1)>UINT64_MAX-31-512ull*idx)
+                throw std::out_of_range("invalid INDEXED_LOAD index");
+            i.ddr4_address+=512ull*idx; i.indexed=false;
+            p.rid[c.meta_id]=false; return;
+        }
+        if(p.held_read) id=*p.held_read;
+        if(id==count){++stats_.read_id_wait;return;}
+        const auto physical=limits_.rid_base+id;
+        auto address_ready=[&] {
+            if(!ddr4_.ready(port).ar) {p.held_read=id;++stats_.addr_wait;return false;}
+            p.held_read.reset();
+            return true;
+        };
+        if(i.indexed) {
+            if(!ddr4_.available() || !address_ready()) return;
+            auto addr=i.index_address&~31ull;
+            c.metadata=ddr4_.request_read(addr,2*port,Ddr4Model::Burst{physical,0,i.station,2,addr});
+            c.meta_id=id;p.rid[id]=true;return;
+        }
+        auto a=i.vector_address(c.next);
+        auto n=AxiProfile::length(a,i.vector_count-c.next,i.address_stride_bytes,
+            std::min(fifo_depth_vectors_,ddr4_.config().request_queue_depth));
+        const auto reserved=p.reads.size()+inbound_[s].size();
+        if(reserved+n>fifo_depth_vectors_ ||
+           (limits_.registered_credit && p.rx_reserved+n>fifo_depth_vectors_)) {
+            ++stats_.rx_wait;load_credit_wait_=true;trace("credit_wait",s,c,c.next);return;
+        }
+        if(n>ddr4_.available() || !address_ready()) return;
+        if(instruction_port_ || cycle_trace_enabled_)
+            events_.push_back({c.inst.vector_tag_base,a,s,n,false,physical});
+        last_read_request_=a;p.rid[id]=true;++stats_.ar;
+        trace("ddr_read_request",s,c,c.next);
+        for(unsigned b=0;b<n;++b) {
+            const bool last=b+1==n;
+            auto key=ddr4_.request_read(i.vector_address(c.next),2*port,
+                Ddr4Model::Burst{physical,b,i.station,unsigned(i.address_stride_bytes!=32),a,last});
+            p.reads.push_back({key,c.serial,c.next++,id,last,{}});
+        }
+        stats_.peak_rx=std::max(stats_.peak_rx,p.reads.size()+inbound_[s].size());
+        stats_.peak_reads=std::max(stats_.peak_reads,std::size_t(std::count(p.rid.begin(),p.rid.end(),true)));
+    }
+    void write(std::size_t s,Port& p,Context& c) {
+        auto& i=c.inst;
+        auto a=i.vector_address(c.next);
+        auto n=AxiProfile::length(a,i.vector_count-c.next,i.address_stride_bytes,
+            std::min(limits_.tx,ddr4_.config().request_queue_depth));
+        auto id=unsigned(std::find(p.wid.begin(),p.wid.begin()+limits_.write_ids,false)-p.wid.begin());
+        if(p.held_write) id=*p.held_write;
+        if(id==limits_.write_ids){++stats_.write_id_wait;return;}
+        if(n>outbound_[s].size() || n>ddr4_.available()){++stats_.tx_wait;return;}
+        auto& ready=ddr4_.ready(transport_lane_base_+s);
+        if(p.sending) {++stats_.tx_wait;return;}
+        if(!ready.aw) {
+            p.held_write=id;
+            if(ready.w && !p.skid) {p.skid=true; ++stats_.w_before_aw;}
+            ++stats_.addr_wait;
             return;
         }
-        completions_.push_back(Completion {
-            active->instruction.direction,
-            active->instruction.ddr4_address,
-            active->instruction.vector_count,
-            active->instruction.sync_tag,
-        });
-        trace("complete",stream,active->instruction.ddr4_address,active->completed_vectors,0);
-        active.reset();
-        ++pending_completion_notifications_;
-        pending_completion_sync_tags_.push_back(
-            completions_.back().sync_tag);
+        p.held_write.reset();
+        ++stats_.aw; p.wid[id]=true; p.sending+=n;
+        trace("ddr_write_request",s,c,c.next);
+        for(unsigned b=0;b<n;++b) {
+            const bool last=b+1==n;
+            auto v=std::move(outbound_[s].front());outbound_[s].pop_front();
+            auto key=ddr4_.request_write(i.vector_address(c.next),v,2*(transport_lane_base_+s)+1,
+                Ddr4Model::Burst{id,b,i.station,unsigned(i.address_stride_bytes!=32),a,last,b==0 && p.skid});
+            p.writes.push_back({key,c.serial,c.next++,id,last,std::move(v)});
+        }
+        p.skid=false;
     }
 
     void require_stream(std::size_t stream) const
@@ -352,9 +473,14 @@ private:
     std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection> outbound_{};
     std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection> inbound_{};
     std::array<std::deque<C2cDmaInstruction>, hw::kC2cStreamsPerDirection> queues_{};
-    std::array<std::optional<ActiveTransfer>, hw::kC2cStreamsPerDirection> active_{};
-    std::array<std::deque<PendingRequest>, hw::kC2cStreamsPerDirection>
-        pending_requests_{};
+    std::array<Port,hw::kC2cStreamsPerDirection> ports_{};
+    std::vector<Event> events_;
+    std::deque<C2cDmaInstruction> input_;
+    AxiLimits limits_{};
+    Counters stats_{};
+    bool instruction_port_{};
+    std::size_t phase_{};
+    std::uint64_t serial_{};
     std::optional<BeatTrace> last_beat_{};
     std::vector<Completion> completions_{};
     std::size_t pending_completion_notifications_{0};

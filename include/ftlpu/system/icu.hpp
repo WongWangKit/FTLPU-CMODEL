@@ -1400,7 +1400,8 @@ public:
         std::array<Mxm, kMxmQueues>& mxms,
         std::ostream* os = nullptr,
         std::array<C2cEndpoint*, hw::kHemispheres> c2cs = {},
-        std::array<C2cDmaEngine*, hw::kHemispheres> c2c_dmas = {})
+        std::array<C2cDmaEngine*, hw::kHemispheres> c2c_dmas = {},
+        std::array<std::array<C2cEndpoint*,2>,hw::kHemispheres> peers = {})
     {
         log_cycle_header(os);
         if(!program_loading_) queue_control_pool_.begin_cycle();
@@ -1418,9 +1419,25 @@ public:
         for (std::size_t hemisphere = 0;
              hemisphere < hw::kHemispheres;
              ++hemisphere) {
+            auto bound=[&](const C2cInstruction& op) -> C2cEndpoint* {
+                // A legacy, Peer-attached side has no distinct D/P encoding.
+                // Preserve its transport endpoint rather than sending into DMA.
+                if(!AxiProfile::distributed && peers[hemisphere][0])
+                    return peers[hemisphere][0];
+                if(op.fabric_stream_index>=AxiProfile::peer_sr(0) && AxiProfile::distributed) {
+                    if(AxiProfile::peer_sr(op.stream_index)!=op.fabric_stream_index)
+                        throw std::invalid_argument("native Peer must use P0/SR30 or P1/SR31");
+                    return peers[hemisphere][op.stream_index];
+                }
+                if(AxiProfile::distributed && (AxiProfile::data_sr(op.stream_index)!=op.fabric_stream_index ||
+                    !c2c_dmas[hemisphere] || op.stream_index>=c2c_dmas[hemisphere]->stream_count()))
+                    throw std::invalid_argument("D endpoint lane/SR mismatch");
+                return c2cs[hemisphere];
+            };
             const auto c2c_tx = program_loading_ ? decltype(c2c_tx_queues_[hemisphere].dispatch_next()){} : c2c_tx_queues_[hemisphere].dispatch_next();
             if (c2c_tx.has_value()) {
-                if (c2cs[hemisphere] == nullptr) {
+                auto* ep=bound(*c2c_tx);
+                if (!ep) {
                     throw std::logic_error(
                         "ICU issued C2C TX without an attached hemisphere endpoint");
                 }
@@ -1436,7 +1453,7 @@ public:
                             c2c_tx->consumer.mem_slice,
                             c2c_tx->consumer.mem_bank)].launch();
                 }
-                c2cs[hemisphere]->tx().issue(*c2c_tx);
+                ep->tx().issue(*c2c_tx);
                 any = true;
                 if (os != nullptr) {
                     *os << "  ICU -> C2C."
@@ -1449,11 +1466,12 @@ public:
 
             const auto c2c_rx = program_loading_ ? decltype(c2c_rx_queues_[hemisphere].dispatch_next()){} : c2c_rx_queues_[hemisphere].dispatch_next();
             if (c2c_rx.has_value()) {
-                if (c2cs[hemisphere] == nullptr) {
+                auto* ep=bound(*c2c_rx);
+                if (!ep) {
                     throw std::logic_error(
                         "ICU issued C2C RX without an attached hemisphere endpoint");
                 }
-                c2cs[hemisphere]->rx().issue(*c2c_rx);
+                ep->rx().issue(*c2c_rx);
                 any = true;
                 if (os != nullptr) {
                     *os << "  ICU -> C2C."
@@ -1467,7 +1485,7 @@ public:
             }
 
             const auto c2c_dma =
-                program_loading_ ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next();
+                (program_loading_ || (c2c_dmas[hemisphere] && !c2c_dmas[hemisphere]->can_issue())) ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next();
             if (c2c_dma.has_value()) {
                 if (c2c_dmas[hemisphere] == nullptr) {
                     throw std::logic_error(

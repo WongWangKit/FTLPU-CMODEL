@@ -165,17 +165,103 @@ function(ftlpu_generate_hardware_config input_json output_header)
                 ftlpu_json_get(${output} ${section} ${field})
             endif()
         endif()
-        if(NOT "${${output}}" MATCHES "^[1-9][0-9]*$"
+        # A zero jitter window means deterministic latency (e.g. MAX).
+        # Keep depths, clock rates, base latencies and AXI budgets positive.
+        if("${section}" STREQUAL "external_memory" AND "${field}" MATCHES "^ddr_(read|write)_latency_jitter_cycles$")
+            if(NOT "${${output}}" MATCHES "^(0|[1-9][0-9]*)$" OR "${${output}}" GREATER 2147483647)
+                message(FATAL_ERROR "${section}.${field} must be a non-negative integer <= 2147483647")
+            endif()
+        elseif(NOT "${${output}}" MATCHES "^[1-9][0-9]*$"
             OR "${${output}}" GREATER 2147483647)
             message(FATAL_ERROR "${section}.${field} must be a positive integer <= 2147483647")
         endif()
     endmacro()
+    ftlpu_timing_parameter(AXI_i_outstanding 8 distributed_axi i_outstanding)
+    ftlpu_timing_parameter(AXI_i_rx_beats 128 distributed_axi i_rx_beats)
+    ftlpu_timing_parameter(AXI_d_read_outstanding 24 distributed_axi d_read_outstanding)
+    ftlpu_timing_parameter(AXI_d_write_outstanding 16 distributed_axi d_write_outstanding)
+    ftlpu_timing_parameter(AXI_d_tx_beats 64 distributed_axi d_tx_beats)
+    ftlpu_timing_parameter(AXI_d_waves 21 distributed_axi d_waves)
+    ftlpu_timing_parameter(AXI_desc_fifo 8 distributed_axi desc_fifo)
+    ftlpu_timing_parameter(AXI_desc_rate_num 1 distributed_axi desc_rate_num)
+    ftlpu_timing_parameter(AXI_desc_rate_den 2 distributed_axi desc_rate_den)
+    ftlpu_timing_parameter(AXI_ddr_banks 16 distributed_axi ddr_banks)
+    ftlpu_timing_parameter(AXI_row_bytes 8192 distributed_axi row_bytes)
+    ftlpu_timing_parameter(AXI_turn_cycles 2 distributed_axi turn_cycles)
+    ftlpu_timing_parameter(AXI_closed_cycles 4 distributed_axi closed_cycles)
+    ftlpu_timing_parameter(AXI_conflict_cycles 10 distributed_axi conflict_cycles)
+    ftlpu_timing_parameter(AXI_far_cycles 1 distributed_axi far_cycles)
+    ftlpu_timing_parameter(AXI_cross_cycles 3 distributed_axi cross_cycles)
+    ftlpu_timing_parameter(AXI_lpu_clock_mhz 500 external_memory lpu_clock_mhz)
+    ftlpu_timing_parameter(AXI_ddr_peak_bandwidth_mbytes_per_second 51200 external_memory ddr_peak_bandwidth_mbytes_per_second)
+    ftlpu_timing_parameter(AXI_ddr_read_latency_cycles 35 external_memory ddr_read_latency_cycles)
+    ftlpu_timing_parameter(AXI_ddr_write_latency_cycles 25 external_memory ddr_write_latency_cycles)
+    ftlpu_timing_parameter(AXI_ddr_read_latency_jitter_cycles 15 external_memory ddr_read_latency_jitter_cycles)
+    ftlpu_timing_parameter(AXI_ddr_write_latency_jitter_cycles 10 external_memory ddr_write_latency_jitter_cycles)
+    ftlpu_timing_parameter(AXI_ddr_request_queue_depth 256 external_memory ddr_request_queue_depth)
+    ftlpu_timing_parameter(AXI_ddr_latency_random_seed 1179929680 external_memory ddr_latency_random_seed)
+    foreach(field IN ITEMS mem_records mxm_records sxm_records vxm_records qctl_targets)
+        ftlpu_timing_parameter(AXI_${field} 1 distributed_axi ${field})
+    endforeach()
+    string(JSON AXI_SCHEMA ERROR_VARIABLE no_axi TYPE "${FTLPU_HW_JSON}" distributed_axi)
+    set(AXI_VERSION 0)
+    set(AXI_OLDEST_READY false)
+    set(AXI_DATA_SR "24,25,26,27,28,29,18,19")
+    set(AXI_PEER_SR "30,31")
+    if(NOT no_axi)
+        ftlpu_json_get(AXI_VERSION distributed_axi version)
+        string(JSON read_order ERROR_VARIABLE no_order GET "${FTLPU_HW_JSON}" distributed_axi read_order)
+        if(NOT no_order)
+            if(read_order STREQUAL "oldest-ready")
+                set(AXI_OLDEST_READY true)
+            elseif(NOT read_order STREQUAL "id-rr")
+                message(FATAL_ERROR "Invalid distributed AXI read order")
+            endif()
+        endif()
+        ftlpu_json_get(beat distributed_axi beat_bytes)
+        ftlpu_json_get(eff external_memory ddr_scheduling_efficiency_percent)
+        foreach(pair IN ITEMS data_sr peer_sr)
+            ftlpu_json_get(pins distributed_axi ${pair})
+            string(JSON pin_type TYPE "${FTLPU_HW_JSON}" distributed_axi ${pair})
+            if(NOT pin_type STREQUAL "ARRAY" OR NOT pins MATCHES "^\\[[0-9, ]+\\]$")
+                message(FATAL_ERROR "AXI pins must be an array of unsigned integers")
+            endif()
+            string(REGEX REPLACE "[^0-9,]" "" pins "${pins}")
+            if((pair STREQUAL "data_sr" AND NOT pins STREQUAL AXI_DATA_SR)
+               OR (pair STREQUAL "peer_sr" AND NOT pins STREQUAL AXI_PEER_SR))
+                message(FATAL_ERROR "Invalid distributed AXI binding: ${pair}")
+            endif()
+        endforeach()
+        if(NOT AXI_mem_records EQUAL 3136 OR NOT AXI_mxm_records EQUAL 8192 OR
+           NOT AXI_sxm_records EQUAL 1024 OR NOT AXI_vxm_records EQUAL 1536 OR
+           NOT AXI_qctl_targets EQUAL 228 OR NOT AXI_VERSION EQUAL 1 OR NOT beat EQUAL 32 OR NOT AXI_lpu_clock_mhz EQUAL 500
+           OR NOT FTLPU_HW_TILES_PER_SLICE EQUAL 4 OR NOT FTLPU_HW_LANES_PER_TILE EQUAL 8
+           OR NOT eff EQUAL 100 OR AXI_ddr_peak_bandwidth_mbytes_per_second LESS 704000
+           OR NOT FTLPU_HW_MEM_ROWS_PER_BANK EQUAL 8192)
+            message(FATAL_ERROR "Invalid distributed AXI v1 LPU32 geometry or external memory budget")
+        endif()
+    endif()
+
     ftlpu_timing_parameter(FTLPU_DMA_FIFO_DEPTH 16 external_memory dma_fifo_depth_vectors)
     ftlpu_timing_parameter(FTLPU_PROGRAM_BUS_BYTES 32 program_load bus_bytes_per_cycle)
     ftlpu_timing_parameter(FTLPU_PROGRAM_ROUTE_LATENCY 1 program_load route_latency_cycles)
     ftlpu_timing_parameter(FTLPU_PROGRAM_WRITE_II 1 program_load imem_write_ii_cycles)
     ftlpu_timing_parameter(FTLPU_PROGRAM_COMMIT_LATENCY 1 program_load imem_write_commit_latency_cycles)
 
+    if(AXI_VERSION)
+        if(AXI_desc_rate_den GREATER 65536)
+            message(FATAL_ERROR "Invalid AXI descriptor denominator")
+        endif()
+        math(EXPR required "${AXI_desc_rate_num} * 2")
+        if(AXI_i_outstanding GREATER 16 OR AXI_i_rx_beats GREATER 128 OR
+           AXI_d_read_outstanding GREATER 48 OR AXI_d_write_outstanding GREATER 32 OR
+           AXI_d_tx_beats GREATER 64 OR FTLPU_DMA_FIFO_DEPTH GREATER 128 OR
+           AXI_d_waves GREATER 21 OR AXI_desc_rate_den LESS required OR
+           AXI_ddr_request_queue_depth LESS 2560 OR NOT FTLPU_HW_MEM_SLICES EQUAL 52 OR
+           NOT FTLPU_HW_MEM_BANKS EQUAL 2)
+            message(FATAL_ERROR "Distributed AXI capacity or geometry exceeds supported limits")
+        endif()
+    endif()
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/FTLPUIcuGeometry.cmake")
 
     set(FTLPU_POSITIVE_INTEGER_FIELDS
@@ -748,6 +834,12 @@ function(ftlpu_generate_hardware_config input_json output_header)
 
     get_filename_component(output_directory "${output_header}" DIRECTORY)
     file(MAKE_DIRECTORY "${output_directory}")
+    # Hash resolved fields, not JSON formatting or omitted defaults.
+    set(FTLPU_DISTRIBUTED_AXI "${AXI_VERSION}" PARENT_SCOPE)
+    set(AXI_PROFILE_HASH "")
+    file(READ "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hardware_config.hpp.in" profile_template)
+    string(CONFIGURE "${profile_template}" profile_normalized @ONLY)
+    string(SHA256 AXI_PROFILE_HASH "${profile_normalized}")
     configure_file(
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hardware_config.hpp.in"
         "${output_header}"

@@ -249,12 +249,25 @@ ftlpu_add_test(icu_c2c_packet_codec_test
 ftlpu_add_test(rmsnorm_test tests/kernel/rmsnorm_test.cpp kernel.rmsnorm kernel native fast)
 ftlpu_add_test(w8a16_projection_test tests/kernel/w8a16_projection_test.cpp kernel.w8a16_projection kernel native fast)
 ftlpu_add_test(w8a16_swiglu_test tests/kernel/w8a16_swiglu_test.cpp kernel.w8a16_swiglu kernel native fast)
-ftlpu_add_test(prefill_weight_streams_test tests/kernel/w8a16_projection_test.cpp kernel.prefill_weight_streams kernel native fast)
+ftlpu_add_test(prefill_weight_streams_test tests/kernel/prefill_weight_streams_test.cpp
+    kernel.prefill_weight_streams kernel native dma fast)
+if(MINGW)
+    target_compile_options(prefill_weight_streams_test PRIVATE -Wa,-mbig-obj)
+endif()
 ftlpu_add_test(smollm2_decode_ffn_test tests/model/smollm2/decode_ffn_test.cpp model.native.ffn model native fast)
 ftlpu_add_test(smollm2_prefill_attention_test tests/model/smollm2/prefill_attention_test.cpp model.native.attention model native fast)
 ftlpu_add_test(decoder_decode_layer_test tests/model/decoder/decode_layer_test.cpp model.native.decoder_layer model native slow)
 
 # Subsystem tests: multiple hardware blocks connected by physical SR routes.
+if(FTLPU_DISTRIBUTED_AXI)
+    ftlpu_add_test(streamed_ffn_test tests/kernel/streamed_ffn_test.cpp
+        kernel.streamed_ffn kernel native icu fast)
+    ftlpu_add_test(distributed_axi_test tests/subsystem/c2c/distributed_axi_test.cpp
+        subsystem.axi.distributed subsystem dma c2c icu)
+    if(MINGW)
+        target_compile_options(distributed_axi_test PRIVATE -Wa,-mbig-obj)
+    endif()
+endif()
 ftlpu_add_test(c2c_test tests/subsystem/c2c/dual_chip_test.cpp
     subsystem.c2c.dual_chip subsystem c2c fast)
 ftlpu_add_test(c2c_dma_ddr4_test tests/subsystem/c2c/dma_ddr4_test.cpp

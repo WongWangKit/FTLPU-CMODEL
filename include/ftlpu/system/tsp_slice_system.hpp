@@ -6,6 +6,7 @@
 #include "ftlpu/routing/combine_controller.hpp"
 
 #include "ftlpu/c2c/dma.hpp"
+#include "ftlpu/c2c/native_window.hpp"
 #include "ftlpu/c2c/link.hpp"
 #include "ftlpu/c2c/slice.hpp"
 #include "ftlpu/core/hardware_params.hpp"
@@ -128,17 +129,22 @@ public:
         return active_stream_routes_[hemisphere_index(hemisphere)];
     }
 
+    NativeLoads& loads(Hemisphere h) {return loads_.at(hemisphere_index(h));}
+    const NativeLoads& loads(Hemisphere h) const {return loads_.at(hemisphere_index(h));}
+
     void attach_c2c(
         Hemisphere hemisphere,
         C2cLink& outbound_link,
-        C2cLink& inbound_link)
+        C2cLink& inbound_link,std::size_t port=0)
     {
         require_phase(CyclePhase::Idle, "attaching C2C");
-        const auto index = hemisphere_index(hemisphere);
-        c2cs_[index].emplace(stream_layout_.c2c_ports);
-        c2c_outbound_links_[index] = &outbound_link;
-        c2c_inbound_links_[index] = &inbound_link;
-        c2c_dmas_[index] = nullptr;
+        auto& p=peers_.at(hemisphere_index(hemisphere)).at(port);
+        if(p.endpoint) throw std::logic_error("Peer already attached");
+        p.endpoint.emplace(stream_layout_.c2c_ports,"Peer");
+        p.tx=&outbound_link; p.rx=&inbound_link;
+    }
+    C2cEndpoint& peer_endpoint(Hemisphere h,std::size_t port) {
+        return peers_.at(hemisphere_index(h)).at(port).endpoint.value();
     }
 
     void attach_c2c_dma(
@@ -149,8 +155,6 @@ public:
         const auto index = hemisphere_index(hemisphere);
         c2cs_[index].emplace(stream_layout_.c2c_ports, "C2C DMA",
             true);
-        c2c_outbound_links_[index] = nullptr;
-        c2c_inbound_links_[index] = nullptr;
         c2c_dmas_[index] = &dma;
     }
 
@@ -170,14 +174,13 @@ public:
 
     bool has_c2c(Hemisphere hemisphere) const noexcept
     {
-        return c2cs_[hemisphere_index(hemisphere)].has_value();
+        const auto i=hemisphere_index(hemisphere);
+        return c2cs_[i] || peers_[i][0].endpoint || peers_[i][1].endpoint;
     }
 
     bool has_c2c() const noexcept
     {
-        return std::any_of(
-            c2cs_.begin(), c2cs_.end(),
-            [](const auto& endpoint) { return endpoint.has_value(); });
+        return has_c2c(Hemisphere::East) || has_c2c(Hemisphere::West);
     }
 
     void detach_c2c(Hemisphere hemisphere)
@@ -185,8 +188,7 @@ public:
         require_phase(CyclePhase::Idle, "detaching C2C");
         const auto index = hemisphere_index(hemisphere);
         c2cs_[index].reset();
-        c2c_outbound_links_[index] = nullptr;
-        c2c_inbound_links_[index] = nullptr;
+        peers_[index]={};
         c2c_dmas_[index] = nullptr;
     }
 
@@ -195,25 +197,21 @@ public:
         require_phase(CyclePhase::Idle, "detaching all C2C endpoints");
         for (std::size_t index = 0; index < hw::kHemispheres; ++index) {
             c2cs_[index].reset();
-            c2c_outbound_links_[index] = nullptr;
-            c2c_inbound_links_[index] = nullptr;
+            peers_[index]={};
             c2c_dmas_[index] = nullptr;
         }
     }
 
     C2cEndpoint& c2c_endpoint(Hemisphere hemisphere)
     {
-        auto& endpoint = c2cs_[hemisphere_index(hemisphere)];
-        if (!endpoint.has_value()) {
-            throw std::logic_error(
-                "TSP hemisphere has no attached C2C endpoint");
-        }
-        return *endpoint;
+        return const_cast<C2cEndpoint&>(std::as_const(*this).c2c_endpoint(hemisphere));
     }
 
     const C2cEndpoint& c2c_endpoint(Hemisphere hemisphere) const
     {
         const auto& endpoint = c2cs_[hemisphere_index(hemisphere)];
+        const auto& link = peers_[hemisphere_index(hemisphere)][0].endpoint;
+        if (link && (!endpoint || !AxiProfile::distributed)) return *link;
         if (!endpoint.has_value()) {
             throw std::logic_error(
                 "TSP hemisphere has no attached C2C endpoint");
@@ -405,6 +403,8 @@ public:
         if(!routing_.idle() || routing_.plan_in_use() || !expert_tasks_.idle() || !expert_weights_.idle() || !expert_macros_.idle() || !routing_combine_.idle() || routing_pending_)return false;
         if (!common_barrier_resources_drained()) return false;
         for (std::size_t h=0;h<hw::kHemispheres;++h) {
+            if(!loads_[h].pending().empty()) return false;
+            for(const auto& p:peers_[h]) if(p.endpoint && (!p.endpoint->tx().idle() || !p.endpoint->rx().idle())) return false;
             if (c2cs_[h] && (!c2cs_[h]->tx().idle() || !c2cs_[h]->rx().idle())) return false;
             if (c2c_dmas_[h] && !c2c_dmas_[h]->drained()) return false;
         }
@@ -474,6 +474,8 @@ public:
         icu_.reset();
         for (auto& counts : passive_bridge_transfer_counts_) counts.fill(0);
         for (auto& cycles : last_passive_bridge_cycles_) cycles.fill(0);
+        loads_={};
+        for(auto& side:peers_) for(auto& p:side) if(p.endpoint) p.endpoint->reset();
         for (auto& endpoint : c2cs_) {
             if (endpoint.has_value()) endpoint->reset();
         }
@@ -660,8 +662,11 @@ private:
         }
         for(std::size_t unit=0;unit<kMxmCount;++unit)
             if(!icu_.native_mxm_iq(unit).done())require_active_mxm(unit);
+        std::array<std::array<C2cEndpoint*,2>,hw::kHemispheres> peers{};
+        for(unsigned h=0;h<hw::kHemispheres;++h) for(unsigned n=0;n<2;++n)
+            if(peers_[h][n].endpoint) peers[h][n]=&*peers_[h][n].endpoint;
         icu_.dispatch(
-            mems_, vxm_, sxms_, mxms_, sinks.icu, c2c_endpoints, c2c_dmas);
+            mems_, vxm_, sxms_, mxms_, sinks.icu, c2c_endpoints, c2c_dmas, peers);
         phase_ = CyclePhase::Dispatched;
     }
 
@@ -705,8 +710,9 @@ private:
                 mems_[hemisphere].evaluate(
                     fabric,
                     sinks.mem != nullptr || sinks.capture_mem_trace);
+                loads_[hemisphere].commit(mems_[hemisphere],cycle_);
                 sxms_[hemisphere].evaluate(fabric);
-                if (c2cs_[hemisphere].has_value()) {
+                if (has_c2c(static_cast<Hemisphere>(hemisphere))) {
                     evaluate_c2c(hemisphere, fabric);
                 }
                 stream_layout_.topology.stage_active_routes(
@@ -766,11 +772,7 @@ private:
         StreamRegisterFabric& fabric)
     {
         auto& endpoint = c2cs_[hemisphere];
-        if (!endpoint.has_value()) {
-            throw std::logic_error("incomplete TSP C2C attachment");
-        }
 
-        std::optional<C2cReceiveNotification> notification;
         if (c2c_dmas_[hemisphere] != nullptr) {
             endpoint->tx().evaluate(fabric, *c2c_dmas_[hemisphere]);
             while (const auto request =
@@ -814,24 +816,17 @@ private:
                     consumer.mem_bank);
                 const auto tag = received.sync_tag == 0
                     ? received.fabric_stream_index : received.sync_tag;
-                return icu_.mem_accepts_synchronized_notification(
-                    location, tag);
+                return icu_.mem_accepts_synchronized_notification(location, tag) &&
+                    loads_[h].grant(received.stream_index,consumer.mem_slice,consumer.mem_bank,cycle_);
             };
             endpoint->rx().evaluate_shared(
                 fabric, *c2c_dmas_[hemisphere],
                 hardware_configuration_.c2c_streams_per_direction,
                 ready, notify);
-        } else {
-            if (c2c_outbound_links_[hemisphere] == nullptr
-                || c2c_inbound_links_[hemisphere] == nullptr) {
-                throw std::logic_error("incomplete TSP C2C link attachment");
-            }
-            notification = endpoint->evaluate(
-                fabric,
-                *c2c_outbound_links_[hemisphere],
-                *c2c_inbound_links_[hemisphere]);
         }
-        if (notification.has_value()
+        for(auto& port:peers_[hemisphere]) if(port.endpoint) {
+            auto notification=port.endpoint->evaluate(fabric,*port.tx,*port.rx);
+            if (notification.has_value()
             && notification->consumer.notify_mem) {
             const auto location = IcuLocation::Mem(
                 notification->consumer.hemisphere,
@@ -844,6 +839,7 @@ private:
             } else
                 icu_.notify_mem_synchronized(
                     location, notification->sync_tag);
+        }
         }
     }
 
@@ -1261,8 +1257,12 @@ private:
     std::array<Mxm, kMxmCount> mxms_{};
     InstructionControlUnit icu_{};
     std::array<std::optional<C2cEndpoint>, hw::kHemispheres> c2cs_{};
-    std::array<C2cLink*, hw::kHemispheres> c2c_outbound_links_{};
-    std::array<C2cLink*, hw::kHemispheres> c2c_inbound_links_{};
+    std::array<NativeLoads,hw::kHemispheres> loads_{};
+    struct PeerPort {
+        std::optional<C2cEndpoint> endpoint;
+        C2cLink *tx{}, *rx{};
+    };
+    std::array<std::array<PeerPort,2>,hw::kHemispheres> peers_{};
     std::array<C2cDmaEngine*, hw::kHemispheres> c2c_dmas_{};
     std::size_t cycle_{0};
     std::array<std::array<std::size_t, hw::kWestStreams>, hw::kHemispheres>

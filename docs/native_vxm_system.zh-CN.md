@@ -34,14 +34,24 @@ ALU 执行各自占用实际边沿；不能把 `start` 当作 MEM 输入或输�
 字段上限为 count=1023、interval=255。多个 command 的 start 必须递增，上一条尚未
 排空时发下一条会报调度错误，不会暗中推迟 MEM 时间线。
 
-重复的 first/last、累加与反馈语义直接来自原生控制器。累加模式仅在最后一次输出；
-普通命令默认仍只在末次输出。独立 token 可在 resident 命令设置
-`output_each=true`（NVX1 的 resident flags bit 2，非输出端口保留位）。
-此时要求 `output=true`、非累加、无 phase override。FP32 每次仍占两拍，
-只在最后一次完成后结束整个命令。interval 是最小间隔，不是固定的消费时刻。
-旧版不认识 bit 2 的加载器需更新；未设置该位的镜像编码不变。
-每拍可读 `issued_stages(sl)` 和 `arithmetic_stages(sl)` 两个 16 位掩码，
-后者剔除 Bypass；数据 lane 数来自机型，控制槽仍为 8。
+驻留命令默认只在最后一次重复输出。处理独立的逐行向量时，设置
+`resident.output_each = true` 可让同一条命令每次重复都输出。比如
+`count = 3` 时，BF16 共输出 3 拍，FP32 共输出 3 对低、高半字。
+每行的发射仍由 `execute_ready` 和 `interval` 共同约束。重复次数不改变
+配置传播、链长、固定输出连线或最后一行完成后的排空条件。
+
+NVX1 每条 run 的 flags 位 0、1、2 分别是 `accumulate`、`output`、
+`output_each`。位 2 为零的已有镜像按原语义执行。逐行输出要求开启输出、
+关闭累加且没有 phase 覆盖。编码器和装载器均拒绝非法组合。归约保留
+末次输出。基线 `933a6a1` 的装载器会拒绝新置位的镜像。
+
+`vxm.lanes` 必须等于 `topology.lanes_per_tile`。切换机型需重新编译。
+默认 LPU32 采用 4×8，`config/ftlpu-max.json` 采用 20×16 和 FIFO 转置。
+VXM 输入与输出每个 stream 在一个 SL 上传输一个字节向量，长度与 lane 数相同。
+端口模型的 `MemPort::Word` 在 8 lanes 下保持为 uint64_t，在 16 lanes 下
+使用按 lane 索引的字节数组。整机和端口模型均使用同一个 `rtl::VxmTile`。
+`issued_stages(sl)` 和 `arithmetic_stages(sl)` 记录实际接收操作的 ALU 掩码，
+后者排除 Bypass。
 
 ## SR 与时序
 
@@ -111,3 +121,23 @@ Log 在 Q3 或 Q7 使用 `0x26`，对应 C3、C7、C11、C15。bank 3 的高 28 
 读口冲突、路由 softmax 权重、FP16/BF16 Combine，以及 1/3/32 行 expert 的原生 MXM/VXM
 联合调度、任务复用和完成等待。程序加载测试覆盖 NVX1 从 DDR 到 ICU、start 门控及排空。
 这些是 C++ 集成回归；本次没有重新完成整芯片 RTL 差分对拍。
+
+
+## 两种机型的 VXM 回归
+
+在仓库根目录运行以下命令。默认 LPU32 使用单独的构建目录，不传
+`FTLPU_HARDWARE_CONFIG` 即选用 `config/ftlpu-rtl-lpu32.json`（分布式 AXI v1）。
+`config/ftlpu-lpu32.json` 是另一份兼容配置。MAX 没有启用 LPU32 的
+分布式 AXI；其 DDR 读写抖动显式为 0，表示不叠加随机延迟。
+切换机型后应重新编译调用端，16 lanes 不能继续把 MEM 数据当作 64 位标量。
+
+```sh
+cmake -S . -B build-vxm-max -DCMAKE_BUILD_TYPE=Release -DFTLPU_HARDWARE_CONFIG=config/ftlpu-max.json
+cmake --build build-vxm-max --config Release --target native_vxm_system_test vxm_native_datapath_test vxm_input_buffer_test vxm_native_geometry_test mem_port_test
+ctest --test-dir build-vxm-max -C Release -R 'unit.vxm|subsystem.vxm.native|unit.mem.port' --output-on-failure
+```
+
+整机测试通过 NVX1 编解码、ICU、MEM 与两组镜像链验证三次重复的 BF16 和
+FP32 输出，检查逐行数据、归约、相邻 SL 一拍偏移、FP32 双拍、发射掩码与排空。
+端口测试还核对 8/16 lanes 下的对角读写、Gather、Tap 与片内 MEM 传输。
+这些测试不能用于推断整模型性能或 RTL 时序。

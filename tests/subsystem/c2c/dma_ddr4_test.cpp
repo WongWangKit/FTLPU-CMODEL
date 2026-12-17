@@ -39,13 +39,14 @@ Ddr4Config ideal_ddr4(std::size_t beat_bytes,
     std::size_t channels = 1)
 {
     Ddr4Config config;
+    config.locality = false;
     config.beat_bytes = beat_bytes;
     config.read_latency_cycles = read_latency;
     config.write_latency_cycles = write_latency;
     config.request_queue_depth = queue_depth;
     config.transfer_channels = channels;
     config.peak_bandwidth_bytes_per_second =
-        config.lpu_clock_hz * beat_bytes * channels;
+        config.lpu_clock_hz * beat_bytes * channels * 2; // enough on either channel, global cap remains channels
     config.read_latency_jitter_cycles = 0;
     config.write_latency_jitter_cycles = 0;
     return config;
@@ -117,9 +118,12 @@ void test_default_ddr4_bandwidth_and_latency_jitter()
 {
     auto config = Ddr4Config {};
     require(config.lpu_clock_hz == 500'000'000
-            && config.peak_bandwidth_bytes_per_second == 51'200'000'000,
-        "default DDR4 platform is not 500 MHz dual-channel DDR4-3200");
+            && config.peak_bandwidth_bytes_per_second == (AxiProfile::distributed ? 704'000'000'000 : 51'200'000'000),
+        "unexpected memory budget");
 
+    // Replay the former 51.2 GB/s budget with whole beats.
+    config.peak_bandwidth_bytes_per_second=51'200'000'000;
+    config.locality=false;
     config.read_latency_cycles = 0;
     config.read_latency_jitter_cycles = 0;
     auto bandwidthModel = Ddr4Model(config);
@@ -165,6 +169,7 @@ void test_default_ddr4_bandwidth_and_latency_jitter()
     };
 
     config = Ddr4Config {};
+    config.locality=false;
     config.peak_bandwidth_bytes_per_second =
         config.lpu_clock_hz * hw::kPhysicalVectorBytes
         * config.transfer_channels;
@@ -477,7 +482,6 @@ void test_eight_shared_c2c_lanes_write_through_mem()
 {
     constexpr auto kHemisphere = Hemisphere::East;
     constexpr auto kLaneCount = std::size_t {8};
-    constexpr auto kFabricBase = std::size_t {24};
     constexpr auto kTargetRow = std::size_t {73};
     constexpr auto kDdr4Base = std::uint64_t {0x10000};
     auto system = C2cDmaSystem(
@@ -496,7 +500,7 @@ void test_eight_shared_c2c_lanes_write_through_mem()
                 hw::kPhysicalVectorBytes, 200 + lane, lane));
         chip.icu().enqueue_c2c_receive(kHemisphere, lane,
             kHemisphere, targetSlice, 1, true, kTargetRow,
-            1, 1, kFabricBase + lane);
+            1, 1, AxiProfile::data_sr(lane));
 
         const auto queue = InstructionControlUnit::mem_queue(
             kHemisphere, targetSlice, 1);
@@ -505,7 +509,7 @@ void test_eight_shared_c2c_lanes_write_through_mem()
             hw::kMemEastBoundaryStreamRegisterColumn - (group + 1);
         chip.icu().enqueue_mem_synchronized_write(queue,
             MemInstruction::Write(
-                kTargetRow, StreamId::West(kFabricBase + lane)),
+                kTargetRow, StreamId::West(AxiProfile::data_sr(lane))),
             1, transportNops);
     }
 
@@ -552,8 +556,8 @@ void test_mem_sr_tx_dma_ddr4()
         kHemisphere, kSourceSlice);
     chip.icu().enqueue_mem(
         source_queue,
-        MemInstruction::Read(kSourceRow, StreamId::East(kStream)));
-    chip.icu().enqueue_c2c_send(kHemisphere, kStream);
+        MemInstruction::Read(kSourceRow, StreamId::East(AxiProfile::data_sr(kStream))));
+    chip.icu().enqueue_c2c_send(kHemisphere, kStream,1,AxiProfile::data_sr(kStream));
     chip.icu().enqueue_c2c_dma(
         kHemisphere, C2cDmaInstruction::Store(
             kDdr4Address, 1, hw::kPhysicalVectorBytes, kStream));
@@ -661,11 +665,11 @@ void test_mem_read_sync_tx_dma_ddr4()
     const auto sourceQueue = InstructionControlUnit::mem_queue(
         kHemisphere, kSourceSlice);
     chip.icu().enqueue_mem_synchronized_read(sourceQueue,
-        MemInstruction::Read(kSourceRow, StreamId::East(kLane)),
+        MemInstruction::Read(kSourceRow, StreamId::East(AxiProfile::data_sr(kLane))),
         kVectorCount, kSyncTag, 0, 1, kVectorCount);
     chip.icu().enqueue_c2c_tx_raw(kHemisphere,
         C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
-            kHemisphere, kLane, kLane, kVectorCount, kSyncTag,
+            kHemisphere, kLane, AxiProfile::data_sr(kLane), kVectorCount, kSyncTag,
             C2cMemNotifyRoute::Mem(
                 kHemisphere, kSourceSlice, 0))));
     chip.icu().enqueue_c2c_dma(kHemisphere,
@@ -733,8 +737,8 @@ void test_eight_indexed_tx_lanes_store_to_ddr4()
         chip.icu().enqueue_mem_nop(queue, kLaneCount);
         chip.icu().enqueue_mem(queue,
             MemInstruction::Read(
-                kSourceRow, StreamId::East(lane)));
-        chip.icu().enqueue_c2c_send(kHemisphere, lane, 1, lane);
+                kSourceRow, StreamId::East(AxiProfile::data_sr(lane))));
+        chip.icu().enqueue_c2c_send(kHemisphere, lane, 1, AxiProfile::data_sr(lane));
         chip.icu().enqueue_c2c_dma(kHemisphere,
             C2cDmaInstruction::Store(
                 kDdr4Base + lane * hw::kPhysicalVectorBytes,
@@ -773,7 +777,6 @@ void test_sixteen_lane_shared_ingress_sustains_qwen_page()
 {
     constexpr std::size_t kVectorsPerLane = 768;
     constexpr std::size_t kLaneCount = 8;
-    constexpr std::size_t kFabricBase = 24;
     auto system = C2cDmaSystem {};
     auto& chip = system.chip();
 
@@ -796,7 +799,7 @@ void test_sixteen_lane_shared_ingress_sustains_qwen_page()
                     hw::kPhysicalVectorBytes, 0, lane));
             chip.icu().enqueue_c2c_receive(hemisphere, lane,
                 hemisphere, slice, 1, true, 0,
-                kVectorsPerLane, 1, kFabricBase + lane);
+                kVectorsPerLane, 1, AxiProfile::data_sr(lane));
             const auto queue = InstructionControlUnit::mem_queue(
                 hemisphere, slice, 1);
             const auto group = slice / hw::kMemSlicesPerGroup;
@@ -804,7 +807,7 @@ void test_sixteen_lane_shared_ingress_sustains_qwen_page()
                 hw::kMemEastBoundaryStreamRegisterColumn - (group + 1);
             chip.icu().enqueue_mem_synchronized_write(queue,
                 MemInstruction::Write(
-                    0, StreamId::West(kFabricBase + lane)),
+                    0, StreamId::West(AxiProfile::data_sr(lane))),
                 kVectorsPerLane, transport, 1);
         }
     }

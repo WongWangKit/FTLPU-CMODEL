@@ -2,6 +2,7 @@
 #include "ftlpu/icu/active_macro_context.hpp"
 #include "ftlpu/icu/macro_bitstream_decoder.hpp"
 #include <span>
+#include <tuple>
 
 namespace ftlpu {
 struct MemMacro {
@@ -9,10 +10,12 @@ struct MemMacro {
   MemInstruction instruction;
 };
 
-// Macro v1 reference assembler. Each descriptor uses a full native template;
-// repeats and address induction occupy one context independent of trip count.
+// Macro v1: the default keeps one template per command. AffineRun uses
+// one extended template and dictionary entry 0 for an entire regular run.
+// This only compresses the image, not the number of dispatched contexts.
+enum class MemMacroEncoding { Explicit, AffineRun };
 inline std::vector<IcuRawImemWord96>
-encode_mem_macro_image(std::span<const MemMacro> macros) {
+encode_mem_macro_image(std::span<const MemMacro> macros, MemMacroEncoding encoding) {
   if (macros.size() > 0xffffff)
     throw std::invalid_argument("MEM macro count");
   std::vector<IcuRawImemWord96> words(1);
@@ -28,7 +31,27 @@ encode_mem_macro_image(std::span<const MemMacro> macros) {
                                                       << (cursor % 32);
     }
   };
-  emit(0, 3); // empty delta dictionary
+  const bool affine = encoding == MemMacroEncoding::AffineRun && macros.size() > 1;
+  emit(affine ? 1 : 0, 3);
+  auto signature = [](MemMacro m) {
+    m.instruction.address = 0;
+    const auto& s = m.schedule;
+    return std::make_tuple(isa::encode_mem_instruction(m.instruction),
+        s.inner_count, s.inner_interval, s.inner_stride,
+        s.outer_count, s.outer_interval, s.outer_stride, s.induction_target);
+  };
+  auto step = [](const MemMacro& a, const MemMacro& b) {
+    return std::pair{b.schedule.start_cycle - a.schedule.start_cycle,
+                     std::int64_t(b.instruction.address) - std::int64_t(a.instruction.address)};
+  };
+  if (affine) {
+    auto [dt, da] = step(macros[0], macros[1]);
+    if (macros.size() > 65536 || !dt || dt >= (1u << 22) ||
+        da < -8192 || da >= 8192 || macros[0].schedule.start_cycle > UINT32_MAX)
+      throw std::invalid_argument("MEM affine run outside Macro v1 field range");
+    emit(dt, 22);
+    emit(static_cast<std::uint32_t>(da), 14);
+  }
   auto previous_cycle = macros[0].schedule.start_cycle;
   auto previous_address = macros[0].instruction.address;
   emit(static_cast<std::uint32_t>(previous_cycle), 32);
@@ -41,8 +64,16 @@ encode_mem_macro_image(std::span<const MemMacro> macros) {
       throw std::invalid_argument("unsorted MEM macros");
     auto address = op.address;
     op.address = 0; // supplied by the initial operand or following delta
-    emit(0, 1);
-    emit(1, 1); // one run, extended native template
+    if (affine && i) {
+      if (s.start_cycle > UINT32_MAX || signature(macros[i]) != signature(macros[0]) ||
+          step(macros[i-1], macros[i]) != step(macros[0], macros[1]))
+        throw std::invalid_argument("irregular MEM affine run");
+      emit(0, 1); // dictionary index 0
+      continue;
+    }
+    emit(affine, 1);
+    if (affine) emit(macros.size()-1, 16);
+    emit(1, 1); // extended native template
     emit(static_cast<std::uint32_t>(isa::encode_mem_instruction(op)), 32);
     emit(s.inner_count, 32);
     emit(s.inner_interval, 32);
@@ -63,5 +94,9 @@ encode_mem_macro_image(std::span<const MemMacro> macros) {
     previous_address = address;
   }
   return words;
+}
+inline std::vector<IcuRawImemWord96>
+encode_mem_macro_image(std::span<const MemMacro> macros) {
+  return encode_mem_macro_image(macros, MemMacroEncoding::Explicit);
 }
 } // namespace ftlpu

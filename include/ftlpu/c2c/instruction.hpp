@@ -91,8 +91,7 @@ struct C2cInstruction {
                 "C2C Receive vector_count must be non-zero");
         }
         if (base_row >= hw::kSramDepthRows
-            || (vector_count - 1) * row_stride
-                > hw::kSramDepthRows - 1 - base_row) {
+            || (row_stride && (vector_count - 1) > (hw::kSramDepthRows - 1 - base_row)/row_stride)) {
             throw std::out_of_range(
                 "C2C Receive row sequence exceeds the MEM bank");
         }

@@ -16,8 +16,10 @@ struct C2cVector {
 
 struct C2cLinkConfig {
     std::size_t beat_bytes{hw::kC2cBytesPerStreamPerCycle};
-    std::size_t flight_latency_cycles{0};
+    std::size_t flight_latency_cycles{2};
     std::size_t rx_fifo_depth_vectors{4};
+
+    std::size_t credit_latency_cycles{1};
 
     void validate() const
     {

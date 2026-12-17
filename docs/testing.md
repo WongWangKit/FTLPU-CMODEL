@@ -1,5 +1,7 @@
 # Test Organization
 
+- [Distributed AXI: default LPU32 configuration, timing and test evidence](distributed_axi.zh-CN.md).
+
 Tests are organized by behavioral scope.
 
 | Layer | Directory | CTest prefix | Scope |

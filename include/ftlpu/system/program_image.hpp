@@ -14,6 +14,9 @@ struct ProgramImage {
     std::size_t physical_word_bytes{0};
     std::uint32_t end_cycle{0};
     std::uint64_t generation{0};
+    // Host manifest only, not part of an instruction word.
+    std::uint64_t transport_abi{};
+    bool wait_for_previous{};
     std::size_t word_bytes() const noexcept {
         if (physical_word_bytes) return physical_word_bytes;
         switch(storage) {

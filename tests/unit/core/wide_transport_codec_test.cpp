@@ -21,7 +21,7 @@ int main() try
     for (std::size_t i=0;i<hw::kPhysicalVectorBytes;++i)
         vector.payload[i/hw::kLanesPerTile][i%hw::kLanesPerTile]=static_cast<std::uint8_t>(i+1);
     constexpr auto beatBytes = hw::kC2cBytesPerStreamPerCycle;
-    C2cLink link({beatBytes,0,1});
+    C2cLink link({beatBytes,0,1,0});
     link.send(vector);
     const auto beats=(hw::kPhysicalVectorBytes+beatBytes-1)/beatBytes;
     for (std::size_t i=0;i<beats;++i) {
@@ -32,11 +32,20 @@ int main() try
     const auto received=link.pop_received();
     require(received.payload==vector.payload && received.vector_tag==91 && link.can_send(),
         "C2C reassembly or credit return failed");
+    C2cLink delayed({beatBytes,0,1,2});
+    delayed.send(vector);
+    for(std::size_t i=0;i<beats;++i) delayed.tick();
+    delayed.pop_received();
+    delayed.tick();
+    require(!delayed.can_send(),"returned Peer credit arrived too soon");
+    delayed.tick();
+    require(delayed.can_send(),"lost delayed Peer credit");
     Ddr4Config config;
+    config.locality=false;
     config.beat_bytes=beatBytes;config.read_latency_cycles=0;config.write_latency_cycles=0;
     config.read_latency_jitter_cycles=0;config.write_latency_jitter_cycles=0;
     config.transfer_channels=1;
-    config.peak_bandwidth_bytes_per_second=config.lpu_clock_hz*beatBytes;
+    config.peak_bandwidth_bytes_per_second=config.lpu_clock_hz*2*beatBytes; // one beat available per channel, one global grant
     Ddr4Model ddr(config);
     ddr.initialize_vector(0x1000,vector);
     const auto request=ddr.request_read(0x1000);

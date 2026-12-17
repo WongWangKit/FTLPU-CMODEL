@@ -82,6 +82,7 @@ public:
         for (auto& pipeline : stream_pipelines_) pipeline = {};
         for (auto& completed : stream_completed_) completed.clear();
         read_requests_.clear();
+        reserved_ = {};
     }
 
     void issue(C2cInstruction instruction)
@@ -228,10 +229,42 @@ private:
 
             auto& queue = stream_queues_[stream];
             auto& pipeline = stream_pipelines_[stream];
-            if (!queue.empty() && !pipeline[0].has_value()) {
+            // MEM_READ_SYNC: reserve TX space before asking for a read. Waiting
+            // for tile 0 to arrive before launching the next request would
+            // serialize a whole round trip per vector. Keep Bank changes fenced
+            // until every previous return has been sampled, independently of B.
+            auto& reserved = reserved_[stream];
+            if constexpr (requires { external.tx_free(stream); }) {
+                if (reserved < queue.size() && queue[reserved].consumer.notify_mem) {
+                    const auto& op = queue[reserved];
+                    const auto& bank = op.consumer;
+                    auto same = [&](const C2cInstruction& other) {
+                        return other.consumer.notify_mem &&
+                               other.consumer.hemisphere == bank.hemisphere &&
+                               other.consumer.mem_slice == bank.mem_slice &&
+                               other.consumer.mem_bank == bank.mem_bank &&
+                               other.sync_tag == op.sync_tag;
+                    };
+                    auto used = reserved + completed.size();
+                    bool compatible = !reserved || same(queue.front());
+                    for (const auto& stage : pipeline) if (stage) {
+                        ++used;
+                        compatible &= same(stage->instruction);
+                    }
+                    if (compatible && used < external.tx_free(stream)) {
+                        publish_mem_read_request(op);
+                        ++reserved;
+                    }
+                }
+            }
+            const bool promote = !queue.empty() && !pipeline[0] &&
+                (reserved || !queue.front().consumer.notify_mem ||
+                 !requires { external.tx_free(stream); });
+            if (promote) {
                 pipeline[0] = ActiveSend {std::move(queue.front()), {}};
                 queue.pop_front();
-                publish_mem_read_request(pipeline[0]->instruction);
+                if (reserved) --reserved;
+                else publish_mem_read_request(pipeline[0]->instruction);
             }
 
             auto advance = std::array<bool, hw::kTileRows> {};
@@ -320,6 +353,7 @@ private:
         hw::kC2cStreamsPerDirection> stream_pipelines_{};
     std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection>
         stream_completed_{};
+    std::array<std::size_t, hw::kC2cStreamsPerDirection> reserved_{};
     std::deque<C2cTransmitReadRequest> read_requests_{};
 };
 
@@ -483,13 +517,12 @@ public:
             auto vector = external.pop_received();
             notification = C2cReceiveNotification {
                 queue_.front().consumer,
-                queue_.front().stream_index,
+                queue_.front().fabric_stream_index,
                 queue_.front().sync_tag,
                 vector.vector_tag,
             };
-            pipeline_[0] = ActiveReceive {
-                std::move(queue_.front()), std::move(vector)};
-            queue_.pop_front();
+            pipeline_[0] = ActiveReceive {queue_.front(), std::move(vector)};
+            if(!--queue_.front().consumer.vector_count) queue_.pop_front();
         }
 
         auto output = StreamOutputPort(
@@ -501,7 +534,7 @@ public:
             }
             output.write_payload_segment(
                 tile,
-                stage->instruction.stream_index,
+                stage->instruction.fabric_stream_index,
                 stage->vector.payload[tile],
                 stage->vector.vector_tag);
         }

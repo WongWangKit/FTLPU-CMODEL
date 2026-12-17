@@ -152,12 +152,104 @@ void routing_weights() {
         "native softmax weight");
   v.release_control(7);
 }
+// Exercise the decoded NVX1 command, both mirrored chains and the complete
+// SL wave. Distinct lane data catches accidental replication of lanes 0..7.
+void repeated_rows(rtl::Format fmt, bool reduce) {
+  auto sys = std::make_unique<TspSliceSystem>();
+  auto &icu = sys->icu();
+  auto &mem = sys->mem_array(Hemisphere::East);
+  auto &v = sys->vxm_unit();
+  constexpr unsigned count = 3, interval = 16;
+  auto c = command(0, fmt);
+  auto &r = c.resident;
+  r.config.words[0] = 0x21; // input + immediate zero
+  r.config.words[1] = reduce ? 0x19 : 0; // add ACC or bypass
+  r.accumulate = reduce;
+  r.output_each = !reduce;
+  r.interval = interval;
+  r.count = count;
+  auto words = encode_vxm_program_image({{{0,c,false}}});
+  auto [decoded, rows] = decode_vxm_program_image(words);
+  check(decoded.runs.front().command.resident.output_each == !reduce,
+        "lost NVX1 output mode");
+  icu.install_vxm_program(decoded, rows);
+  icu.launch_vxm_program();
+  const unsigned beats = fmt == rtl::Format::Fp32 ? 2 : 1;
+  const auto sample = [=](unsigned row, unsigned tile, unsigned lane) {
+    // Exact BF16 sums. FP32 also exercises the low beat.
+    return float(lane + 1 + row + tile % 5) + (beats == 2 ? 0.0009765625f : 0.f);
+  };
+  auto bits = [=](float x) {
+    return rtl::vxmath::narrow(std::bit_cast<uint32_t>(x), fmt);
+  };
+  for (unsigned slice = 0; slice < 4; ++slice) {
+    const unsigned stream = slice < 2 ? slice : 16 + slice - 2;
+    for (unsigned row = 0; row < count; ++row)
+      for (unsigned sl = 0; sl < hw::kTileRows; ++sl)
+        for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
+          for (unsigned b = 0; b < beats; ++b)
+            mem.set_sram_lane_byte(slice, sl, row * beats + b, l,
+                bits(sample(row,sl,l)) >> (16*b + 8*(slice%2)));
+    const auto distance = mem.ports().output_column(slice, StreamDirection::West)
+                          - sys->stream_layout().vxm_input.column;
+    const auto q = InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
+    icu.enqueue_mem_macro(q, {30-distance-1+(slice>=2), beats,1,1,count,
+                          interval,beats,IcuInductionTarget::MemAddress},
+                          MemInstruction::Read(0, StreamId::West(stream)));
+  }
+  icu.prime_raw_macro_frontends();
+  std::array<unsigned, 2*hw::kTileRows> seen{}, first{};
+  std::array<unsigned, hw::kTileRows> adds{};
+  for (unsigned t = 0; t < 100 + hw::kTileRows; ++t) {
+    sys->tick({});
+    for (unsigned sl = 0; sl < hw::kTileRows; ++sl) {
+      adds[sl] += std::popcount(v.arithmetic_stages(sl));
+      for (const auto &o : v.outputs_at(sl)) {
+        check(o.stream==0 || o.stream==8, "unexpected repeat stream");
+        const unsigned index = sl + (o.stream ? hw::kTileRows : 0);
+        const unsigned row = seen[index]/beats, beat = seen[index]%beats;
+        check(row < (reduce ? 1u : count), "duplicate repeat result");
+        if (!seen[index]) first[index] = t;
+        check(t == first[index]+row*interval+beat, "repeat or FP32 beat timing");
+        for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+          float expected = 0;
+          if (reduce) {
+            for (unsigned k = 0; k < count; ++k) expected += sample(k,sl,l);
+          } else expected = sample(row,sl,l);
+          const auto half = o.byte_values[l][0] | (unsigned(o.byte_values[l][1])<<8);
+          check(half == ((bits(expected)>>(16*beat)) & 65535), "repeat data");
+        }
+        ++seen[index];
+      }
+    }
+  }
+  for (unsigned i = 0; i < seen.size(); ++i) {
+    check(seen[i] == (reduce ? 1 : count)*beats, "repeat count");
+    check(first[i] == first[0]+i%hw::kTileRows+(i>=hw::kTileRows), "repeat SL skew");
+  }
+  for (const auto n : adds)
+    check(n == count*2*(reduce ? 2 : 1), "VXM arithmetic issue count");
+  check(v.idle() && icu.program_queues_done(), "repeat did not drain");
+}
 void codec_and_rejection() {
   VxmProgram p{{{3, command(3), false}}};
   auto words = encode_vxm_program_image(p);
   auto [decoded, rows] = decode_vxm_program_image(words);
   check(rows == 1 && encode_vxm_program_image(decoded) == words,
         "VXM image roundtrip");
+  check(words.at(9)==2, "NVX1 default flags changed");
+  for (auto flags : {4u,7u,8u}) {
+    auto invalid = words;
+    invalid[9] = flags;
+    rejects([&] { decode_vxm_program_image(invalid); });
+  }
+  auto override = command(0);
+  override.phase.emplace();
+  override.resident.output_each = true;
+  rejects([&] { validate_vxm_command(override); });
+  override.resident.output_each = false;
+  override.phase->output_each = true;
+  rejects([&] { validate_vxm_command(override); });
   words.pop_back();
   rejects([&] { decode_vxm_program_image(words); });
   auto c = command(0);
@@ -200,6 +292,8 @@ int main() {
       for (unsigned op = 0; op < 4; ++op)
         run_special(op, f);
     rejects([] { run_special(0, rtl::Format::Fp32, false); });
+    for (auto fmt : {rtl::Format::Bf16,rtl::Format::Fp32})
+      for (bool reduce : {false,true}) repeated_rows(fmt,reduce);
     routing_weights();
     codec_and_rejection();
     std::cout << "NATIVE_VXM_SYSTEM PASS specials=12 FP32_two_beat "

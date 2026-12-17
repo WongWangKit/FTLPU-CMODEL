@@ -37,6 +37,7 @@ public:
     finished_.fill(true);
     input_ = {};
     outputs_ = {};
+    registered_output_ = false;
     required_ = {};
     buffers_ = {};
     route_lanes_ = {};
@@ -110,6 +111,14 @@ public:
   }
   Hemisphere input_group_source(std::size_t g) const {
     return topk_.active() ? topk_.group_source(g) : input_sources_.at(g);
+  }
+  // Direct kernels expose the post-tick value. A synchronous SR bridge
+  // samples output_pending_q before the edge that advances the FP32 half.
+  // This is a sampling choice, not a FIFO: no extra copy or drain token.
+  void configure_registered_output(bool enabled) {
+    if (!idle() || owner_)
+      throw std::logic_error("changing VXM output sampling while busy");
+    registered_output_ = enabled;
   }
   void configure_output_block_destination(std::size_t b, Hemisphere h) {
     output_destinations_.at(b) = h;
@@ -255,12 +264,13 @@ public:
         throw std::logic_error("native VXM tile/controller fault");
       if (next.done)
         finished_[t] = true;
+      const auto& pins = registered_output_ ? pre : out;
       for (unsigned s = 0; s < 16; s += 2)
-        if (out.valid[s] && out.valid[s + 1]) {
+        if (pins.valid[s] && pins.valid[s + 1]) {
           Output o{s, 2};
           for (unsigned l = 0; l < kLanes; ++l) {
-            o.byte_values[l][0] = out.bytes[s][l];
-            o.byte_values[l][1] = out.bytes[s + 1][l];
+            o.byte_values[l][0] = pins.bytes[s][l];
+            o.byte_values[l][1] = pins.bytes[s + 1][l];
           }
           outputs_[t].push_back(o);
         }
@@ -277,6 +287,7 @@ public:
   }
 
 private:
+  bool registered_output_{};
   std::array<rtl::VxmTile, kTileCount> tiles_;
   std::array<std::uint16_t, kTileCount> issued_stages_{}, arithmetic_stages_{};
   std::array<rtl::VxmController, kTileCount> controllers_;

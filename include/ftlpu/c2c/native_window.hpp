@@ -1,0 +1,97 @@
+#pragma once
+#include "ftlpu/c2c/axi_profile.hpp"
+#include "ftlpu/mem/mem_array.hpp"
+#include <array>
+#include <deque>
+#include <optional>
+
+namespace ftlpu {
+// Manifest sideband; neither the packet nor its reserved bits are extended.
+struct NativeWindow {
+    std::uint64_t generation{};
+    std::uint32_t phase{}, sequence{};
+    std::size_t port{}, slice{}, bank{}, first{}, limit{}, quota{};
+    std::size_t distance() const {
+        return hw::kMemEastBoundaryStreamRegisterColumn - (slice/hw::kMemSlicesPerGroup + 1);
+    }
+    std::size_t capacity(bool store=false) const {
+        const auto tail=AxiProfile::last_use(store,distance());
+        return first<limit && limit-first>tail?limit-first-tail:0;
+    }
+};
+class NativeLoads {
+public:
+    struct Receipt {
+        NativeWindow window;
+        std::size_t admitted{},launched{},committed{};
+        std::optional<std::size_t> first_native, last_native, last_tile, retired;
+    };
+    void validate(const NativeWindow& w, std::size_t now) const {
+        if(!w.generation || !w.sequence || w.port>=8 || w.slice>=hw::kMemSliceColumns ||
+            w.bank>=hw::kMemBanksPerSlice || w.first>=w.limit || w.quota==0 ||
+            w.capacity()<w.quota || w.limit<=now || w.generation<generation_)
+            throw std::invalid_argument("invalid native load window");
+        if(generation_ && w.generation!=generation_ && !pending_.empty())
+            throw std::logic_error("old generation not drained");
+        unsigned count=0;
+        for(const auto& r:pending_) {
+            const auto& a=r.window;
+            if(a.port==w.port) ++count;
+            if(a.slice==w.slice && a.bank==w.bank && w.first<a.limit && a.first<w.limit)
+                throw std::invalid_argument("overlapping windows on one MEM bank");
+        }
+        if(count>=2 || pending_.size()>=16) throw std::logic_error("load window table full");
+        if(w.generation==generation_ && w.sequence<=watermark_)
+            throw std::invalid_argument("non-monotone load sequence");
+    }
+    void arm(const NativeWindow& w,std::size_t cycle) {
+        validate(w,cycle);
+        generation_=w.generation; watermark_=w.sequence;
+        pending_.push_back({w,cycle});
+    }
+    void set_phase(std::uint32_t phase) {phase_=phase;}
+    bool grant(std::size_t port,std::size_t slice,std::size_t bank,std::size_t time) {
+        std::size_t waves=0;
+        for(auto& r:pending_) if(r.window.port==port)
+            waves+=r.launched-r.committed/hw::kTileRows;
+        for(auto& r:pending_) {
+            const auto& w=r.window;
+            if(w.port!=port || r.launched==w.quota) continue;
+            if(w.slice!=slice || w.bank!=bank)
+                throw std::logic_error("RX target does not match Bank grant");
+            if(time>=w.limit || w.limit-time<=AxiProfile::last_use(false,w.distance()))
+                throw std::runtime_error("native window expired before final wave");
+            if(w.phase!=phase_ || time<w.first || waves>=pins::d_waves) {
+                ++wait_;return false;
+            }
+            if(!r.launched) r.first_native=time;
+            ++r.launched; r.last_native=time;return true;
+        }
+        return true; // Unwindowed, statically scheduled native program.
+    }
+    void commit(const MemArrayModel& mem,std::size_t cycle) {
+        for(auto& r:pending_) {
+            auto& w=r.window;
+            r.committed=mem.transport_committed_segments(w.generation,w.sequence,w.slice,w.bank);
+            if(r.committed>r.launched*hw::kTileRows) throw std::logic_error("unissued load commit");
+            if(!r.last_tile && r.committed==w.quota*hw::kTileRows) r.last_tile=cycle;
+        }
+        while(!pending_.empty() && pending_.front().last_tile) {
+            pending_.front().retired=cycle;
+            cq_.push_back(pending_.front());pending_.pop_front();
+        }
+    }
+    const auto& pending() const {return pending_;}
+    const auto& receipts() const {return cq_;}
+    std::size_t wait_cycles() const {return wait_;}
+    void acknowledge() {
+        if(cq_.empty()) throw std::logic_error("empty native CQ");
+        cq_.pop_front();
+    }
+private:
+    std::deque<Receipt> pending_,cq_;
+    std::uint64_t generation_{};
+    std::uint32_t phase_{},watermark_{};
+    std::size_t wait_{};
+};
+} // namespace ftlpu

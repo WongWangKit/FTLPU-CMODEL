@@ -265,6 +265,8 @@ struct C2cDmaIcuInstruction {
         const C2cDmaInstruction& instruction,
         std::uint32_t sync_tag = std::numeric_limits<std::uint32_t>::max())
     {
+        if(instruction.indexed || instruction.station)
+            throw std::invalid_argument("indexed load/placement requires an AXI manifest, not a legacy packet");
         auto result = C2cDmaIcuInstruction {instruction.direction,
             endpoint_hemisphere, instruction.stream_index,
             instruction.ddr4_address, instruction.vector_count,

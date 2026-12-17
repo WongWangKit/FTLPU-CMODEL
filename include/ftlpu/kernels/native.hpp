@@ -1,6 +1,6 @@
 #pragma once
 #include "ftlpu/vxm/default_lut.hpp"
-#include "ftlpu/system/tsp_slice_system.hpp"
+#include "ftlpu/system/c2c_dma_system.hpp"
 #include <cmath>
 #include <memory>
 #include <span>
@@ -21,6 +21,10 @@ public:
   explicit Native(TspSliceSystem &system) : system_(system) {
     require_idle();
     initialize_native_vxm_lut_defaults(system_);
+  }
+  // Keep DDR, loader, DMA and compute on the same physical clock.
+  explicit Native(C2cDmaSystem &system) : Native(system.chip()) {
+    transport_ = &system;
   }
   std::uint64_t cycles() const { return system_.cycle(); }
   static std::uint32_t bits(float x) { return std::bit_cast<std::uint32_t>(x); }
@@ -166,8 +170,34 @@ public:
   std::vector<float> projection(std::span<const float> x, unsigned rows,
                                 unsigned k, std::span<const std::int8_t> w,
                                 unsigned columns, float scale = 1.f) {
+    return project(x, rows, k, w, columns, scale, {});
+  }
+
+  // Bank 0, East. One entry per (output block, input block), in that order.
+  // Q8 rows run in reverse output order, BF16 scales have one lane per K.
+  struct ResidentTile {
+    unsigned slice, row, scale_row;
+  };
+  std::vector<float> projection_resident(std::span<const float> x, unsigned rows,
+      unsigned k, unsigned columns, std::span<const ResidentTile> tiles) {
+    if (tiles.empty() || k % width || columns % width ||
+        tiles.size() != std::size_t(k / width) * (columns / width))
+      throw std::invalid_argument("resident projection tile layout");
+    const auto depth = system_.hardware_configuration().sram_depth_rows;
+    for (auto tile : tiles)
+      if (tile.slice < 6 || tile.slice == 9 || tile.slice == 10 ||
+          tile.slice >= hw::kMemSliceColumns || tile.row >= depth ||
+          depth - tile.row < width || tile.scale_row >= depth)
+        throw std::invalid_argument("resident tile outside weight SRAM");
+    return project(x, rows, k, {}, columns, 1.f, tiles);
+  }
+
+private:
+  std::vector<float> project(std::span<const float> x, unsigned rows,
+      unsigned k, std::span<const std::int8_t> w, unsigned columns,
+      float scale, std::span<const ResidentTile> tiles) {
     if (!rows || !k || !columns || x.size() != std::size_t(rows) * k ||
-        w.size() != std::size_t(k) * columns)
+        (tiles.empty() && w.size() != std::size_t(k) * columns))
       throw std::invalid_argument("projection shape");
     if (system_.hardware_configuration().sram_depth_rows < 200 + width)
       throw std::invalid_argument(
@@ -189,15 +219,17 @@ public:
           for (unsigned sl = 0; sl < hw::kTileRows; ++sl)
             for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
               const unsigned row = sl * hw::kLanesPerTile + l;
-              mem.set_sram_lane_byte(9, sl, 0, l, sb);
-              mem.set_sram_lane_byte(10, sl, 0, l, sb >> 8);
-              for (unsigned j = 0; j < width; ++j) {
-                const unsigned col = n + width - 1 - j;
-                mem.set_sram_lane_byte(
-                    8, sl, j, l,
-                    kb + row < k && col < columns
-                        ? std::uint8_t(w[(kb + row) * columns + col])
-                        : 0);
+              if (tiles.empty()) {
+                mem.set_sram_lane_byte(9, sl, 0, l, sb);
+                mem.set_sram_lane_byte(10, sl, 0, l, sb >> 8);
+                for (unsigned j = 0; j < width; ++j) {
+                  const unsigned col = n + width - 1 - j;
+                  mem.set_sram_lane_byte(
+                      8, sl, j, l,
+                      kb + row < k && col < columns
+                          ? std::uint8_t(w[(kb + row) * columns + col])
+                          : 0);
+                }
               }
               for (unsigned t = 0; t < batch; ++t) {
                 const auto a = rtl::vxmath::narrow(
@@ -216,9 +248,11 @@ public:
                 MemInstruction::Read(row,StreamId::East(stream)).with_delay3());
           };
           MxmProgram p;
-          read(9, 0, p.parameter_streams[0], parameter + 1, 1);
-          read(10, 0, p.parameter_streams[1], parameter + 1, 1);
-          read(8, 0, p.weight_q_stream, load + 1, width);
+          const auto tile = tiles.empty() ? ResidentTile{8, 0, 0}
+              : tiles[(n / width) * (k / width) + kb / width];
+          read(9, tile.scale_row, p.parameter_streams[0], parameter + 1, 1);
+          read(10, tile.scale_row, p.parameter_streams[1], parameter + 1, 1);
+          read(tile.slice, tile.row, p.weight_q_stream, load + 1, width);
           read(0, 100, 8, compute + 1, batch);
           read(1, 100, 9, compute + 1, batch);
           auto op = kb == 0 ? (last ? rtl::BackendOperation::DirectOut
@@ -262,6 +296,8 @@ public:
       }
     return y;
   }
+
+public:
   std::vector<float> ffn(std::span<const float> x, unsigned rows,
                          unsigned hidden, unsigned intermediate,
                          std::span<const std::int8_t> gate,
@@ -452,7 +488,8 @@ private:
   }
   void drain(unsigned limit) {
     for (unsigned t = 0; t < limit; ++t) {
-      system_.tick({});
+      if (transport_) transport_->tick();
+      else system_.tick({});
       if (system_.icu().program_queues_done() &&
           system_.common_barrier_resources_drained())
         return;
@@ -470,5 +507,6 @@ private:
     cursor = at + 1;
   }
   TspSliceSystem &system_;
+  C2cDmaSystem *transport_{};
 };
 } // namespace ftlpu::kernels

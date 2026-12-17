@@ -166,7 +166,7 @@ void test_tx_diagonal_pipeline_emits_one_vector_per_cycle()
 
 void test_link_credit_and_serialization()
 {
-    auto link = C2cLink(C2cLinkConfig {8, 2, 1});
+    auto link = C2cLink(C2cLinkConfig {8, 2, 1, 0});
     auto vector = C2cVector {};
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -190,7 +190,7 @@ void test_link_credit_and_serialization()
 
 void test_dual_chip_rx_notifies_mem_and_writes_sram()
 {
-    constexpr auto kStream = 5U;
+    constexpr auto kStream = 1U;
     constexpr auto kSourceSlice = 48U;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kSourceRow = 23U;
@@ -229,12 +229,12 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     source.icu().enqueue_mem(
         source_queue,
-        MemInstruction::Read(kSourceRow, StreamId::East(kStream)));
-    source.icu().enqueue_c2c_send(Hemisphere::East, kStream);
+        MemInstruction::Read(kSourceRow, StreamId::East(AxiProfile::peer_sr(kStream))));
+    source.icu().enqueue_c2c_send(Hemisphere::East, kStream, 1, AxiProfile::peer_sr(kStream));
 
     destination.icu().enqueue_c2c_receive(
         Hemisphere::West,
-        kStream, Hemisphere::West, kTargetSlice);
+        kStream, Hemisphere::West, kTargetSlice,0,true,0,1,1,AxiProfile::peer_sr(kStream));
     destination.icu().enqueue_control(
         IcuLocation::Mem(Hemisphere::West, kTargetSlice),
         IcuControlInstruction::Sync());
@@ -243,7 +243,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
         kRxToTargetNops);
     destination.icu().enqueue_mem(
         target_queue,
-        MemInstruction::Write(kTargetRow, StreamId::West(kStream)));
+        MemInstruction::Write(kTargetRow, StreamId::West(AxiProfile::peer_sr(kStream))));
 
     bool observed_sync_wait = false;
     bool observed_sync_release = false;
@@ -258,9 +258,9 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     require(observed_sync_wait, "destination MEM did not wait on C2C receive");
     require(observed_sync_release, "C2C receive did not notify destination MEM ICU");
-    require(source.c2c_endpoint(Hemisphere::East).tx().idle(),
+    require(source.peer_endpoint(Hemisphere::East,kStream).tx().idle(),
         "C2C TX did not finish four-tile gather");
-    require(destination.c2c_endpoint(Hemisphere::West).rx().idle(),
+    require(destination.peer_endpoint(Hemisphere::West,kStream).rx().idle(),
         "C2C RX did not finish four-tile replay");
 
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
@@ -285,7 +285,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
 void test_dual_hemisphere_endpoints_transfer_in_parallel()
 {
-    constexpr auto kStream = 7U;
+    constexpr auto kStream = 0U;
     constexpr auto kSourceSlice = 48U;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kTargetGroup =
@@ -332,13 +332,13 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         source.icu().enqueue_mem(
             source_queue,
             MemInstruction::Read(
-                kSourceRows[source_index], StreamId::East(kStream)));
-        source.icu().enqueue_c2c_send(source_hemisphere, kStream);
+                kSourceRows[source_index], StreamId::East(AxiProfile::peer_sr(kStream))));
+        source.icu().enqueue_c2c_send(source_hemisphere, kStream, 1, AxiProfile::peer_sr(kStream));
         destination.icu().enqueue_c2c_receive(
             destination_hemisphere,
             kStream,
             destination_hemisphere,
-            kTargetSlice);
+            kTargetSlice,0,true,0,1,1,AxiProfile::peer_sr(kStream));
         destination.icu().enqueue_control(
             IcuLocation::Mem(destination_hemisphere, kTargetSlice),
             IcuControlInstruction::Sync());
@@ -346,7 +346,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         destination.icu().enqueue_mem(
             target_queue,
             MemInstruction::Write(
-                kTargetRows[source_index], StreamId::West(kStream)));
+                kTargetRows[source_index], StreamId::West(AxiProfile::peer_sr(kStream))));
     }
 
     for (std::size_t cycle = 0; cycle < 24; ++cycle) system->tick();
