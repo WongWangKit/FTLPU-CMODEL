@@ -338,7 +338,7 @@ int main() {
         if (t == 1)
           vi.execute = true;
         for (unsigned stream = 0; stream < 32; ++stream)
-          for (unsigned l = 0; l < 8; ++l) {
+          for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
             const std::uint32_t value = fmt == 0   ? 0x3c00 + l
                                         : fmt == 1 ? 0x3f80 + l
                                                    : 0x3f801234 + l;
@@ -351,7 +351,7 @@ int main() {
         for (unsigned stream = 0; stream < 16; stream += 2)
           if (vo.valid[stream]) {
             ++output_beats;
-            for (unsigned l = 0; l < 8; ++l) {
+            for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
               const auto half = unsigned(vo.bytes[stream][l]) |
                                 (unsigned(vo.bytes[stream + 1][l]) << 8);
               const auto value = fmt == 0   ? 0x3c00 + l

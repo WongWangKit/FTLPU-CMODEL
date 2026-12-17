@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
 
 namespace ftlpu {
@@ -13,6 +14,9 @@ inline void validate_vxm_command(const VxmCommand &c) {
   const auto &r = c.resident;
   const auto &g = r.config.global;
   g.encode();
+  if ((r.output_each && (r.accumulate || !r.output || c.phase)) ||
+      (c.phase && c.phase->output_each))
+    throw std::invalid_argument("output_each requires non-accumulating resident output without phase override");
   if (!r.count || r.count > 1023 || !r.interval || r.interval > 255 ||
       g.lhs_bits != unsigned(g.lhs == rtl::Format::Fp32) ||
       g.rhs_bits != unsigned(g.rhs == rtl::Format::Fp32))
@@ -50,7 +54,7 @@ struct VxmProgram {
   std::vector<VxmCommandRun> runs;
 };
 inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
-  if (p.runs.empty() || p.runs.size() > 4096 || !rows || rows > 32)
+  if (p.runs.empty() || p.runs.size() > kVxmProgramMaxRuns || !rows || rows > 32)
     throw std::invalid_argument("native VXM program capacity");
   for (std::size_t i = 0; i < p.runs.size(); ++i) {
     auto c = p.runs[i].command;
@@ -124,7 +128,8 @@ encode_vxm_program_image(const VxmProgram &p, std::uint32_t rows = 1) {
     w.insert(w.end(),
              {run.start, unsigned(run.per_token), r.config.global.encode(),
               active, r.count, r.interval,
-              unsigned(r.accumulate) | (unsigned(r.output) << 1), immediate});
+              unsigned(r.accumulate) | (unsigned(r.output) << 1) |
+                  (unsigned(r.output_each) << 2), immediate});
     for (auto word : r.config.words)
       w.push_back(word);
     for (auto v : c.immediate)
@@ -147,7 +152,7 @@ decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
   };
   if (get() != 0x3158564eu)
     throw std::invalid_argument("native VXM image version");
-  const auto rows = get(32), count = get(4096);
+  const auto rows = get(32), count = get(kVxmProgramMaxRuns);
   VxmProgram p;
   for (unsigned n = 0; n < count; ++n) {
     VxmCommandRun run;
@@ -159,9 +164,10 @@ decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
     const auto active = get(255);
     r.count = get(1023);
     r.interval = get(255);
-    const auto flags = get(3), immediate = get(255);
+    const auto flags = get(7), immediate = get(255);
     r.accumulate = flags & 1;
     r.output = flags & 2;
+    r.output_each = flags & 4;
     for (unsigned q = 0; q < 8; ++q) {
       r.config.active[q] = (active >> q) & 1;
       r.config.words[q] = get(255);

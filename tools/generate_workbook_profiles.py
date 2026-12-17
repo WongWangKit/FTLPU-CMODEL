@@ -34,6 +34,7 @@ def main():
         config["target"]["name"] = name
         config["topology"].update(hemispheres=value(12), tiles_per_slice=value(13),
                                   lanes_per_tile=value(14))
+        config["vxm"]["lanes"] = config["topology"]["lanes_per_tile"]
         config["sxm"]["transpose"]["fifo"]["delay_step_cycles"] = config["topology"]["lanes_per_tile"] - 1
         config["mem"].update(slices_per_hemisphere=value(29), banks_per_slice=value(31),
                              rows_per_bank=value(32), bytes_per_lane=value(33))

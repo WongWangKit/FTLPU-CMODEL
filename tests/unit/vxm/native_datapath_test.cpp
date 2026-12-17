@@ -1,4 +1,5 @@
 #include "ftlpu/vxm/program.hpp"
+#include "ftlpu/cmodel.hpp"
 
 #include <bit>
 #include <cmath>
@@ -84,7 +85,7 @@ void concurrent_chains(Format format, unsigned chain) {
   for (unsigned beat = 0; beat < beats; ++beat) {
     in = {};
     for (unsigned s = 0; s < 32; ++s)
-      for (unsigned l = 0; l < 8; ++l) {
+      for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
         const float x = 1 + s / 2 + l;
         in.stream[s][l] = std::uint8_t(raw(x) >> (16 * beat + 8 * (s % 2)));
       }
@@ -104,7 +105,7 @@ void concurrent_chains(Format format, unsigned chain) {
       if (!out.valid[s])
         continue;
       check(seen < beats, "duplicate pair output");
-      for (unsigned l = 0; l < 8; ++l) {
+      for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
         const auto sum = raw(3 + 2 * (s / length) * length + 2 * l);
         check(out.bytes[s][l] == std::uint8_t(sum >> (16 * seen + 8 * (s % 2))),
               "aliased chain or wrong byte order");
@@ -113,6 +114,21 @@ void concurrent_chains(Format format, unsigned chain) {
     seen += emitting;
   }
   check(seen == beats && done == 1 && tile.idle(), "pair drain");
+}
+
+template<class Word = MemPort::Word>
+void native_ports() {
+  CModel model;
+  static_assert(VxmTile::kLanes == Config::lanes);
+  const auto last = hw::kTileRows - 1;
+  check(model.vxm(last).idle(), "last VXM superlane not idle");
+  Word value{};
+  if constexpr (std::is_integral_v<Word>)
+    value = 0x8e77665544332211ull;
+  else
+    for (unsigned l = 0; l < value.size(); ++l) value[l] = 1 + l;
+  model.mem().initialize(last, 0, value);
+  check(model.mem().memory(last, 0) == value, "truncated MEM port word");
 }
 
 void schedule() {
@@ -149,6 +165,7 @@ int main() try {
     for (unsigned chain = 0; chain < 3; ++chain)
       concurrent_chains(format, chain);
   }
+  native_ports();
   schedule();
   std::cout << "VXM native ALU, mirrored chains and program timing passed\n";
 } catch (const std::exception &e) {

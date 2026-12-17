@@ -27,6 +27,7 @@ struct MxmCommandRun {
   std::int32_t address_step{};
   bool per_token{}, task_weight_buffer{};
 };
+inline constexpr std::uint32_t kMxmProgramMaxRuns = 4096;
 struct MxmProgram {
   std::uint32_t unit{}, result_stream{48}; // W16; packed E/W byte stream
   // NMX2 carries these six IDs explicitly. New programs inherit the compiled wiring.
@@ -96,7 +97,7 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
                                  bool buffer = false) {
   const auto c = mxm_program_config(p);
   if (p.unit >= hw::kMxmCount || p.result_stream >= 64 ||
-      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > 4096 ||
+      p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > kMxmProgramMaxRuns ||
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
   // Reject two commands on the same queue/edge at installation, not after
@@ -327,7 +328,7 @@ decode_mxm_program_image(const std::vector<std::uint32_t> &w) {
   for (auto &s : p.parameter_streams)
     s = get();
   const auto count = get();
-  if (count > 4096)
+  if (count > kMxmProgramMaxRuns)
     throw std::invalid_argument("native MXM program capacity");
   for (std::uint32_t i = 0; i < count; ++i) {
     p.runs.push_back(read_mxm_macro(w, at));
