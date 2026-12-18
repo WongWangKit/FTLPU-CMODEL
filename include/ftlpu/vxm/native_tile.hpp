@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/vxm/native_datapath.hpp"
 #include <bitset>
@@ -162,10 +163,10 @@ public:
             forwarding[s + 1] = c.token;
           } else if (c.phase.output && (c.phase.last ||
                      (c.phase.output_each && !c.phase.accumulate))) {
-            if (output_[s / 2])
+            if (output_[vxmOutputBlock(s)])
               o.fault = true;
-            output_[s / 2] = c.token.value;
-            output_high_[s / 2] = false;
+            output_[vxmOutputBlock(s)] = c.token.value;
+            output_high_[vxmOutputBlock(s)] = false;
           } else
             feedback_write[s] = c.token;
         }
@@ -375,12 +376,12 @@ public:
     }
     for (unsigned block = 0; block < 8; ++block)
       if (output_[block]) {
-        o.valid[block * 2] = o.valid[block * 2 + 1] = true;
+        o.valid[vxmFirstOutputStream(block)] = o.valid[vxmFirstOutputStream(block) + 1] = true;
         for (unsigned l = 0; l < kLanes; ++l) {
           const auto value =
               (*output_[block])[l] >> (output_high_[block] ? 16 : 0);
-          o.bytes[block * 2][l] = std::uint8_t(value);
-          o.bytes[block * 2 + 1][l] = std::uint8_t(value >> 8);
+          o.bytes[vxmFirstOutputStream(block)][l] = std::uint8_t(value);
+          o.bytes[vxmFirstOutputStream(block) + 1][l] = std::uint8_t(value >> 8);
         }
       }
     bool has_tail = false;

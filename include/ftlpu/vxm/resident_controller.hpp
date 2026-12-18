@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/vxm/native_tile.hpp"
+#include "ftlpu/vxm/program_limits.hpp"
 
 namespace ftlpu::rtl {
 // Cycle model of lpu_vxm_instruction_controller. Tile load, repeated execute,
@@ -32,7 +33,7 @@ public:
     o.fault = fault_;
     if (state_ == Idle) {
       if (command) {
-        if (command->count > 1023 || command->interval > 255)
+        if (command->count > kVxmResidentMaxCount || command->interval > 255)
           throw std::invalid_argument("VXM resident repeat field width");
         if (!command->count || (command->output_each &&
                                 (command->accumulate || !command->output)))

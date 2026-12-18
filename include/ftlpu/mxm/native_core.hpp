@@ -100,6 +100,8 @@ public:
     std::vector<Accumulator::Output> result;
     // Ordering: compute, weight load, parameter load, dequant, backend.
     std::array<bool, 5> enqueue_ready{}, launch_ready{};
+    // Passive post-edge trace, in the same order. Never used for flow control.
+    std::array<bool, 5> launched{};
     bool fault = false;
   };
   explicit MxmCore(Config c = {})
@@ -203,6 +205,8 @@ public:
     auto parameter_pop = pop(parameter_queue_, in.parameter_launch, next.fault);
     auto dequant_pop = pop(dequant_queue_, in.dequant_launch, next.fault);
     auto backend_pop = pop(backend_queue_, in.backend_launch, next.fault);
+    next.launched = {bool(compute_pop), bool(load_pop), bool(parameter_pop),
+                     bool(dequant_pop), bool(backend_pop)};
     const auto old_top = out_.top;
     const auto old_return = returns_.output();
     std::vector<Supercell::Output> before;

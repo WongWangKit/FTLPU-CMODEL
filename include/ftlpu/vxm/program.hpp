@@ -17,7 +17,7 @@ inline void validate_vxm_command(const VxmCommand &c) {
   if ((r.output_each && (r.accumulate || !r.output || c.phase)) ||
       (c.phase && c.phase->output_each))
     throw std::invalid_argument("output_each requires non-accumulating resident output without phase override");
-  if (!r.count || r.count > 1023 || !r.interval || r.interval > 255 ||
+  if (!r.count || r.count > kVxmResidentMaxCount || !r.interval || r.interval > 255 ||
       g.lhs_bits != unsigned(g.lhs == rtl::Format::Fp32) ||
       g.rhs_bits != unsigned(g.rhs == rtl::Format::Fp32))
     throw std::invalid_argument("native VXM repeat/format fields");
@@ -59,7 +59,7 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
   for (std::size_t i = 0; i < p.runs.size(); ++i) {
     auto c = p.runs[i].command;
     if (p.runs[i].per_token) {
-      if (c.resident.count > 1023 / rows)
+      if (c.resident.count > kVxmResidentMaxCount / rows)
         throw std::invalid_argument("native VXM task repeat overflow");
       c.resident.count *= rows;
     }
@@ -162,7 +162,7 @@ decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
     run.per_token = get(1);
     r.config.global = rtl::VxmGlobalConfig::decode(get(32767));
     const auto active = get(255);
-    r.count = get(1023);
+    r.count = get(kVxmResidentMaxCount);
     r.interval = get(255);
     const auto flags = get(7), immediate = get(255);
     r.accumulate = flags & 1;
