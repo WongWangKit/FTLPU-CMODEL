@@ -372,6 +372,14 @@ public:
         return true;
     }
 
+    // Launch IDs belong to a program. Only a drained program switch may
+    // retire their ownership, independently of SRAM contents and time.
+    void reset_program_transport_commits()
+    {
+        if (!idle()) throw std::logic_error("MEM program has not drained");
+        transport_commits_.clear();
+    }
+
     void configure_transport_commit(std::uint64_t generation, std::uint32_t launch,
         std::size_t slice, std::size_t bank, std::size_t vectors)
     {

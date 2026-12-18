@@ -385,6 +385,12 @@ int main() try
     stage(*system,longImage.source_address,nativeBytes);safe.submit({longImage},system->cycle());
     wait_ready(*system);safe.start();safe.set_dependencies_ready(true);system->tick();
     const auto accepted=safe.statistics().request_accepted;
+    // A launch number is local to a loaded program, on both hemispheres.
+    for (auto h : {Hemisphere::East, Hemisphere::West}) {
+        auto& mem = system->chip().mem_array(h);
+        mem.configure_transport_commit(40, 7, 0, 0, 1);
+        rejects([&] { mem.configure_transport_commit(40, 7, 0, 0, 1); });
+    }
     rejects([&]{safe.submit({longImage},system->cycle());});
     require(safe.statistics().request_accepted==accepted && safe.started(),"unsafe resubmit changed old task");
     for(std::size_t n=0;!safe.kernel_done();++n) {require(n<100,"Native kernel failed to drain");system->tick();}
@@ -400,10 +406,26 @@ int main() try
     require(!safe.can_load_program(),"DDR response was excluded from drain");
     system->ddr4().pop_read_completion(request);
     require(safe.can_load_program() && safe.statistics().kernel_done_cycle==done,"completion latch changed");
+    system->chip().icu().reset_compute_program();
+    for (auto h : {Hemisphere::East, Hemisphere::West}) {
+        auto& mem = system->chip().mem_array(h);
+        require(mem.transport_committed_segments(40, 7, 0, 0) == 0,
+            "failed load or compute-only reload dropped transport state");
+        rejects([&] { mem.configure_transport_commit(41, 7, 0, 0, 1); });
+        system->chip().initialize_mem_sram_lane_byte(h, 0, 0, 30, 0, 0x5a);
+    }
     const auto nextCycle=system->cycle();
     auto shortImage=longImage;shortImage.source_address=0x4000;shortImage.byte_count=12;
     stage(*system,shortImage.source_address,std::vector<std::uint8_t>(nativeBytes.begin(),nativeBytes.begin()+12));
     safe.submit({shortImage},nextCycle);wait_ready(*system);
+    for (auto h : {Hemisphere::East, Hemisphere::West}) {
+        auto& mem = system->chip().mem_array(h);
+        rejects([&] { (void)mem.transport_committed_segments(40, 7, 0, 0); });
+        mem.configure_transport_commit(41, 7, 0, 0, 1);
+        require(mem.transport_committed_segments(41, 7, 0, 0) == 0 &&
+                system->chip().read_mem_sram_lane_byte(h, 0, 0, 30, 0) == 0x5a,
+            "new program retained a commit count or lost SRAM");
+    }
     require(safe.statistics().request_accepted==nextCycle && system->ddr4().cycle()==system->cycle(),
         "program switch reset physical time");
     rejects([&]{system->chip().icu().mem_iq(0).read_committed_imem(4);});

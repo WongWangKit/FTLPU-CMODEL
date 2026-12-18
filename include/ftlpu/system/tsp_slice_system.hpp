@@ -415,6 +415,9 @@ public:
     void reset_program() {
         require_phase(CyclePhase::Idle, "switching program");
         if (!can_load_program()) throw std::logic_error("previous kernel has not drained");
+        // Compute-only iMEM reloads keep the current transport generation.
+        // A full program switch retires it on both sides after the drain.
+        for (auto& mem : mems_) mem.reset_program_transport_commits();
         for(auto* dma:c2c_dmas_) if(dma) {
             while(dma->take_completion_sync_tag()) {}
             while(dma->take_completion_notification()) {}

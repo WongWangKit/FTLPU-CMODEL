@@ -1,6 +1,7 @@
 #include "ftlpu/icu/common_barrier.hpp"
 #include "ftlpu/system/icu.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
+#include <bit>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -19,28 +20,36 @@ template <typename Function> void rejects(Function function)
     require(rejected, "invalid common barrier program was accepted");
 }
 
-const std::vector<IcuRawImemWord96> image{
-    {{{0x00000027u, 0x00000000u, 0x00000000u}}},
-    {{{0x02000021u, 0x00000180u, 0x00303200u}}},
-    {{{0x00000400u, 0x00000000u, 0x00000000u}}},
-};
-std::vector<IcuRawImemWord96> make_long_image()
+// Keep the compact descriptors so the two contexts can be admitted
+// together. Only the initial absolute address depends on the SRAM profile.
+std::vector<IcuRawImemWord96> make_read_image(bool repeated)
 {
-    std::vector<IcuRawImemWord96> result(2);
-    result[0].lanes[0] = 0x17; // enabled packed-v1, one descriptor
+    std::vector<IcuRawImemWord96> result(repeated ? 2 : 3);
+    result[0].lanes[0] = repeated ? 0x17 : 0x27;
     unsigned offset = 0;
     const auto put = [&](std::uint32_t value, unsigned width) {
         for (unsigned bit = 0; bit < width; ++bit, ++offset)
             if ((value >> bit) & 1u)
-                result[1].lanes[offset / 32] |= 1u << (offset % 32);
+                result.at(1 + offset / 96).lanes[(offset % 96) / 32] |= 1u << (offset % 32);
     };
+    constexpr auto row_bits = std::bit_width(hw::kSramDepthRows - 1);
+    if (!repeated) {
+        put(1, 3); put(4, 22); put(1, 14); // dictionary: +4 cycles, +1 row
+        put(3, 32); put(100, row_bits);
+        put(1, 1); put(1, 16); // two records
+        put(0, 1); put(0, 1); put(0, 2); put(0, 1); put(1, 6); put(0, 1);
+        put(0, 5); // dictionary entry zero
+        return result;
+    }
     put(0, 3); // no delta dictionary
-    put(20, 32); put(100, 13); // first absolute cycle / SRAM row
+    put(20, 32); put(100, row_bits);
     put(0, 1); // one-record run
     put(0, 1); put(1, 2); put(0, 1); put(2, 6); put(0, 1);
     put(6, 11); put(2, 8); put(1, 10); // seven reads, interval=3, row stride=1
     return result;
 }
+
+const auto image = make_read_image(false);
 
 void controller_events()
 {
@@ -129,7 +138,7 @@ void physical_response_and_context_hold()
 
     using Queue = DistributedIcuQueue<MemInstruction, 96, 32, 4, 2, 4>;
     Queue raw;
-    raw.load_raw_macro(IcuMacroQueueKind::Mem, make_long_image());
+    raw.load_raw_macro(IcuMacroQueueKind::Mem, make_read_image(true));
     while (!raw.raw_macro_ready()) raw.prefetch_raw_macro();
     Queue native;
     native.push_nop(50);
@@ -149,9 +158,10 @@ void physical_response_and_context_hold()
         if (const auto instruction = raw.tick()) issued.emplace_back(logical, instruction->address);
         native.tick();
     }
-    require(issued.size() == 7 && issued[0].first == 20
-        && issued[1].first == 23 && issued.back().first == 38,
-        "single Macro crossing barriers changed logical issue sequence");
+    require(issued.size() == 7, "HOLD changed Macro issue count");
+    for (std::size_t i = 0; i < issued.size(); ++i)
+        require(issued[i].first == 20 + 3 * i && issued[i].second == 100 + i,
+            "single Macro crossing barriers changed logical issue sequence");
 
     Queue overlapping;
     overlapping.load_raw_macro(IcuMacroQueueKind::Mem, image);
