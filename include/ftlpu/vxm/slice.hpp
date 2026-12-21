@@ -6,6 +6,9 @@
 #include "ftlpu/vxm/route_lane.hpp"
 #include "ftlpu/vxm/route_topk.hpp"
 #include "ftlpu/vxm/route_weights.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#include "ftlpu/vxm/column_engine.hpp"
+#endif
 #include <ostream>
 
 namespace ftlpu {
@@ -30,6 +33,10 @@ public:
       t.reset();
     for (auto &c : controllers_)
       c.reset();
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    columns_.clear();
+    command_.columns.reset();
+#endif
     controls_ = {};
     issued_stages_ = {};
     arithmetic_stages_ = {};
@@ -51,7 +58,7 @@ public:
     if (active_ || topk_.active() || !weights_.idle())
       return false;
     for (unsigned t = 0; t < kTileCount; ++t)
-      if (!tiles_[t].idle() || !buffers_[t].empty())
+      if (!tile_idle(t) || !buffers_[t].empty())
         return false;
     return true;
   }
@@ -61,6 +68,10 @@ public:
       throw std::logic_error("native VXM command port busy/owned");
     validate_vxm_command(c);
     command_ = c;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (c.columns)
+      columns_.resize(kTileCount);
+#endif
     active_ = true;
     command_cycle_ = cycle_;
     finished_.fill(false);
@@ -75,6 +86,20 @@ public:
       t.configure_lut(bank, row, word, minimum, width);
   }
   const rtl::VxmTile &native_tile(std::size_t t) const { return tiles_.at(t); }
+  bool tile_idle(std::size_t t) const {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (command_.columns)
+      return columns_.at(t).idle();
+#endif
+    return tiles_.at(t).idle();
+  }
+  const rtl::VxmTile::Output &tile_output(std::size_t t) const {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (command_.columns)
+      return columns_.at(t).output();
+#endif
+    return tiles_.at(t).output();
+  }
   bool acquire_control(std::uint64_t owner) {
     if (!owner || owner_ || !idle())
       return false;
@@ -139,8 +164,15 @@ public:
     return required_.at(t);
   }
   std::size_t cycle() const { return cycle_; }
+  std::array<bool, 32> tile_required(std::size_t t) const {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (command_.columns)
+      return columns_.at(t).required_streams(column_edge(t));
+#endif
+    return tiles_.at(t).required_streams();
+  }
   bool expects_input(std::size_t t) const {
-    const auto r = tiles_.at(t).required_streams();
+    const auto r = tile_required(t);
     return std::ranges::any_of(r, [](bool b) { return b; });
   }
   void prepare_cycle() {
@@ -153,7 +185,7 @@ public:
             (*required_[t])[s] = true;
         }
       } else {
-        const auto r = tiles_[t].required_streams();
+        const auto r = tile_required(t);
         if (std::ranges::any_of(r, [](bool b) { return b; })) {
           required_[t].emplace();
           std::copy(r.begin(), r.end(), required_[t]->begin());
@@ -182,7 +214,7 @@ public:
       return;
     for (unsigned t = 0; t < kTileCount; ++t)
       for (unsigned s = 0; s < 32; ++s)
-        if (tiles_[t].output().consume[s]) {
+        if (tile_output(t).consume[s]) {
           StreamInputPort port(
               fabric[hemisphere_index(input_group_source(s / 2))], column,
               direction, "native VXM input");
@@ -220,13 +252,16 @@ public:
       ++cycle_;
       return;
     }
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    rtl::VxmColumnEngine::LutPorts ports{};
+#endif
     if (!weights_.idle())
       weights_.tick(tiles_[0].lane_luts(0));
     for (unsigned t = 0; t < kTileCount; ++t) {
       auto in = std::move(input_[t]);
       input_[t] = {};
-      const auto pre = tiles_[t].output();
-      const bool load_ready = tiles_[t].idle();
+      const auto pre = tile_output(t);
+      const bool load_ready = tile_idle(t);
       if (buffers_[t].ready()) {
         const auto &b = buffers_[t].bundle();
         for (unsigned s = 0; s < 32; ++s)
@@ -234,6 +269,24 @@ public:
             in.stream[s][l] = b[l][s];
         buffers_[t].release_after_issue();
       }
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+      if (command_.columns) {
+        if (!(t & 1))
+          ports = {};
+        const auto next = controllers_[t].tick(
+            active_ && cycle_ == command_cycle_ + t
+                ? std::optional(command_.resident)
+                : std::nullopt,
+            load_ready, true, pre.done);
+        in.configure = controls_[t].load;
+        in.execute = controls_[t].execute;
+        const auto &out = columns_[t].tick(column_edge(t), *command_.columns,
+                                           command_.resident, bool(in.configure),
+                                           in.execute, in, tiles_[t], ports);
+        publish(t, next, in, out, os, log_tile);
+        continue;
+      }
+#endif
       in.configure = load_ready ? controls_[t].load : std::nullopt;
       in.execute = controls_[t].execute && pre.execute_ready;
       in.phase = command_.phase.value_or(controls_[t].phase);
@@ -248,27 +301,7 @@ public:
       if (in.execute)
         launched_[t] = true;
       const auto &out = tiles_[t].tick(in);
-      issued_stages_[t] = out.issued_stages;
-      arithmetic_stages_[t] = out.arithmetic_stages;
-      controls_[t] = next;
-      if (next.fault || out.fault)
-        throw std::logic_error("native VXM tile/controller fault");
-      if (next.done)
-        finished_[t] = true;
-      for (unsigned s = 0; s < 16; s += 2)
-        if (out.valid[s] && out.valid[s + 1]) {
-          Output o{s, 2};
-          for (unsigned l = 0; l < kLanes; ++l) {
-            o.byte_values[l][0] = out.bytes[s][l];
-            o.byte_values[l][1] = out.bytes[s + 1][l];
-          }
-          outputs_[t].push_back(o);
-        }
-      if (os && (!log_tile || *log_tile == t) &&
-          (in.configure || in.execute || out.done))
-        *os << "native VXM cycle=" << cycle_ << " SL=" << t
-            << " load=" << bool(in.configure) << " execute=" << in.execute
-            << " done=" << out.done << '\n';
+      publish(t, next, in, out, os, log_tile);
     }
     if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
         std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
@@ -277,6 +310,42 @@ public:
   }
 
 private:
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+  std::vector<rtl::VxmColumnEngine> columns_;
+  unsigned column_edge(std::size_t t) const {
+    return cycle_ > command_cycle_ + t ? unsigned(cycle_ - command_cycle_ - t) : 0;
+  }
+#endif
+  void publish(unsigned t, const rtl::VxmController::Output &next,
+               const rtl::VxmTile::Input &in, const rtl::VxmTile::Output &out,
+               std::ostream *os, std::optional<std::size_t> log_tile) {
+    issued_stages_[t] = out.issued_stages;
+    arithmetic_stages_[t] = out.arithmetic_stages;
+    controls_[t] = next;
+    if (next.fault || out.fault)
+      throw std::logic_error("native VXM tile/controller fault");
+    if (next.done)
+      finished_[t] = true;
+    for (unsigned s = 0; s < 16; s += 2)
+      if (out.valid[s] && out.valid[s + 1]) {
+        Output o{s, 2};
+        for (unsigned l = 0; l < kLanes; ++l) {
+          o.byte_values[l][0] = out.bytes[s][l];
+          o.byte_values[l][1] = out.bytes[s + 1][l];
+        }
+        outputs_[t].push_back(o);
+      }
+    if (os && (!log_tile || *log_tile == t) &&
+        (in.configure || in.execute || out.done))
+      *os << "native VXM cycle=" << cycle_ << " SL=" << t
+          << " load=" << bool(in.configure) << " execute=" << in.execute
+          << " done=" << out.done
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+          << (command_.columns ? " columns=1" : "")
+#endif
+          << '\n';
+  }
+
   std::array<rtl::VxmTile, kTileCount> tiles_;
   std::array<std::uint16_t, kTileCount> issued_stages_{}, arithmetic_stages_{};
   std::array<rtl::VxmController, kTileCount> controllers_;
