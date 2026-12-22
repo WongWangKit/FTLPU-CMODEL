@@ -231,7 +231,147 @@ static void test_special(VxmSlice &v, unsigned interval, unsigned rows) {
   }
   check(v.command_ready() && seen == c.resident.count * VxmSlice::kTileCount);
 }
+// Two independent signed W8 identity matrices share the activation edge.
+// The second scale bank changes on a descending-N boundary inside one Load.
+// Verify both a transparent MEM tap and bare SR forwarding in the same run.
+static void test_dual_mxm(bool consume) {
+  if constexpr (hw::kMxmsPerHemisphere < 2) return;
+  constexpr unsigned sls = hw::kTileRows, lanes = hw::kLanesPerTile;
+  constexpr unsigned width = sls * lanes, split = width * 4 / 5;
+  constexpr unsigned distance = hw::kMemGroups + hw::kC2cToSxmStreamRegisterColumns;
+  constexpr unsigned p = 40, compute = p + 2 + width + 16;
+  constexpr unsigned result = compute + mxm_first_result_offset;
+  constexpr unsigned arrival = result + distance + 2;
+  constexpr unsigned tap_slice = 32, dst_slice = 18, group = hw::kMemSlicesPerGroup;
+  const unsigned rows = consume ? 1 : width;
+  const unsigned tapped = consume ? 1 : rows / 2;
+  auto chip = std::make_unique<TspSliceSystem>();
+  auto &icu = chip->icu();
+  auto &e = chip->mem_array(Hemisphere::East);
+  const auto &w = chip->mem_array(Hemisphere::West);
+  const auto activation = [](unsigned r, unsigned k) {
+    return std::uint16_t(0x3e00 + (23 * r + 31 * k) % 1024);
+  };
+  const auto read = [&](unsigned slice, unsigned base, unsigned stream,
+                        unsigned at, unsigned count) {
+    const auto q = InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
+    icu.enqueue_mem_macro(q, {at - distance + slice / group, count, 1, 1,
+                             1, 1, 0, IcuInductionTarget::MemAddress},
+        MemInstruction::Read(base, StreamId::East(stream)).with_delay3());
+  };
+  for (unsigned sl = 0; sl < sls; ++sl)
+    for (unsigned l = 0; l < lanes; ++l) {
+      const unsigned k = sl * lanes + l;
+      for (unsigned unit = 0; unit < 2; ++unit)
+        for (unsigned j = 0; j < width; ++j)
+          e.set_sram_lane_byte(8 + unit,sl,j,l,std::uint8_t(k == width - 1 - j));
+      for (unsigned b = 0; b < 2; ++b) {
+        for (unsigned j = 0; j < 3; ++j)
+          e.set_sram_lane_byte(4+b,sl,j,l,std::uint8_t((0x3f80 + j*128) >> (8*b)));
+        for (unsigned r = 0; r < rows; ++r)
+          e.set_sram_lane_byte(b,sl,r,l,std::uint8_t(activation(r,k) >> (8*b)));
+      }
+    }
+  for (unsigned b = 0; b < 2; ++b) {
+    read(b,0,30+b,compute,rows);
+    read(4+b,0,28+b,p,2);
+    read(4+b,2,28+b,p+1+width/2,1);
+  }
+  for (unsigned unit = 0; unit < 2; ++unit) {
+    const unsigned load = p + unit + 1;
+    MxmProgram m;
+    m.unit = unit;
+    m.weight_q_stream = 24 + 2 * unit;
+    m.parameter_streams = {28,29,16,17,18};
+    m.result_stream = 44 - 4 * unit;
+    m.runs = {
+      {MxmStream::Parameter, load-1, 1, 1, rtl::ParamLoadInstruction{}.encode()},
+      {MxmStream::Load, load, 1, 1, rtl::LoadInstruction{}.encode()},
+      {MxmStream::Dequant, load, unit ? split : width, 1, rtl::DequantInstruction{}.encode()},
+      {MxmStream::Compute, compute, rows, 1, rtl::ComputeInstruction{30,false}.encode()},
+      {MxmStream::Backend, compute+mxm_backend_offset, rows, 1,
+       rtl::BackendInstruction{rtl::BackendOperation::DirectOut,0,true}.encode({})}
+    };
+    if (unit) {
+      rtl::ParamLoadInstruction load_param{};
+      rtl::DequantInstruction dq{};
+      load_param.parameter_buffer = dq.parameter_buffer = true;
+      m.runs.push_back({MxmStream::Parameter,load-1+width/2,1,1,load_param.encode()});
+      m.runs.push_back({MxmStream::Dequant,load+split,width-split,1,dq.encode()});
+    }
+    read(8+unit,0,m.weight_q_stream,load,width);
+    icu.install_mxm_program(m);
+    icu.launch_mxm_program(unit);
+    chip->configure_vxm_input_group_source((m.result_stream % 32)/2,Hemisphere::East);
+    for (unsigned b = 0; b < 2; ++b) {
+      const auto id = StreamId::from_packed(m.result_stream+b);
+      const auto q = InstructionControlUnit::mem_queue(Hemisphere::East,tap_slice+b,1-unit);
+      icu.enqueue_mem_macro(q,{arrival-1-(tap_slice+b)/group,tapped,1,1,
+                               1,1,0,IcuInductionTarget::MemAddress},
+          consume && unit ? MemInstruction::Write(0,id) : MemInstruction::WriteTap(0,id));
+    }
+  }
+  VxmCommand c;
+  c.resident.count = rows;
+  c.resident.interval = 1;
+  c.resident.output_each = true;
+  c.columns.emplace().columns[2] = {true, O::Subtract, {S::Stream,4,F::Bf16},
+                                    {S::Stream,6,F::Bf16}, F::Bf16,true,37,0};
+  chip->configure_vxm_output_block_destination(0,Hemisphere::West);
+  auto [program,count] = decode_vxm_program_image(
+      encode_vxm_program_image({{{arrival-36,c,false}}}));
+  icu.install_vxm_program(program,count);
+  icu.launch_vxm_program();
+  for (unsigned b = 0; b < 2; ++b) {
+    const auto q = InstructionControlUnit::mem_queue(Hemisphere::West,dst_slice+b,0);
+    icu.enqueue_mem_macro(q,{arrival+2+(dst_slice+b)/group,rows,1,1,
+                             1,1,0,IcuInductionTarget::MemAddress},
+                          MemInstruction::Write(0,StreamId::East(b)));
+  }
+  icu.prime_raw_macro_frontends();
+  for (unsigned t=0; t<arrival+rows+2*sls+30; ++t) {
+    try {
+      chip->tick({});
+    } catch (const std::logic_error &ex) {
+      if (consume && t==arrival &&
+          std::string(ex.what()).find("missing external stream pair")!=std::string::npos)
+        return;
+      std::cerr << "dual MXM edge " << t << " expected " << arrival << '\n';
+      throw;
+    }
+    for (unsigned sl=0; sl<sls; ++sl) {
+      const auto &out = chip->vxm_unit().tile_output(sl);
+      for (unsigned unit=0; unit<2; ++unit) {
+        const auto &mx = chip->mxm_unit(unit).core().output().result;
+        check(bool(mx[sl].values) == (t-result-sl<rows));
+      }
+      for (unsigned s : {8u,9u,12u,13u})
+        check(out.consume[s] == (t-arrival-sl<rows));
+      check(out.valid[0] == (t-arrival-sl-1<rows));
+      check(out.done == (t==arrival+rows+sl));
+    }
+  }
+  check(!consume && icu.program_queues_done() && chip->vxm_unit().idle());
+  for (unsigned r = 0; r < rows; ++r)
+    for (unsigned sl = 0; sl < sls; ++sl)
+      for (unsigned l = 0; l < lanes; ++l) {
+        const unsigned k = sl * lanes + l;
+        const unsigned a = activation(r,k), b = a + (k < width-split ? 256 : 128);
+        const unsigned expected = rtl::fp::bf16(rtl::fp::add(b<<16,(a<<16)^0x80000000u),true);
+        for (unsigned j=0; j<2; ++j) {
+          if (r < tapped) {
+            check(e.sram_lane_byte(tap_slice+j,1,sl,r,l) == std::uint8_t(a>>(8*j)));
+            check(e.sram_lane_byte(tap_slice+j,0,sl,r,l) == std::uint8_t(b>>(8*j)));
+          }
+          check(w.sram_lane_byte(dst_slice+j,0,sl,r,l) == std::uint8_t(expected>>(8*j)));
+        }
+      }
+  std::cout << "Dual MXM rows=" << rows << " compute=" << compute << " core=" << result
+            << " NVX2 input=" << arrival << " output=" << arrival+1 << '\n';
+}
 int main() {
+  test_dual_mxm(false);
+  test_dual_mxm(true);
   test_fabric(8,8,false);
   test_fabric(320,1,true);
   auto v = std::make_unique<VxmSlice>();
