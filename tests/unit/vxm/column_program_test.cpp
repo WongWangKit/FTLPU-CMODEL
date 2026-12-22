@@ -1,4 +1,5 @@
 #include "ftlpu/vxm/program.hpp"
+#include "ftlpu/vxm/column_engine.hpp"
 #include <iostream>
 using namespace ftlpu;
 static int rejected;
@@ -9,6 +10,76 @@ template <class F> static void rejects(F fn) {
 static void check(bool ok) {
   if (!ok) throw std::logic_error("VXM column test failed");
 }
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+static void pipeline_arithmetic() {
+  using namespace ftlpu::rtl;
+  using O = VxmOperation;
+  LaneLuts tables{};
+  for (auto &t : tables)
+    t.configured = true;
+  tables[0].row.fill(1u << 25);
+  tables[1].row.fill(0x8000);
+  tables[2].row.fill(0x8000);
+  tables[3].row.fill(1u << 21);
+  constexpr unsigned rows = 35;
+  const auto run = [&](unsigned col, O op, unsigned mask, unsigned latency) {
+    check(vxm_column_initiation_interval(op) == 1 && vxm_operation_cycles(op) == latency);
+    VxmColumnAlu pipeline(col);
+    std::array<VxmAlu::Result, rows> expected;
+    constexpr unsigned data[]{0x3f800000,0x3fc00000,0x3f000000,0xc0000000,
+                              0x7fc00001,0x7f800000,0xff800000,0x80000000};
+    for (unsigned cycle = 0; cycle < rows + latency - 1; ++cycle) {
+      std::optional<VxmAlu::Request> r;
+      if (cycle < rows) {
+        r = VxmAlu::Request{op, Format::Fp32, data[cycle % 8], 0x3fc00000, std::uint16_t(cycle)};
+        VxmAlu legacy(col);
+        auto y = legacy.tick(r, tables);
+        for (unsigned k = 1; k < latency; ++k) {
+          check(!y);
+          y = legacy.tick({}, tables);
+        }
+        expected[cycle] = y.value();
+      }
+      const auto y = pipeline.tick(r, tables);
+      unsigned active = 0;
+      for (unsigned k = 0; k < latency; ++k)
+        if (cycle - k < rows)
+          active |= mask & (1u << k);
+      check(active == pipeline.multiplier_stages());
+      check(bool(y) == (cycle + 1 >= latency));
+      if (y) {
+        const auto &z = expected[cycle + 1 - latency];
+        check(y->tag == z.tag && y->bits == z.bits && y->fault == z.fault);
+      }
+    }
+    check(pipeline.idle() && !pipeline.tick({}, tables));
+  };
+  run(0,O::Add,0,1);
+  run(1,O::Multiply,0x01,2);
+  run(1,O::Special0,0xfb,8);
+  run(3,O::Special0,0x26,8);
+  run(3,O::Special1,0x56,8);
+  run(3,O::Log,0x7e,8);
+  VxmColumnAlu collision(1);
+  const VxmAlu::Request exp{O::Special0,Format::Fp32,0x3f800000,0,42};
+  VxmAlu legacy(1);
+  check(!legacy.tick(exp,tables) && !legacy.ready());
+  check(!collision.tick(exp,tables));
+  for (unsigned i=1;i<6;++i) check(!collision.tick({},tables));
+  bool caught = false;
+  try {
+    // Both would retire on edge 7.
+    collision.tick(VxmAlu::Request{O::Multiply,Format::Fp32},tables);
+  } catch (const std::logic_error &) { caught = true; }
+  check(caught && !collision.tick({},tables) && collision.tick({},tables)->tag == 42);
+  VxmColumnAlu fault(1);
+  tables[0].configured = false;
+  check(!fault.tick(exp,tables));
+  tables[0].configured = true;
+  for (unsigned i=1;i<7;++i) check(!fault.tick({},tables));
+  check(fault.tick({},tables).value().fault);
+}
+#endif
 int main() {
   VxmCommand old;
   old.resident.config.active[0] = old.resident.config.active[1] = true;
@@ -20,6 +91,7 @@ int main() {
   encoded[0] = 0x3258564e;
   rejects([&] { decode_vxm_program_image(encoded); });
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+  pipeline_arithmetic();
   using S = VxmColumnSource;
   using O = rtl::VxmOperation;
   using F = rtl::Format;
@@ -90,10 +162,22 @@ int main() {
   auto &y=d.columns->columns;
   y[1]={true,O::Special0,{S::Column,0,F::Bf16},{},F::Bf16,true,25,1};
   y[5]={true,O::Special0,{S::Column,0,F::Bf16},{},F::Bf16,true,32,2};
+  validate_vxm_command(d); // adjacent SLs have independent LUT reads
+  y[5].issue=33;
   rejects([&] { validate_vxm_command(d); });
   y[5].issue=35;
   validate_vxm_command(d);
   d.resident.interval=7;
+  validate_vxm_command(d);
+  y[5].issue=32;
+  rejects([&] { validate_vxm_command(d); });
+  d.resident.interval=1;
+  y[5].issue=28;
+  validate_vxm_command(d);
+  y[5].issue=27;
+  rejects([&] { validate_vxm_command(d); });
+  y[5].issue=28;
+  d.resident.interval=0;
   rejects([&] { validate_vxm_command(d); });
   d=c;
   d.immediate[1]=0;

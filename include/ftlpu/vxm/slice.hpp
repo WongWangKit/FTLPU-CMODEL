@@ -252,9 +252,6 @@ public:
       ++cycle_;
       return;
     }
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    rtl::VxmColumnEngine::LutPorts ports{};
-#endif
     if (!weights_.idle())
       weights_.tick(tiles_[0].lane_luts(0));
     for (unsigned t = 0; t < kTileCount; ++t) {
@@ -271,8 +268,6 @@ public:
       }
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
       if (command_.columns) {
-        if (!(t & 1))
-          ports = {};
         const auto next = controllers_[t].tick(
             active_ && cycle_ == command_cycle_ + t
                 ? std::optional(command_.resident)
@@ -282,7 +277,7 @@ public:
         in.execute = controls_[t].execute;
         const auto &out = columns_[t].tick(column_edge(t), *command_.columns,
                                            command_.resident, bool(in.configure),
-                                           in.execute, in, tiles_[t], ports);
+                                           in.execute, in, tiles_[t]);
         publish(t, next, in, out, os, log_tile);
         continue;
       }

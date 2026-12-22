@@ -2,8 +2,72 @@
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/column_program.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
+#include <bit>
 
 namespace ftlpu::rtl {
+
+// One NVX2 lane. A request reserves one fixed edge on the column's single
+// retirement port. Each mask bit is a distinct multiplier at that stage,
+// not repeated use of one multiplier. LUT ports are reserved at issue.
+class VxmColumnAlu {
+  static constexpr unsigned depth = hw::config::kVxmSpecialCycles;
+  static_assert(depth == 8 && hw::config::kVxmBasicCycles == 1 &&
+                hw::config::kVxmMultiplyCycles == 2);
+  unsigned column_, head_{}, pending_{};
+  struct Slot {
+    std::optional<VxmAlu::Result> result;
+    unsigned multipliers{};
+  };
+  std::array<Slot, depth> pipe_{};
+  unsigned occupied_{};
+
+  unsigned multiply_mask(VxmOperation op) const {
+    if (op == VxmOperation::Multiply)
+      return 0x01; // standalone product, retired on the next edge
+    if (op < VxmOperation::Special0)
+      return 0;
+    switch (vxm_column_lut(column_, op)) {
+    case 0: return 0xfb; // exp: range x2, index, polynomial x3, coefficient
+    case 1: return 0x26; // reciprocal: interpolation, m*y, correction
+    case 2: return 0x56; // rsqrt: interpolation, y*y, m*sq, correction
+    default: return 0x7e; // log: u, polynomial x3, p, exponent
+    }
+  }
+
+public:
+  explicit VxmColumnAlu(unsigned column) : column_(column) {
+    if (column >= 16)
+      throw std::invalid_argument("VXM physical column");
+  }
+  bool idle() const { return !pending_; }
+  unsigned multiplier_stages() const { return occupied_; }
+  std::optional<VxmAlu::Result> tick(std::optional<VxmAlu::Request> request,
+                                     const LaneLuts &luts) {
+    if (request) {
+      const unsigned age = vxm_operation_cycles(request->operation) - 1;
+      auto &slot = pipe_[(head_ + age) % depth];
+      if (slot.result)
+        throw std::logic_error("VXM column result port collision");
+      slot.result = VxmAlu::evaluate(column_, *request, luts);
+      ++pending_;
+      for (unsigned mask = multiply_mask(request->operation); mask; mask &= mask - 1) {
+        const auto bit = mask & (0u - mask);
+        auto &reservation = pipe_[(head_ + std::countr_zero(bit)) % depth];
+        if (reservation.multipliers & bit)
+          throw std::logic_error("VXM column multiplier collision");
+        reservation.multipliers |= bit;
+      }
+    }
+    auto &now = pipe_[head_];
+    auto result = now.result;
+    occupied_ = now.multipliers;
+    now = {};
+    head_ = (head_ + 1) % depth;
+    if (result)
+      --pending_;
+    return result;
+  }
+};
 
 // One forward path per physical producer and one capture path per input
 // pair. A tap reads a fixed register in a finite delay line. The circular
@@ -48,7 +112,7 @@ class VxmColumnEngine {
   std::array<Line, 16> links_{}, inputs_{};
   std::array<unsigned, 16> samples_{};
   std::array<unsigned, 16> pending_{};
-  std::vector<VxmAlu> alu_;
+  std::vector<VxmColumnAlu> alu_;
   VxmTile::Output out_{};
   unsigned count_{}, interval_{}, expected_{}, launches_{};
   bool configured_{};
@@ -141,7 +205,8 @@ public:
   const VxmTile::Output &tick(unsigned edge, const VxmColumnProgram &p,
                              const VxmController::Command &cmd, bool load,
                              bool execute, const VxmTile::Input &in,
-                             const VxmTile &tile, LutPorts &ports) {
+                             const VxmTile &tile) {
+    LutPorts ports{};
     out_ = {};
     if (load)
       configure(p, cmd);
@@ -198,7 +263,7 @@ public:
             if (luts[f].configured &&
                 VxmArithmetic::requires_lut(f, Format::Fp32, a[l])) {
               if (ports[f][l])
-                throw std::logic_error("VXM paired superlane LUT collision");
+                throw std::logic_error("VXM superlane LUT collision");
               ports[f][l] = true;
             }
           }
@@ -213,6 +278,8 @@ public:
       }
       if (!complete)
         continue;
+      if (!pending_[s])
+        throw std::logic_error("VXM column retirement without issue");
       --pending_[s];
       links_[s].capture(edge, tag, result);
       if (c.emit) {
@@ -228,6 +295,9 @@ public:
       --expected_;
     }
     if (!expected_) {
+      if (launches_ != count_ ||
+          std::ranges::any_of(alu_, [](const auto &a) { return !a.idle(); }))
+        throw std::logic_error("VXM column ALU not drained");
       for (auto *set : {&links_, &inputs_})
         for (const auto &line : *set)
           if (line.live)

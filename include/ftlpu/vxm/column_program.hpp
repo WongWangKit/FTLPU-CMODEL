@@ -33,6 +33,11 @@ struct VxmColumnProgram {
 
 inline constexpr unsigned kVxmColumnMaxDelay = 127;
 inline constexpr unsigned kVxmColumnMaxIssue = 1023;
+// NVX2 has a separate fully pipelined lane in every active column.
+// NVX1 still uses VxmAlu::ready() and its original issue restrictions.
+inline constexpr unsigned vxm_column_initiation_interval(rtl::VxmOperation) noexcept {
+  return 1;
+}
 inline constexpr unsigned vxm_column_distance(unsigned from, unsigned to) {
   // Forward taps are one register per hop. A physical return from 15 to
   // 0 spans all fifteen pitches. Only the cut before first_column is open.
@@ -98,9 +103,8 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
         (c.op > O::Special0 && j % 4 != 3))
       throw std::invalid_argument("NVX2 unsupported operation at physical column");
     const bool special = c.op >= O::Special0;
-    const auto latency = rtl::vxm_operation_cycles(c.op);
-    if (count > 1 && interval < (special ? latency : std::max(1u,latency-1)))
-      throw std::invalid_argument("NVX2 repeat would overwrite an active ALU");
+    if (count > 1 && interval < vxm_column_initiation_interval(c.op))
+      throw std::invalid_argument("NVX2 initiation interval");
     const auto input = [&](const VxmColumnInput &a) {
       if (a.index >= 16 || a.delay > kVxmColumnMaxDelay ||
           (a.source != S::Stream && a.delay) ||
@@ -140,8 +144,8 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
     else if (!empty(c.rhs))
       throw std::invalid_argument("NVX2 unary column has a second operand");
     emitted |= c.emit;
-    // One LUT bank per function and lane is shared by an adjacent pair
-    // of superlanes. Include the skew and all overlapping repetitions.
+    // A superlane has its own single read port per function and lane.
+    // Two columns in this SL must never access that port on the same edge.
     for (unsigned i = 0; i < j; ++i) {
       const auto &x = p.columns[i];
       if (!x.active) continue;
@@ -150,12 +154,9 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
         throw std::invalid_argument("NVX2 output SR collision");
       if (special && x.op >= O::Special0 &&
           vxm_column_lut(i,x.op) == vxm_column_lut(j,c.op) &&
-          (collision(c.issue,x.issue) || collision(c.issue+1,x.issue) ||
-           collision(c.issue,x.issue+1)))
-        throw std::invalid_argument("NVX2 shared LUT collision");
+          collision(c.issue,x.issue))
+        throw std::invalid_argument("NVX2 superlane LUT collision");
     }
-    if (special && interval == 1 && count > 1)
-      throw std::invalid_argument("NVX2 repeated shared LUT collision");
   }
   if (!emitted)
     throw std::invalid_argument("NVX2 missing output");
