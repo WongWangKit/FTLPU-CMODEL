@@ -138,6 +138,26 @@ public:
         cycle_open_ = true;
     }
 
+    // HOLD is a register enable, not a new SR producer. Preserve each
+    // computation cell in its own slot across the double-buffer swap. Reuse
+    // the passive-link mask so only the transport wavefront is forwarded.
+    // Reserve these slots before RX, MEM or links can drive the next state.
+    void hold_compute_cells()
+    {
+        require_open_cycle();
+        if (!next_cells_.empty() || !consumed_cells_.empty())
+            throw std::logic_error("SR HOLD must precede producers and consumers");
+        for (const auto encoded : current_cells_) {
+            const auto p = decode_cell(encoded);
+            const auto& src = select(current_[p.column].lanes[p.tile][p.lane], p.stream);
+            if (src.transport) continue;
+            select(next_[p.column].lanes[p.tile][p.lane], p.stream) = src;
+            next_cells_.push_back(encoded);
+            select(consumed_[p.column].lanes[p.tile][p.lane], p.stream) = true;
+            consumed_cells_.push_back(encoded);
+        }
+    }
+
     const StreamCell& cell(
         std::size_t column,
         std::size_t tile,

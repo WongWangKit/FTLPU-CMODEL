@@ -288,6 +288,7 @@ public:
     void reset_execution_state()
     {
         cycle_ = 0;
+        compute_cycle_ = 0;
         for (auto& slice : instruction_queues_) {
             for (auto& bank : slice)
                 for (auto& queue : bank) queue.clear();
@@ -682,6 +683,69 @@ public:
         for (auto& slice : banks_)
             for (auto& bank : slice) bank.advance();
         ++cycle_;
+        ++compute_cycle_;
+    }
+
+    // Common page HOLD supports only generation-owned RX stores. Each
+    // physical bank is either clocked by that transport or completely
+    // frozen, including its SL0 issue queue and both delay3 relay slots.
+    // Validate the complete mask before committing any writes. An R1 read
+    // captured before HOLD remains latched until the next compute edge.
+    void evaluate_transport_only(StreamRegisterFabric& fabric, bool capture_trace = true)
+    {
+        ports_.validate_for(fabric);
+        if (!fabric.cycle_open())
+            throw std::logic_error("MEM HOLD requires an open SR cycle");
+        if (pending_transport_read_ || control_pending_ || control_response_)
+            throw StaticScheduleError("unsupported MEM response during compute HOLD");
+        std::array<std::array<bool, hw::kMemBanksPerSlice>, hw::kMemSliceColumns> clock{};
+        for (std::size_t s = 0; s < banks_.size(); ++s) {
+            for (std::size_t b = 0; b < banks_[s].size(); ++b) {
+                const auto& bank = banks_[s][b];
+                if (routing_owners_[s][b] || bank.has_addresses())
+                    throw StaticScheduleError("routing MEM ownership during compute HOLD");
+                bool compute = false, transport = false;
+                const auto classify = [&](const MemInstruction& op) {
+                    if (!op.transport_generation) compute = true;
+                    else {
+                        if (!op.transport_launch || op.opcode != MemOpcode::Write
+                            || op.preserve_stream || op.routing_owner)
+                            throw StaticScheduleError("compute HOLD requires an owned RX store");
+                        transport = true;
+                    }
+                };
+                for (const auto& queue : instruction_queues_[s][b])
+                    for (const auto& op : queue) classify(op);
+                bank.busy([&](const auto& op) { classify(op); return false; });
+                if (!transport) continue;
+                if (compute || std::any_of(read_responses_.begin(), read_responses_.end(),
+                    [=](const auto& r) { return r.mem_slice == s && r.bank == b; }))
+                    throw StaticScheduleError("transport conflicts with frozen computation MEM bank");
+                clock[s][b] = true;
+            }
+        }
+        executed_mem_.clear();
+        executed_instructions_.clear();
+        consumed_mem_.clear();
+        staged_read_responses_.clear();
+        last_transport_commit_segments_ = 0;
+        last_control_trace_.reset();
+        capture_trace_ = capture_trace;
+        for (std::size_t s = 0; s < banks_.size(); ++s) {
+            for (std::size_t b = 0; b < banks_[s].size(); ++b) {
+                if (!clock[s][b]) continue;
+                auto& bank = banks_[s][b];
+                auto& stores = instruction_queues_[s][b][1];
+                if (!stores.empty()) {
+                    if (stores.size() != 1 || !bank.issue(1, stores.front()))
+                        throw StaticScheduleError("transport MEM issue port busy during compute HOLD");
+                    stores.pop_front();
+                }
+                execute_bank(fabric, s, b);
+                bank.advance();
+            }
+        }
+        ++cycle_;
     }
 
     void log_cycle(std::ostream& os, std::optional<std::size_t> log_tile = std::nullopt) const
@@ -780,20 +844,23 @@ private:
 
     void execute_current_instructions(StreamRegisterFabric& fabric)
     {
-        for (std::size_t s = 0; s < banks_.size(); ++s) {
-            for (std::size_t b = 0; b < banks_[s].size(); ++b) {
-                banks_[s][b].execute(
-                    [&](auto tile, const auto& op) {
-                        if (capture_trace_) executed_instructions_.push_back({s, b, tile, op});
-                    },
-                    [&](auto tile, const auto& op, const auto& bytes) {
-                        execute_read(fabric, s, b, tile, op, bytes);
-                    },
-                    [&](auto tile, const auto& op, auto store) {
-                        execute_write(fabric, s, b, tile, op, store);
-                    });
-            }
-        }
+        for (std::size_t s = 0; s < banks_.size(); ++s)
+            for (std::size_t b = 0; b < banks_[s].size(); ++b)
+                execute_bank(fabric, s, b);
+    }
+
+    void execute_bank(StreamRegisterFabric& fabric, std::size_t s, std::size_t b)
+    {
+        banks_[s][b].execute(
+            [&](auto tile, const auto& op) {
+                if (capture_trace_) executed_instructions_.push_back({s, b, tile, op});
+            },
+            [&](auto tile, const auto& op, const auto& bytes) {
+                execute_read(fabric, s, b, tile, op, bytes);
+            },
+            [&](auto tile, const auto& op, auto store) {
+                execute_write(fabric, s, b, tile, op, store);
+            });
     }
 
     void execute_read(
@@ -808,7 +875,7 @@ private:
         const auto sr_column = ports_.output_column(mem_slice, stream.direction());
         const auto physical_address = instruction.address;
         const auto vector_tag = instruction.routing_transfer ? instruction.routing_transfer
-            : static_cast<std::uint64_t>(cycle_) * hw::kTileRows + tile;
+            : static_cast<std::uint64_t>(compute_cycle_) * hw::kTileRows + tile;
 
         if (read_timing_ == ReadTiming::RegisteredR1) {
             read_responses_.push_back(MemTransfer {
@@ -1099,6 +1166,7 @@ private:
     bool pending_compute_read_{false};
     bool pending_transport_read_{false};
     std::size_t cycle_{0};
+    std::size_t compute_cycle_{0};
     bool capture_trace_{true};
     struct TransportCommitState {
         std::uint64_t generation;

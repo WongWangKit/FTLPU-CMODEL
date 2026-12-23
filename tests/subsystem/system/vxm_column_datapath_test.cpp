@@ -234,7 +234,7 @@ static void test_special(VxmSlice &v, unsigned interval, unsigned rows) {
 // Two independent signed W8 identity matrices share the activation edge.
 // The second scale bank changes on a descending-N boundary inside one Load.
 // Verify both a transparent MEM tap and bare SR forwarding in the same run.
-static void test_dual_mxm(bool consume) {
+static void test_dual_mxm(bool consume, bool freeze = false) {
   if constexpr (hw::kMxmsPerHemisphere < 2) return;
   constexpr unsigned sls = hw::kTileRows, lanes = hw::kLanesPerTile;
   constexpr unsigned width = sls * lanes, split = width * 4 / 5;
@@ -329,9 +329,52 @@ static void test_dual_mxm(bool consume) {
                           MemInstruction::Write(0,StreamId::East(b)));
   }
   icu.prime_raw_macro_frontends();
+  const unsigned stop = arrival + rows / 3;
+  constexpr unsigned rx_slice = 7, rx_bank = 1;
+  if (freeze) {
+    const auto q = InstructionControlUnit::mem_queue(Hemisphere::East,rx_slice,rx_bank);
+    icu.set_transport_overlap_enabled(true);
+    icu.configure_common_barriers(40, {{compute+1,1},{stop,2},{stop+1,3}},
+                                  {{1,{101}},{2,{102}},{3,{103}}});
+    icu.notify_common_mem_commit(40,103); // Ready before the third stop.
+    icu.push_mem_transport_synchronized_raw(q,
+        InstructionControlUnit::encode_mem_synchronized_packet(
+            1,90,0,1,MemInstruction::Write(30,StreamId::West(31))));
+    icu.configure_mem_transport_owner(q,0,40,90,true);
+    e.configure_transport_commit(40,90,rx_slice,rx_bank,1);
+    chip->set_compute_hold_enabled(true);
+  }
   for (unsigned t=0; t<arrival+rows+2*sls+30; ++t) {
     try {
+      if (freeze && (t == compute+1 || t == stop)) {
+        const auto before = chip->cycle();
+        const auto vxm = chip->vxm_unit().cycle();
+        const auto wait = t == stop ? sls + 1 : 5u;
+        if (t == stop)
+          icu.notify_mem_synchronized(IcuLocation::Mem(Hemisphere::East,rx_slice,rx_bank),90);
+        for (unsigned w = 0; w < wait; ++w) {
+          if (t == stop && w) {
+            // Inject a marked RX segment at the bank's actual input port.
+            // The synchronized issue has a one-edge notification delay.
+            const auto col = e.ports().input_column(rx_slice,StreamDirection::West);
+            for (unsigned l = 0; l < lanes; ++l) {
+              auto value = StreamCell::Valid(std::uint8_t(40+w+l),l+1==lanes,90);
+              value.transport = true;
+              chip->stream_fabric(Hemisphere::East).initialize_cell(
+                  col,w-1,l,StreamId::West(31),value);
+            }
+          }
+          chip->tick({});
+          check(chip->compute_frozen() && !icu.compute_enabled());
+          check(icu.logical_cycle()==t && chip->cycle()==before+w+1);
+          check(chip->vxm_unit().cycle()==vxm && e.cycle()==chip->cycle());
+          if (t == stop)
+            check(e.transport_committed_segments(40,90,rx_slice,rx_bank)==w);
+        }
+        icu.notify_common_mem_commit(40, t == stop ? 102 : 101);
+      }
       chip->tick({});
+      check(!chip->compute_frozen() && icu.logical_cycle()==t+1);
     } catch (const std::logic_error &ex) {
       if (consume && t==arrival &&
           std::string(ex.what()).find("missing external stream pair")!=std::string::npos)
@@ -352,6 +395,12 @@ static void test_dual_mxm(bool consume) {
     }
   }
   check(!consume && icu.program_queues_done() && chip->vxm_unit().idle());
+  if (freeze) {
+    check(icu.common_barrier_wait_cycles()==sls+6);
+    for (unsigned sl=0; sl<sls; ++sl)
+      for (unsigned l=0; l<lanes; ++l)
+        check(e.sram_lane_byte(rx_slice,rx_bank,sl,30,l)==41+sl+l);
+  }
   for (unsigned r = 0; r < rows; ++r)
     for (unsigned sl = 0; sl < sls; ++sl)
       for (unsigned l = 0; l < lanes; ++l) {
@@ -371,6 +420,7 @@ static void test_dual_mxm(bool consume) {
 }
 int main() {
   test_dual_mxm(false);
+  if constexpr (hw::kCommonBarrierCapacity >= 3) test_dual_mxm(false, true);
   test_dual_mxm(true);
   test_fabric(8,8,false);
   test_fabric(320,1,true);
