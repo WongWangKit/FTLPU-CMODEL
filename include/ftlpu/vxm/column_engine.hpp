@@ -110,7 +110,8 @@ class VxmColumnEngine {
     }
   };
   std::array<Line, 16> links_{}, inputs_{};
-  std::array<unsigned, 16> samples_{};
+  std::array<unsigned, 16> samples_{}, widths_{};
+  std::array<Vector, 16> feedback_{};
   std::array<unsigned, 16> pending_{};
   std::vector<VxmColumnAlu> alu_;
   VxmTile::Output out_{};
@@ -149,8 +150,10 @@ class VxmColumnEngine {
               (sample && sample != c.issue - age))
             throw std::logic_error("VXM external tap timing");
           sample = c.issue - age;
+          widths_[k] = 2 * vxm_column_pairs(arg->format);
           inputs_[k].reserve(age);
         } else if (arg->source == VxmColumnSource::Column) {
+          if (s == k && arg == &c.rhs) continue;
           const auto arrival = vxm_column_result(p.columns.at(k));
           const auto wire = vxm_column_distance(k, s);
           if (c.issue < arrival + wire ||
@@ -198,7 +201,8 @@ public:
     if (configured_)
       for (unsigned i = 0; i < 16; ++i)
         if (samples_[i] && due(edge, samples_[i]))
-          r[2 * i] = r[2 * i + 1] = true;
+          for (unsigned b = 0; b < widths_[i]; ++b)
+            r[2 * i + b] = true;
     return r;
   }
 
@@ -216,20 +220,21 @@ public:
       throw std::logic_error("VXM column launch timing");
     if (execute)
       ++launches_;
-    const auto required = required_streams(edge);
     for (unsigned i = 0; i < 16; ++i) {
-      if (!required[2 * i])
+      if (!samples_[i] || !due(edge, samples_[i]))
         continue;
-      Vector v;
-      for (unsigned l = 0; l < lanes; ++l) {
-        const auto &lo = in.stream[2 * i][l];
-        const auto &hi = in.stream[2 * i + 1][l];
-        if (!lo || !hi)
-          throw std::logic_error("VXM column missing external stream pair");
-        v[l] = std::uint32_t(*lo) | (std::uint32_t(*hi) << 8);
+      Vector v{};
+      for (unsigned b = 0; b < widths_[i]; ++b) {
+        const auto sr = 2 * i + b;
+        for (unsigned l = 0; l < lanes; ++l) {
+          auto byte = in.stream[sr][l];
+          if (!byte)
+            throw std::logic_error("VXM column missing external stream pair");
+          v[l] |= std::uint32_t(*byte) << (8 * b);
+        }
+        out_.consume[sr] = true;
       }
       inputs_[i].capture(edge, (edge - samples_[i]) / interval_, v);
-      out_.consume[2 * i] = out_.consume[2 * i + 1] = true;
     }
 
     for (unsigned s = 0; s < 16; ++s) {
@@ -245,7 +250,12 @@ public:
         if (row >= launches_)
           throw std::logic_error("VXM column issue without launch");
         a = operand(c.lhs, p, edge, row);
-        b = operand(c.rhs, p, edge, row);
+        if (vxm_column_reduce(c, s)) {
+          if (row) b = feedback_[s];
+          else b.fill(c.op == VxmOperation::Max ? 0xff800000u : 0u);
+        } else {
+          b = operand(c.rhs, p, edge, row);
+        }
         ++pending_[s];
         out_.issued_stages |= std::uint16_t(1u << s);
         if (c.op != VxmOperation::Bypass)
@@ -282,11 +292,13 @@ public:
         throw std::logic_error("VXM column retirement without issue");
       --pending_[s];
       links_[s].capture(edge, tag, result);
-      if (c.emit) {
+      const bool reduce = vxm_column_reduce(c, s);
+      if (reduce) feedback_[s] = result;
+      if (c.emit && (!reduce || tag + 1 == count_)) {
         const auto base = c.output_pair * 2;
-        if (out_.valid.at(base))
-          throw std::logic_error("VXM column output SR collision");
-        for (unsigned byte = 0; byte < 2; ++byte) {
+        for (unsigned byte = 0; byte < 2 * vxm_column_pairs(c.output); ++byte) {
+          if (out_.valid.at(base + byte))
+            throw std::logic_error("VXM column output SR collision");
           out_.valid[base + byte] = true;
           for (unsigned l = 0; l < lanes; ++l)
             out_.bytes[base + byte][l] = std::uint8_t(result[l] >> (byte * 8));

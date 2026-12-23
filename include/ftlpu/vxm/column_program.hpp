@@ -56,6 +56,15 @@ inline constexpr unsigned vxm_column_lut(unsigned col, rtl::VxmOperation op) {
        : op == O::Special1 ? 2u : 3u;
 }
 
+// Self on the RHS selects the previous row register, never a delay tap.
+// The first row uses the same identity as the native time reduction.
+inline bool vxm_column_reduce(const VxmColumn &c, unsigned col) {
+  return c.rhs.source == VxmColumnSource::Column && c.rhs.index == col;
+}
+inline unsigned vxm_column_pairs(rtl::Format f) {
+  return f == rtl::Format::Fp32 ? 2u : 1u;
+}
+
 inline unsigned vxm_column_last_result(const VxmColumnProgram &p,
                                        unsigned count, unsigned interval) {
   unsigned last = 0;
@@ -74,7 +83,7 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
       p.first_column >= 16)
     throw std::invalid_argument("NVX2 issue fields");
 
-  std::array<unsigned, 16> sample{};
+  std::array<unsigned, 16> sample{}, owner{};
   std::array<bool, 16> consumed{};
   const auto rank = [&](unsigned col) { return (col + 16 - p.first_column) % 16; };
   const auto collision = [&](unsigned t, unsigned u) {
@@ -96,7 +105,7 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
     }
     if (c.issue < 3 || c.issue > kVxmColumnMaxIssue ||
         (c.output != F::Fp32 && c.output != F::Bf16) ||
-        (c.emit ? c.output_pair > 7 || c.output != F::Bf16 : c.output_pair != 0))
+        (c.emit ? c.output_pair >= 8 || c.output_pair % vxm_column_pairs(c.output) : c.output_pair != 0))
       throw std::invalid_argument("NVX2 issue or output format");
     if (unsigned(c.op) > unsigned(O::Log) ||
         (c.op == O::Special0 && !(j & 1)) ||
@@ -112,16 +121,32 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
         throw std::invalid_argument("NVX2 input fields");
       switch (a.source) {
       case S::Stream: {
-        if (a.format != F::Bf16 || c.issue < 3 + a.delay)
+        if ((a.format != F::Bf16 && a.format != F::Fp32) ||
+            a.index % vxm_column_pairs(a.format) || c.issue < 3 + a.delay)
           throw std::invalid_argument("NVX2 external source format or time");
         unsigned t = c.issue - 1 - a.delay;
         if (sample[a.index] && sample[a.index] != t)
           throw std::invalid_argument("NVX2 stream has conflicting sample times");
+        const unsigned width = vxm_column_pairs(a.format);
+        for (unsigned i = a.index; i < a.index + width; ++i) {
+          if (owner[i] && owner[i] != width)
+            throw std::invalid_argument("NVX2 overlapping input SR formats");
+          owner[i] = width;
+        }
         sample[a.index] = t;
         break;
       }
       case S::Column: {
+        if (a.index == j && &a == &c.rhs) {
+          if ((c.op != O::Add && c.op != O::Max) || !c.emit ||
+              c.output != F::Fp32 || a.format != F::Fp32 ||
+              rtl::vxm_operation_cycles(c.op) != 1)
+            throw std::invalid_argument("NVX2 invalid reduction feedback");
+          break;
+        }
         const auto &src = p.columns[a.index];
+        if (vxm_column_reduce(src, a.index))
+          throw std::invalid_argument("NVX2 reduction only exposes the final row");
         if (!src.active || rank(a.index) >= rank(j) || src.output != a.format)
           throw std::invalid_argument("NVX2 column order or format");
         unsigned arrival = vxm_column_result(src) + vxm_column_distance(a.index,j);
@@ -149,7 +174,8 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
     for (unsigned i = 0; i < j; ++i) {
       const auto &x = p.columns[i];
       if (!x.active) continue;
-      if (c.emit && x.emit && c.output_pair == x.output_pair &&
+      if (c.emit && x.emit && c.output_pair < x.output_pair + vxm_column_pairs(x.output) &&
+          x.output_pair < c.output_pair + vxm_column_pairs(c.output) &&
           collision(vxm_column_result(c),vxm_column_result(x)))
         throw std::invalid_argument("NVX2 output SR collision");
       if (special && x.op >= O::Special0 &&

@@ -92,6 +92,53 @@ int main() {
   rejects([&] { decode_vxm_program_image(encoded); });
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   pipeline_arithmetic();
+  {
+    using namespace ftlpu::rtl;
+    using S=VxmColumnSource;
+    VxmCommand r;
+    r.resident.count=4;
+    r.resident.interval=1;
+    r.resident.output_each=true;
+    auto &p=r.columns.emplace();
+    p.columns[0]={true,VxmOperation::Add,{S::Stream,0},{S::Column,0},Format::Fp32,true,3,0};
+    p.columns[1]={true,VxmOperation::Max,{S::Stream,0},{S::Column,1},Format::Fp32,true,3,4};
+    validate_vxm_command(r);
+    auto image=encode_vxm_program_image(VxmProgram{{{0,r,false}}});
+    check(encode_vxm_program_image(decode_vxm_program_image(image).first)==image);
+    VxmColumnEngine engine;
+    VxmTile tile;
+    // Reuse the same controller and registers with a negative second row set.
+    for(float sign : {1.f,-1.f}) {
+      for(unsigned t=0;t<=6;++t) {
+        VxmTile::Input in;
+        if(t>=2 && t<6) {
+          auto bits=std::bit_cast<unsigned>(sign*float(t-1));
+          for(unsigned b=0;b<4;++b) in.stream[b].fill(std::uint8_t(bits>>(8*b)));
+          auto mask=engine.required_streams(t);
+          for(unsigned i=0;i<32;++i) check(mask[i]==(i<4));
+        }
+        const auto &out=engine.tick(t,p,r.resident,t==0,t>=2 && t<6,in,tile);
+        for(unsigned b=0;b<16;++b)
+          check(out.valid[b]==(t==6 && b%8<4));
+        if(t==6) for(unsigned b=0;b<4;++b) {
+          check(out.bytes[b][0]==std::uint8_t(std::bit_cast<unsigned>(10.f*sign)>>(8*b)));
+          check(out.bytes[8+b][0]==std::uint8_t(std::bit_cast<unsigned>(sign>0?4.f:-1.f)>>(8*b)));
+        }
+      }
+      check(engine.idle());
+    }
+    auto invalid=[&](auto change) {
+      auto bad=r;
+      change(bad.columns->columns);
+      rejects([&]{validate_vxm_command(bad);});
+    };
+    invalid([](auto &x){x[0].rhs.index=1;});
+    invalid([](auto &x){x[1].lhs.index=1;});
+    invalid([](auto &x){x[1].lhs={S::Stream,1,Format::Bf16};});
+    invalid([](auto &x){x[1].output_pair=0;});
+    invalid([](auto &x){x[1].op=VxmOperation::Multiply;});
+    invalid([](auto &x){x[1].lhs={S::Column,0};});
+  }
   using S = VxmColumnSource;
   using O = rtl::VxmOperation;
   using F = rtl::Format;
