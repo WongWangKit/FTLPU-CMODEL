@@ -252,6 +252,13 @@ void independent_transport_and_shared_clock()
 
 void unsafe_boundary_is_rejected()
 {
+    {
+        auto incompatible = std::make_unique<TspSliceSystem>();
+        incompatible->icu().configure_common_barriers(1, {{0,1}}, {{1,{1}}});
+        incompatible->icu().set_transport_overlap_enabled(true);
+        incompatible->set_compute_hold_enabled(true);
+        rejects([&] { incompatible->tick(TspSliceSystem::LogSinks{}); });
+    }
     auto system = std::make_unique<TspSliceSystem>();
     system->icu().configure_common_barriers(1, {{0, 1}}, {{1, {1}}});
     system->icu().notify_common_mem_commit(1, 1); // Even ready events require safety.
@@ -363,10 +370,83 @@ void commits_are_independent_of_compute_and_trace()
         && explicitSource.last_cycle_activity().c2c_staged_writes == 1,
         "debug naming changed physical transport provenance or RX activity");
 }
+void held_mem_relays_and_registered_reads()
+{
+    auto mem = std::make_unique<MemArrayModel>(MemStreamPortMap::BetweenBoundaries(),
+        MemArrayModel::MissingStreamPolicy::Error, MemArrayModel::ReadTiming::RegisteredR1);
+    StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
+    mem->set_sram_lane_byte(0, 0, 0, 3, 0, 0xa5);
+    mem->enqueue_instruction(0, 0, MemInstruction::Read(3, StreamId::East(0)).with_delay3());
+    fabric.begin_cycle();
+    mem->evaluate(fabric);
+    fabric.commit_cycle();
+    require(mem->read_responses().size() == 1, "missing R1 response before HOLD");
+    mem->set_sram_lane_byte(0, 0, 0, 3, 0, 0x22);
+
+    const auto held = StreamId::East(2);
+    const auto rx = StreamId::West(3);
+    fabric.initialize_cell(0, 0, 0, held, StreamCell::Valid(51,false,7));
+    auto packet = StreamCell::Valid(12);
+    packet.transport = true;
+    fabric.initialize_cell(1, 0, 0, rx, packet);
+    for (unsigned i = 0; i < 7; ++i) {
+        fabric.begin_cycle();
+        fabric.hold_compute_cells();
+        mem->evaluate_transport_only(fabric);
+        fabric.stage_linear_links();
+        fabric.commit_cycle();
+        require(mem->read_responses().size() == 1 && mem->staged_read_responses().empty()
+                    && mem->executed_instructions().empty(), "HOLD advanced MEM state");
+        require(fabric.cell(0,0,0,held).vector_tag == 7 && !fabric.cell(1,0,0,held).valid,
+            "HOLD moved a compute SR");
+        require(fabric.last_cycle_activity().staged_writes == (i == 0 ? 1 : 0)
+                && fabric.cell(0,0,0,rx).transport == (i == 0), "SR clock domain mismatch");
+    }
+    for (unsigned edge = 1; edge <= 3; ++edge) {
+        fabric.begin_cycle();
+        mem->evaluate(fabric);
+        fabric.stage_linear_links();
+        fabric.commit_cycle();
+        if (edge == 1) {
+            const auto col = mem->ports().output_column(0,StreamDirection::East);
+            require(fabric.cell(col,0,0,StreamId::East(0)).data == 0xa5
+                    && fabric.cell(1,0,0,held).data == 51, "R1 or SR failed to resume");
+        }
+        if constexpr (hw::kTileRows > 1)
+            require(mem->read_responses().size() == (edge == 3 ? 1 : 0),
+                "delay3 did not resume on the original logical edge");
+    }
+}
+
+void reject_hold_conflicts()
+{
+    auto mem = std::make_unique<MemArrayModel>();
+    StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
+    mem->enqueue_instruction(0,0,MemInstruction::Read(1,StreamId::East(0)));
+    auto store = MemInstruction::Write(3,StreamId::West(0));
+    store.transport_generation = 8;
+    store.transport_launch = 9;
+    mem->configure_transport_commit(8,9,0,0,1);
+    mem->enqueue_instruction(0,0,store);
+    fabric.initialize_cell(0,0,0,StreamId::East(0),StreamCell::Valid(77));
+    fabric.begin_cycle();
+    fabric.hold_compute_cells();
+    rejects([&] { mem->evaluate_transport_only(fabric); });
+    require(mem->transport_committed_segments(8,9,0,0) == 0, "bank conflict committed");
+    bool rejected = false;
+    try {
+        fabric.stage_write(0,0,0,StreamId::East(0),StreamCell::Valid(15),"RX",true);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "RX overwrote a held computation SR");
+    fabric.commit_cycle();
+    require(fabric.cell(0,0,0,StreamId::East(0)).data == 77, "frozen SR changed");
+}
 } // namespace
 
 int main()
 try {
+    held_mem_relays_and_registered_reads();
+    reject_hold_conflicts();
     if constexpr(hw::kCommonBarrierCapacity==0) {
         IcuCommonBarrierController controller;
         rejects([&]{controller.configure(1,{{0,1}},{{1,{1}}});});

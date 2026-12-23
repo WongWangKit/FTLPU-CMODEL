@@ -106,6 +106,11 @@ class VxmProgramQueue {
 public:
   void reset() { *this = {}; }
   bool done() const { return !active_; }
+  bool has_column_program() const {
+    for (const auto &run : program_.runs)
+      if (uses_columns(run.command)) return true;
+    return false;
+  }
   void install(VxmProgram p, std::uint32_t rows = 1) {
     if (active_)
       throw std::logic_error("native VXM program busy");
@@ -141,6 +146,11 @@ public:
   }
 
 private:
+  template <class Command>
+  static bool uses_columns(const Command &cmd) {
+    if constexpr (requires { cmd.columns; }) return cmd.columns.has_value();
+    return false;
+  }
   VxmProgram program_;
   std::uint64_t cycle_{};
   std::size_t index_{};

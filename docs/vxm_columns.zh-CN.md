@@ -105,3 +105,15 @@ ctest --test-dir build-native -C Release -R 'vxm\.(native$|column_program)' --ou
 当且仅当 FP32 单拍 Add 或 Max 的右端为当前列自身、该列开启外部输出时，自引用选择一个每列每 lane 的 FP32 反馈寄存器。首行的 Add 使用正零，Max 使用负无穷，后续各行取前一次退休值。每个 superlane 独立。归约列只发最后一行，禁止把中间行接到其它列。两个镜像输出各自占用一列反馈 ALU。除反馈外列间路径仍按有向转发、延迟深度及 LUT 端口检查。原有镜像中的普通列没有自引用。
 
 硬件成本包括输入对拼接、四字节输出选择以及每个支持反馈的 ALU 的旁路和寄存器。MAX 若 16 列全部实现，反馈数据位共 16 × 320 × 32 = 163840 bit。此实验仅验证 CModel。未验证 RTL、时序收敛和面积。
+
+## 换页时冻结计算域
+
+`TspSliceSystem::set_compute_hold_enabled(true)` 显式启用换页冻结。复位后默认关闭，普通程序仍须在公共屏障排空计算。启用时，系统在消费屏障之前检查传输所有权，包括提前就绪的边界。冻结期间计算域及其流保持原拍，独立 C2C 接收继续推进。计算与接收访问冲突时拒绝执行。配套的 SOFTWARE 实验配置同时开启 `FTLPU_EXPERIMENTAL_VXM_COLUMNS`、`FTLPU_EXPERIMENTAL_VXM_FP32_IO`、`FTLPU_EXPERIMENTAL_PAGE_HOLD`，由 runtime 识别相应程序。
+
+在 MAX 配置上构建并运行以下四个目标可检查换页、列流水、编码及原生 VXM 兼容性。验证范围限 CModel，RTL 与综合尚未验证。
+
+```sh
+cmake -S . -B build-hold -DFTLPU_HARDWARE_CONFIG="$PWD/config/ftlpu-max.json" -DFTLPU_EXPERIMENTAL_VXM_COLUMNS=ON
+cmake --build build-hold --config Release --target icu_common_barrier_test vxm_column_datapath_test vxm_column_program_test native_vxm_system_test
+ctest --test-dir build-hold -C Release -R "common_barrier|vxm.column|vxm.native" --output-on-failure
+```
