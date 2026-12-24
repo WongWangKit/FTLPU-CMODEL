@@ -532,7 +532,8 @@ public:
     return !pending_ || (!special_pending_ && remaining_ == 0);
   }
   // Both issue engines sample operands and LUT data on the issue edge.
-  static Result evaluate(unsigned stage, const Request &r, const LaneLuts &luts) {
+  template <class Banks>
+  static Result evaluate(unsigned stage, const Request &r, const Banks &luts) {
     Result y{0, r.tag, false};
     if (r.operation < VxmOperation::Special0)
       y.bits = vxmath::basic(r.operation, r.format, r.lhs, r.rhs);

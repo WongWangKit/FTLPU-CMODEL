@@ -1,4 +1,5 @@
 #include "ftlpu/system/tsp_slice_system.hpp"
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -28,14 +29,14 @@ static VxmCommand wrapped(unsigned count) {
   p.columns[15] = {true, O::Multiply, {S::Stream, 0, F::Bf16},
                    {S::Stream, 0, F::Bf16}, F::Fp32, false, 3};
   p.columns[0] = {true, O::Add, {S::Column, 15},
-                  {S::Stream, 0, F::Bf16, 0, 16}, F::Bf16, true, 19, 0};
+                  {S::Stream, 1, F::Bf16}, F::Bf16, true, 19, 0};
   p.columns[1] = {true, O::Multiply, {S::Column, 0, F::Bf16},
                   {S::Column, 0, F::Bf16}, F::Bf16, true, 20, 4};
   return c;
 }
 
-// One physical stream capture, three consumers. The output of column 0
-// is both emitted and read twice by column 1. No loop or input reload.
+// Two independent input pairs. Pair 1 arrives 16 edges later than pair 0.
+// Column 0 both emits and forwards its result to both inputs of column 1.
 static void test_wrap(VxmSlice &v, unsigned rows) {
   const auto c = wrapped(rows);
   std::ostringstream log;
@@ -52,14 +53,20 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
     for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
       const auto &request = v.required_streams_at(sl);
       const unsigned r = t - sl - 2;
-      check(bool(request) == (r < rows));
+      const unsigned late = t - sl - 18;
+      check(bool(request) == (r < rows || late < rows));
       if (request) {
-        check((*request)[0] && (*request)[1]);
+        for (unsigned b = 0; b < request->size(); ++b)
+          check((*request)[b] == (b < 2 ? r < rows : b < 4 && late < rows));
         VxmSlice::StreamMatrix m{};
         for (unsigned l = 0; l < VxmSlice::kLanes; ++l) {
-          const auto word = x(sl, r, l);
-          m[l][0] = std::uint8_t(word);
-          m[l][1] = std::uint8_t(word >> 8);
+          for (unsigned pair : {0u, 1u}) {
+            const unsigned row = pair ? late : r;
+            if (row >= rows) continue;
+            const auto word = x(sl, row, l);
+            m[l][2*pair] = std::uint8_t(word);
+            m[l][2*pair+1] = std::uint8_t(word >> 8);
+          }
         }
         v.set_stream_inputs(sl, m);
       }
@@ -70,6 +77,7 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
       const auto &o = v.tile_output(sl);
       check(o.done == (edge == last));
       check(o.consume[0] == (edge - 2 < rows));
+      check(o.consume[2] == (edge - 18 < rows));
       unsigned mask = 0;
       for (unsigned s : {0u, 1u, 15u})
         if (edge - c.columns->columns[s].issue < rows)
@@ -114,7 +122,7 @@ static void test_fabric(unsigned rows, unsigned interval, bool use_exp) {
   p.columns[15] = {true, O::Multiply, {S::Stream, 0, F::Bf16},
                    {S::Stream, 0, F::Bf16}, F::Bf16, false, 37};
   p.columns[0] = {true, O::Add, {S::Column, 15, F::Bf16},
-                  {S::Stream, 1, F::Bf16, 0, 16}, F::Bf16, true, 53, 0};
+                  {S::Stream, 1, F::Bf16}, F::Bf16, true, 53, 0};
   if (use_exp) {
     p.columns[0].emit = false;
     p.columns[1] = {true, O::Special0, {S::Column, 0, F::Bf16},
@@ -143,7 +151,8 @@ static void test_fabric(unsigned rows, unsigned interval, bool use_exp) {
           for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
             src.set_sram_lane_byte(s, 1, t, r, l,
                 std::uint8_t(sample(r, t, l, i / 2) >> (8 * (i % 2))));
-    const unsigned at = read ? 35 - s / 4 : (use_exp ? 62 : 54) + s / 4;
+    // Capture pair 0 at +36 and pair 1 at +52, one edge before each ALU.
+    const unsigned at = read ? (i < 2 ? 35 : 51) - s / 4 : (use_exp ? 62 : 54) + s / 4;
     icu.enqueue_mem_macro(q, {at, 1, 1, 1, rows, interval, 1,
                               IcuInductionTarget::MemAddress},
         read ? MemInstruction::Read(0, StreamId::West(i))
@@ -231,6 +240,223 @@ static void test_special(VxmSlice &v, unsigned interval, unsigned rows) {
   }
   check(v.command_ready() && seen == c.resident.count * VxmSlice::kTileCount);
 }
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+// Use the original four arithmetic functions and the native tile's banks as
+// the reference. In particular the expected function never comes from the
+// physical column number or the decoded program.
+static std::uint32_t special_reference(unsigned function, std::uint32_t x,
+                                       const rtl::LaneLuts &lut) {
+  bool fault = false;
+  const auto y = function == 0 ? rtl::VxmArithmetic::exp(F::Fp32, x, lut[0], fault)
+               : function == 3 ? rtl::VxmArithmetic::log(F::Fp32, x, lut[3], fault)
+               : rtl::VxmArithmetic::reciprocal_or_rsqrt(
+                     function == 2, F::Fp32, x, lut[function], fault);
+  check(!fault);
+  return y;
+}
+
+static void test_all_special(VxmSlice &v) {
+  const auto check_banks = [&](bool configured) {
+    for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl)
+      for (unsigned l = 0; l < VxmSlice::kLanes; ++l) {
+        const auto &tile = v.native_tile(sl);
+        for (unsigned f = 0; f < 4; ++f) {
+          const auto &ref = tile.lane_luts(l)[f];
+          check(ref.configured == configured);
+          for (unsigned c = 0; c < 16; ++c) {
+            const auto &bank = tile.column_luts(l, c)[f];
+            check(bank.configured == configured && bank.minimum == ref.minimum &&
+                  bank.width == ref.width);
+            if (configured) check(bank.row == ref.row);
+            for (unsigned prev = 0; prev < c; ++prev)
+              check(&tile.column_luts(l, prev)[f] != &bank);
+          }
+        }
+      }
+  };
+  v.reset();
+  check_banks(false);
+  for (unsigned i = 0; i < 64; ++i) {
+    const double x = double(i) / 64 - .5, m = 1. + double(i) / 64;
+    const double n = 1. + double(i % 32) / 32, odd = i / 32 ? 2. : 1.;
+    v.configure_native_lut(0, i, std::llround(std::exp(x) * (1u << 25)),
+                           0xb800, 0x2400);
+    v.configure_native_lut(1, i, (std::uint64_t(std::llround(32768 / (m * m))) << 16) |
+                                 std::uint64_t(std::llround(32768 / m)));
+    v.configure_native_lut(2, i,
+        (std::uint64_t(std::llround(32768 / (2 * std::sqrt(odd) * n * std::sqrt(n)))) << 16) |
+        std::uint64_t(std::llround(32768 / std::sqrt(odd * n))));
+    v.configure_native_lut(3, i,
+        (std::uint64_t(std::llround(std::log(m) * (1u << 28))) << 22) |
+        std::uint64_t(std::llround((1u << 21) / m)));
+  }
+  check_banks(true);
+  // Eight independent pairs fill all sixteen ALUs while fitting the sixteen
+  // output bytes. Then expose every column separately in mixed FP32 runs.
+  const auto run = [&](unsigned f, bool paired, unsigned base) {
+    const unsigned rows = paired ? 320 : 24, groups = paired ? 8 : 4;
+    const unsigned bytes = paired ? 2 : 4, issue = 37;
+    const unsigned result = issue + (paired ? 15 : 7), last = result + rows - 1;
+    auto function = [&](unsigned j) { return paired ? f : (f + j) % 4; };
+    auto source = [&](unsigned j) { return paired ? 2 * j : base + j; };
+    VxmCommand c;
+    c.resident.output_each = true;
+    c.resident.count = rows;
+    c.resident.interval = 1;
+    auto &p = c.columns.emplace();
+    for (unsigned j = 0; j < groups; ++j) {
+      const unsigned col = source(j);
+      p.columns[col] = {true, O::Special0, {S::Stream, col, F::Bf16}, {},
+                        F::Fp32, !paired, issue, paired ? 0u : 2 * j, function(j)};
+      if (paired)
+        p.columns[col + 1] = {true, O::Special0, {S::Column, col}, {},
+                              F::Bf16, true, issue + 8, j, f};
+    }
+    const auto raw = encode_vxm_program_image({{{0, c, false}}});
+    const auto decoded = decode_vxm_program_image(raw);
+    v.issue_native(decoded.first.runs.at(0).command);
+    const auto value = [&](unsigned sl, unsigned l, unsigned j, unsigned row) {
+      constexpr unsigned exceptional[] = {0, 0x8000, 0x7f80, 0xff80, 0x7fc1, 0xbf80};
+      if (!paired && row < 6) return exceptional[(row + j + l + sl) % 6];
+      // Force both levels to perform actual lookups even for log(log(x)).
+      return 0x3fa0u + (row + 7 * sl + 11 * l + 17 * j) % 80;
+    };
+    for (unsigned t = 0; t <= last + VxmSlice::kTileCount; ++t) {
+      v.prepare_cycle();
+      for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
+        const unsigned row = t - sl - (issue - 1);
+        check(v.expects_input(sl) == (row < rows));
+        if (row >= rows) continue;
+        VxmSlice::StreamMatrix data{};
+        for (unsigned l = 0; l < VxmSlice::kLanes; ++l)
+          for (unsigned j = 0; j < groups; ++j) {
+            const auto x = value(sl, l, j, row);
+            data[l][2 * source(j)] = std::uint8_t(x);
+            data[l][2 * source(j) + 1] = std::uint8_t(x >> 8);
+          }
+        v.set_stream_inputs(sl, data);
+      }
+      v.tick();
+      for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
+        const unsigned edge = t - sl, row = edge - result;
+        const auto &o = v.tile_output(sl);
+        unsigned mask = edge - issue < rows ? (paired ? 0x5555u : 15u << base) : 0u;
+        if (paired && edge - issue - 8 < rows) mask |= 0xaaaau;
+        check(v.issued_stages(sl) == mask && v.arithmetic_stages(sl) == mask);
+        check(o.done == (edge == last));
+        for (unsigned b = 0; b < 16; ++b) check(o.valid[b] == (row < rows));
+        if (row >= rows) continue;
+        for (unsigned l = 0; l < VxmSlice::kLanes; ++l)
+          for (unsigned j = 0; j < groups; ++j) {
+            const auto &lut = v.native_tile(sl).lane_luts(l);
+            auto y = rtl::vxmath::widen(value(sl, l, j, row), F::Bf16);
+            y = special_reference(function(j), y, lut);
+            if (paired) y = rtl::fp::bf16(special_reference(f, y, lut), true);
+            for (unsigned b = 0; b < bytes; ++b)
+              check(o.bytes[bytes * j + b][l] == std::uint8_t(y >> (8 * b)));
+          }
+      }
+    }
+    check(v.command_ready());
+  };
+  for (unsigned f = 0; f < 4; ++f) {
+    run(f, true, 0);
+    for (unsigned base = 0; base < 16; base += 4) run(f, false, base);
+  }
+  v.reset();
+  check_banks(false);
+}
+#elif defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT)
+// Issue EXP and reciprocal on both halves on every edge. Each half reads
+// different coefficients, so sharing an address or result bus is observable.
+static void test_dual_lut(VxmSlice &v) {
+  constexpr unsigned rows = 320, issue = 37, result = issue + 7;
+  constexpr unsigned columns[] = {1, 3, 9, 11}, pairs[] = {0, 1, 8, 9};
+  const auto check_banks = [&](bool configured) {
+    for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl)
+      for (unsigned l = 0; l < VxmSlice::kLanes; ++l) {
+        const auto &tile = v.native_tile(sl);
+        for (unsigned f = 0; f < 4; ++f) {
+          const auto &a = tile.column_luts(l, columns[f & 1])[f];
+          const auto &b = tile.column_luts(l, columns[2 + (f & 1)])[f];
+          check(&a == &tile.lane_luts(l)[f] && (&a != &b) == (f < 2));
+          if (f >= 2) continue;
+          check(a.configured == configured && b.configured == configured);
+          check(a.minimum == b.minimum && a.width == b.width);
+          if (configured) check(a.row == b.row);
+          else check(a.minimum == 0 && a.width == 0x3c00);
+        }
+      }
+  };
+  v.reset();
+  check_banks(false);
+  for (unsigned i = 0; i < 64; ++i) {
+    const double x = double(i) / 64 - .5, m = 1. + double(i) / 64;
+    v.configure_native_lut(0, i, std::llround(std::exp(x) * (1u << 25)),
+                           0xb800, 0x2400);
+    v.configure_native_lut(1, i, (std::uint64_t(std::llround(32768 / (m * m))) << 16) |
+                                 std::uint64_t(std::llround(32768 / m)));
+  }
+  check_banks(true);
+  VxmCommand c;
+  c.resident.output_each = true;
+  c.resident.interval = 1;
+  c.resident.count = rows;
+  auto &p = c.columns.emplace();
+  for (unsigned j = 0; j < 4; ++j)
+    p.columns[columns[j]] = {true, O::Special0, {S::Stream, pairs[j], F::Bf16},
+                             {}, F::Fp32, true, issue, 2 * j};
+  const auto value = [](unsigned sl, unsigned lane, unsigned row, unsigned j) {
+    const auto k = row + 3 * sl + 7 * lane;
+    if (j & 1) return 0x3f81u + (k + 61 * (j / 2)) % 126;
+    return 0x3e00u + k % 96 + (j == 2 ? 0x8000u : 0u);
+  };
+  v.issue_native(c);
+  const auto last = result + rows - 1;
+  for (unsigned t = 0; t <= last + VxmSlice::kTileCount; ++t) {
+    v.prepare_cycle();
+    for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
+      const auto row = t - sl - (issue - 1);
+      check(v.expects_input(sl) == (row < rows));
+      if (row >= rows) continue;
+      VxmSlice::StreamMatrix data{};
+      for (unsigned l = 0; l < VxmSlice::kLanes; ++l)
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto x = value(sl, l, row, j);
+          data[l][2 * pairs[j]] = std::uint8_t(x);
+          data[l][2 * pairs[j] + 1] = std::uint8_t(x >> 8);
+        }
+      v.set_stream_inputs(sl, data);
+    }
+    v.tick();
+    for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
+      const auto edge = t - sl, row = edge - result;
+      const auto &o = v.tile_output(sl);
+      const auto mask = edge - issue < rows ? 0x0a0au : 0u;
+      check(v.issued_stages(sl) == mask && v.arithmetic_stages(sl) == mask);
+      check(o.done == (edge == last));
+      for (unsigned b = 0; b < 16; ++b) check(o.valid[b] == (row < rows));
+      if (row >= rows) continue;
+      for (unsigned l = 0; l < VxmSlice::kLanes; ++l)
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto x = rtl::vxmath::widen(value(sl, l, row, j), F::Bf16);
+          const auto &banks = v.native_tile(sl).lane_luts(l);
+          bool fault = false;
+          const auto expected = j & 1
+              ? rtl::VxmArithmetic::reciprocal_or_rsqrt(false, F::Fp32, x, banks[1], fault)
+              : rtl::VxmArithmetic::exp(F::Fp32, x, banks[0], fault);
+          check(!fault);
+          for (unsigned b = 0; b < 4; ++b)
+            check(o.bytes[4 * j + b][l] == std::uint8_t(expected >> (8 * b)));
+        }
+    }
+  }
+  check(v.command_ready());
+  v.reset();
+  check_banks(false);
+}
+#endif
+
 // Two independent signed W8 identity matrices share the activation edge.
 // The second scale bank changes on a descending-N boundary inside one Load.
 // Verify both a transparent MEM tap and bare SR forwarding in the same run.
@@ -430,6 +656,11 @@ int main() {
   test_special(*v, 8, 5);
   test_special(*v, 1, 320);
   test_special(*v, 3, 11);
+#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
+  test_all_special(*v);
+#elif defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT)
+  test_dual_lut(*v);
+#endif
   v->issue_native(wrapped(1));
   try {
     for (int i = 0; i < 4; ++i)

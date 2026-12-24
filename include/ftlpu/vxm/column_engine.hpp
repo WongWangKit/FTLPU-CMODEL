@@ -21,12 +21,12 @@ class VxmColumnAlu {
   std::array<Slot, depth> pipe_{};
   unsigned occupied_{};
 
-  unsigned multiply_mask(VxmOperation op) const {
+  unsigned multiply_mask(VxmOperation op, unsigned function) const {
     if (op == VxmOperation::Multiply)
       return 0x01; // standalone product, retired on the next edge
     if (op < VxmOperation::Special0)
       return 0;
-    switch (vxm_column_lut(column_, op)) {
+    switch (function) {
     case 0: return 0xfb; // exp: range x2, index, polynomial x3, coefficient
     case 1: return 0x26; // reciprocal: interpolation, m*y, correction
     case 2: return 0x56; // rsqrt: interpolation, y*y, m*sq, correction
@@ -41,16 +41,43 @@ public:
   }
   bool idle() const { return !pending_; }
   unsigned multiplier_stages() const { return occupied_; }
+  template <class Banks>
   std::optional<VxmAlu::Result> tick(std::optional<VxmAlu::Request> request,
-                                     const LaneLuts &luts) {
+                                     const Banks &luts,
+                                     unsigned selector = VxmColumn::implicit_function) {
     if (request) {
+      const auto &r = *request;
+      const bool explicit_function = selector != VxmColumn::implicit_function;
+      if (explicit_function && (!kVxmAllColumnSpecial ||
+          selector >= hw::config::kVxmLutFunctions || r.operation != VxmOperation::Special0))
+        throw std::invalid_argument("NVX2 column ALU function");
+      const auto function = explicit_function ? selector : vxm_column_lut(column_, r.operation);
       const unsigned age = vxm_operation_cycles(request->operation) - 1;
       auto &slot = pipe_[(head_ + age) % depth];
       if (slot.result)
         throw std::logic_error("VXM column result port collision");
-      slot.result = VxmAlu::evaluate(column_, *request, luts);
+      if (!explicit_function) {
+        slot.result = VxmAlu::evaluate(column_, r, luts);
+      } else {
+        VxmAlu::Result y{0, r.tag, false};
+        const auto &bank = luts[function];
+        switch (function) {
+        case 0:
+          y.bits = VxmArithmetic::exp(r.format, r.lhs, bank, y.fault);
+          break;
+        case 1:
+        case 2:
+          y.bits = VxmArithmetic::reciprocal_or_rsqrt(function == 2, r.format, r.lhs,
+                                                     bank, y.fault);
+          break;
+        case 3:
+          y.bits = VxmArithmetic::log(r.format, r.lhs, bank, y.fault);
+          break;
+        }
+        slot.result = y;
+      }
       ++pending_;
-      for (unsigned mask = multiply_mask(request->operation); mask; mask &= mask - 1) {
+      for (unsigned mask = multiply_mask(request->operation, function); mask; mask &= mask - 1) {
         const auto bit = mask & (0u - mask);
         auto &reservation = pipe_[(head_ + std::countr_zero(bit)) % depth];
         if (reservation.multipliers & bit)
@@ -69,47 +96,28 @@ public:
   }
 };
 
-// One forward path per physical producer and one capture path per input
-// pair. A tap reads a fixed register in a finite delay line. The circular
-// indexing only avoids copying all registers on each edge. Row tags and
-// tap counts check the hardware schedule, never select an alternate row.
+// Each input pair has one sampling register. Every producer has a forward
+// path with one stage per physical hop, including the existing return wire.
+// A consumer can only see its own position, never an older register.
 class VxmColumnEngine {
   using Vector = VxmTile::Vector;
   static constexpr unsigned lanes = VxmTile::kLanes;
-  struct Cell {
-    Vector data{};
-    unsigned edge{}, row{}, taps{};
+  struct Token {
+    Vector data;
+    unsigned row; // Diagnostic only, never used to select a register.
   };
-  struct Line {
-    std::vector<Cell> stages;
-    unsigned depth{}, readers{}, live{};
-    void reserve(unsigned latency) {
-      if (!latency || latency > kVxmColumnMaxDelay + 29)
-        throw std::logic_error("VXM column delay line outside physical depth");
-      depth = std::max(depth, latency);
-      ++readers;
-    }
-    void capture(unsigned edge, unsigned row, const Vector &v) {
-      if (!readers)
-        return;
-      auto &cell = stages[edge % stages.size()];
-      if (cell.taps)
-        throw std::logic_error("VXM column SR overwrite");
-      cell = {v, edge, row, readers};
-      ++live;
-    }
-    const Vector &tap(unsigned edge, unsigned row, unsigned age) {
-      if (!age || age > depth || age > edge)
-        throw std::logic_error("VXM column invalid tap");
-      auto &cell = stages[(edge - age) % stages.size()];
-      if (!cell.taps || cell.edge != edge - age || cell.row != row)
-        throw std::logic_error("VXM column missing SR token");
-      if (!--cell.taps)
-        --live;
-      return cell.data;
+  using Register = std::optional<Token>;
+  struct Path {
+    std::vector<Register> hops;
+    void advance(const Register &result) {
+      if (hops.empty()) return;
+      for (auto i = hops.size() - 1; i > 0; --i)
+        hops[i] = hops[i - 1];
+      hops[0] = result;
     }
   };
-  std::array<Line, 16> links_{}, inputs_{};
+  std::array<Path, 16> links_{};
+  std::array<Register, 16> inputs_{};
   std::array<unsigned, 16> samples_{}, widths_{};
   std::array<Vector, 16> feedback_{};
   std::array<unsigned, 16> pending_{};
@@ -125,6 +133,7 @@ class VxmColumnEngine {
   void configure(const VxmColumnProgram &p, const VxmController::Command &cmd) {
     if (configured_)
       throw std::logic_error("VXM column reload before drain");
+    validate_vxm_columns(p, cmd.count, cmd.interval);
     if (alu_.empty())
       for (unsigned s = 0; s < 16; ++s)
         for (unsigned l = 0; l < lanes; ++l)
@@ -133,9 +142,8 @@ class VxmColumnEngine {
     interval_ = cmd.interval;
     expected_ = launches_ = 0;
     samples_.fill(0);
-    for (auto *set : {&links_, &inputs_})
-      for (auto &line : *set)
-        line.depth = line.readers = 0;
+    inputs_.fill(std::nullopt);
+    std::array<unsigned, 16> lengths{};
     for (unsigned s = 0; s < 16; ++s) {
       const auto &c = p.columns[s];
       if (!c.active)
@@ -144,33 +152,25 @@ class VxmColumnEngine {
       for (const auto *arg : {&c.lhs, &c.rhs}) {
         const unsigned k = arg->index;
         if (arg->source == VxmColumnSource::Stream) {
-          auto &sample = samples_.at(k);
-          const unsigned age = 1 + arg->delay;
-          if (arg->delay > kVxmColumnMaxDelay || c.issue < age + 2 ||
-              (sample && sample != c.issue - age))
-            throw std::logic_error("VXM external tap timing");
-          sample = c.issue - age;
+          samples_[k] = c.issue - 1;
           widths_[k] = 2 * vxm_column_pairs(arg->format);
-          inputs_[k].reserve(age);
-        } else if (arg->source == VxmColumnSource::Column) {
-          if (s == k && arg == &c.rhs) continue;
-          const auto arrival = vxm_column_result(p.columns.at(k));
-          const auto wire = vxm_column_distance(k, s);
-          if (c.issue < arrival + wire ||
-              c.issue - arrival - wire > kVxmColumnMaxDelay)
-            throw std::logic_error("VXM internal tap timing");
-          links_[k].reserve(c.issue - arrival);
+        } else if (arg->source == VxmColumnSource::Column && s != k) {
+          lengths[k] = std::max(lengths[k], vxm_column_distance(k, s));
         }
       }
     }
-    for (auto *set : {&links_, &inputs_})
-      for (auto &line : *set)
-        line.stages.resize(line.depth + 1);
+    for (unsigned k = 0; k < links_.size(); ++k)
+      links_[k].hops.assign(lengths[k], std::nullopt);
     configured_ = true;
   }
 
-  Vector operand(const VxmColumnInput &arg, const VxmColumnProgram &p,
-                 unsigned edge, unsigned row) {
+  static const Vector &read_register(const Register &reg, unsigned row) {
+    if (!reg || reg->row != row)
+      throw std::logic_error("VXM column missing SR token");
+    return reg->data;
+  }
+
+  Vector operand(const VxmColumnInput &arg, unsigned consumer, unsigned row) const {
     Vector v{};
     switch (arg.source) {
     case VxmColumnSource::None:
@@ -179,11 +179,11 @@ class VxmColumnEngine {
       v.fill(arg.bits);
       break;
     case VxmColumnSource::Stream:
-      v = inputs_[arg.index].tap(edge, row, 1 + arg.delay);
+      v = read_register(inputs_[arg.index], row);
       break;
     case VxmColumnSource::Column:
-      v = links_[arg.index].tap(edge, row,
-              edge - row * interval_ - vxm_column_result(p.columns[arg.index]));
+      v = read_register(links_[arg.index].hops.at(
+              vxm_column_distance(arg.index, consumer) - 1), row);
       break;
     }
     if (arg.format != Format::Fp32)
@@ -193,7 +193,7 @@ class VxmColumnEngine {
   }
 
 public:
-  using LutPorts = std::array<std::array<bool, lanes>, hw::config::kVxmLutFunctions>;
+  using LutPorts = std::array<std::array<bool, lanes>, kVxmColumnLutPorts>;
   bool idle() const { return !configured_; }
   const VxmTile::Output &output() const { return out_; }
   std::array<bool, 32> required_streams(unsigned edge) const {
@@ -220,23 +220,8 @@ public:
       throw std::logic_error("VXM column launch timing");
     if (execute)
       ++launches_;
-    for (unsigned i = 0; i < 16; ++i) {
-      if (!samples_[i] || !due(edge, samples_[i]))
-        continue;
-      Vector v{};
-      for (unsigned b = 0; b < widths_[i]; ++b) {
-        const auto sr = 2 * i + b;
-        for (unsigned l = 0; l < lanes; ++l) {
-          auto byte = in.stream[sr][l];
-          if (!byte)
-            throw std::logic_error("VXM column missing external stream pair");
-          v[l] |= std::uint32_t(*byte) << (8 * b);
-        }
-        out_.consume[sr] = true;
-      }
-      inputs_[i].capture(edge, (edge - samples_[i]) / interval_, v);
-    }
-
+    // Read the preceding edge first, independent of column iteration order.
+    std::array<Register, 16> results{};
     for (unsigned s = 0; s < 16; ++s) {
       const auto &c = p.columns[s];
       if (!c.active)
@@ -249,12 +234,12 @@ public:
       if (issue) {
         if (row >= launches_)
           throw std::logic_error("VXM column issue without launch");
-        a = operand(c.lhs, p, edge, row);
+        a = operand(c.lhs, s, row);
         if (vxm_column_reduce(c, s)) {
           if (row) b = feedback_[s];
           else b.fill(c.op == VxmOperation::Max ? 0xff800000u : 0u);
         } else {
-          b = operand(c.rhs, p, edge, row);
+          b = operand(c.rhs, s, row);
         }
         ++pending_[s];
         out_.issued_stages |= std::uint16_t(1u << s);
@@ -265,21 +250,22 @@ public:
       const bool complete = due(edge, result_edge);
       const unsigned tag = complete ? (edge - result_edge) / interval_ : 0;
       for (unsigned l = 0; l < lanes; ++l) {
-        const auto &luts = tile.lane_luts(l);
+        const auto luts = tile.column_luts(l, s);
         std::optional<VxmAlu::Request> request;
         if (issue) {
           if (c.op >= VxmOperation::Special0) {
-            const auto f = vxm_column_lut(s, c.op);
+            const auto f = vxm_column_lut(s, c);
             if (luts[f].configured &&
                 VxmArithmetic::requires_lut(f, Format::Fp32, a[l])) {
-              if (ports[f][l])
+              const auto port = vxm_column_lut_port(s, f);
+              if (ports[port][l])
                 throw std::logic_error("VXM superlane LUT collision");
-              ports[f][l] = true;
+              ports[port][l] = true;
             }
           }
           request = VxmAlu::Request{c.op, Format::Fp32, a[l], b[l], std::uint16_t(row)};
         }
-        auto y = alu_[s * lanes + l].tick(request, luts);
+        auto y = alu_[s * lanes + l].tick(request, luts, c.special_function);
         if (bool(y) != complete || (y && (y->fault || y->tag != tag)))
           throw std::logic_error("VXM column ALU retirement fault");
         if (y)
@@ -291,7 +277,7 @@ public:
       if (!pending_[s])
         throw std::logic_error("VXM column retirement without issue");
       --pending_[s];
-      links_[s].capture(edge, tag, result);
+      results[s] = Token{result, tag};
       const bool reduce = vxm_column_reduce(c, s);
       if (reduce) feedback_[s] = result;
       if (c.emit && (!reduce || tag + 1 == count_)) {
@@ -306,13 +292,35 @@ public:
       }
       --expected_;
     }
+    // Clock every hop even on bubbles. Only a global compute freeze stops
+    // the clock. A new sample replaces the preceding one on this same edge.
+    for (unsigned s = 0; s < links_.size(); ++s)
+      links_[s].advance(results[s]);
+    for (unsigned i = 0; i < 16; ++i) {
+      inputs_[i].reset();
+      if (!samples_[i] || !due(edge, samples_[i]))
+        continue;
+      Vector v{};
+      for (unsigned b = 0; b < widths_[i]; ++b) {
+        const auto sr = 2 * i + b;
+        for (unsigned l = 0; l < lanes; ++l) {
+          auto byte = in.stream[sr][l];
+          if (!byte)
+            throw std::logic_error("VXM column missing external stream pair");
+          v[l] |= std::uint32_t(*byte) << (8 * b);
+        }
+        out_.consume[sr] = true;
+      }
+      inputs_[i] = Token{v, (edge - samples_[i]) / interval_};
+    }
+
     if (!expected_) {
       if (launches_ != count_ ||
           std::ranges::any_of(alu_, [](const auto &a) { return !a.idle(); }))
         throw std::logic_error("VXM column ALU not drained");
-      for (auto *set : {&links_, &inputs_})
-        for (const auto &line : *set)
-          if (line.live)
+      for (const auto &path : links_)
+        for (const auto &hop : path.hops)
+          if (hop)
             throw std::logic_error("VXM column undrained SR");
       configured_ = false;
       out_.done = true;

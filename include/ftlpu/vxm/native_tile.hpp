@@ -2,6 +2,9 @@
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/vxm/native_datapath.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#include "ftlpu/vxm/column_lut.hpp"
+#endif
 #include <bitset>
 namespace ftlpu::rtl {
 class VxmTile {
@@ -61,12 +64,18 @@ public:
     out_ = {};
     configured_ = false;
     fault_ = false;
-    for (auto &lane : luts_)
-      for (auto &bank : lane) {
-        bank.configured = false;
-        bank.minimum = 0;
-        bank.width = 0x3c00;
-      }
+    const auto reset_banks = [](auto &banks) {
+      for (auto &lane : banks)
+        for (auto &bank : lane) {
+          bank.configured = false;
+          bank.minimum = 0;
+          bank.width = 0x3c00;
+        }
+    };
+    reset_banks(luts_);
+#if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
+    reset_banks(column_copies_);
+#endif
   }
   bool idle() const {
     for (unsigned s = 0; s < 16; ++s)
@@ -85,14 +94,38 @@ public:
       throw std::logic_error("LUT configuration while execution is active");
     if ((bank == 0 && value > 0x3ffffff) || ((bank == 1 || bank == 2) && value >> 32) || (bank == 3 && value >> 50))
       throw std::invalid_argument("LUT row width");
-    for (auto &lane : luts_) {
-      lane[bank].configured = true;
-      lane[bank].row[row] = value;
-      lane[bank].minimum = minimum;
-      lane[bank].width = width;
-    }
+    const auto broadcast = [&](auto &banks, unsigned index) {
+      for (auto &lane : banks) {
+        lane[index].configured = true;
+        lane[index].row[row] = value;
+        lane[index].minimum = minimum;
+        lane[index].width = width;
+      }
+    };
+    broadcast(luts_, bank);
+#if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
+    for (unsigned i = bank; i < kVxmColumnExtraBanks; i += hw::config::kVxmLutFunctions)
+      broadcast(column_copies_, i);
+#endif
   }
   const LaneLuts &lane_luts(unsigned lane) const { return luts_.at(lane); }
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+  struct ColumnBanks {
+    const VxmTile &tile;
+    unsigned lane, column;
+    const LutBank &operator[](unsigned function) const {
+#if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
+      const auto port = vxm_column_lut_port(column, function);
+      if (port >= hw::config::kVxmLutFunctions)
+        return tile.column_copies_.at(lane).at(port - hw::config::kVxmLutFunctions);
+#endif
+      return tile.lane_luts(lane).at(function);
+    }
+  };
+  ColumnBanks column_luts(unsigned lane, unsigned column) const {
+    return {*this, lane, column};
+  }
+#endif
   const Output &output() const { return out_; }
   std::array<bool, 32> required_streams() const {
     std::array<bool, 32> required{};
@@ -442,6 +475,9 @@ private:
   Configuration configuration_{};
   bool configured_ = false, fault_ = false;
   std::array<LaneLuts, kLanes> luts_{};
+#if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
+  std::vector<std::array<LutBank, kVxmColumnExtraBanks>> column_copies_{kLanes};
+#endif
   std::vector<VxmAlu> alu_;
   std::array<std::array<VxmInput, kLanes>, 8> lhs_, rhs_;
   std::array<bool, 16> pending_{};
