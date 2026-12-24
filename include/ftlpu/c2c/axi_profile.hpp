@@ -12,6 +12,8 @@ struct AxiProfile {
     static constexpr bool distributed = pins::version == 1;
     static constexpr std::size_t beat = 32, burst = 32, chains = 4;
     static constexpr std::size_t data_ports = 8, peer_ports = 2;
+    // Compatibility profiles may have more than eight D streams per side.
+    static constexpr std::size_t instruction_base = hw::kHemispheres * hw::kC2cStreamsPerDirection;
     static constexpr std::size_t data_sr(std::size_t port) {
         if (port >= data_ports) throw std::out_of_range("D port");
         return pins::data_sr[port];

@@ -1,5 +1,8 @@
 # Documentation layout
 
+- [SOFTWARE 接口交接：兼容头、原生 MXM 发射与联合编译边界](SOFTWARE_INTEROP_HANDOFF.zh-CN.md)
+
+- [Experimental NVX2 column programs](vxm_columns.zh-CN.md) covers opt-in builds, the ISA, SR timing and hardware limits.
 - [新 AXI/DMA 模型：手写 CModel 程序与现有测试入门](axi_dma_quickstart.zh-CN.md)
 - [Distributed AXI: default LPU32 configuration, timing and test evidence](distributed_axi.zh-CN.md).
 

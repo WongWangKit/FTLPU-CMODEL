@@ -91,7 +91,6 @@ public:
   };
   struct Output {
     std::vector<std::optional<ComputeInstruction>> compute;
-    std::array<bool, 5> launched{}; // Compute, Load, Parameter, Dequant, Backend
     std::size_t computing_cells{}; // Supercells accepting a dot product on this edge.
     std::vector<std::optional<LoadInstruction>> load;
     std::vector<std::optional<ParamLoadInstruction>> parameter;
@@ -102,6 +101,8 @@ public:
     std::vector<Accumulator::Output> result;
     // Ordering: compute, weight load, parameter load, dequant, backend.
     std::array<bool, 5> enqueue_ready{}, launch_ready{};
+    // Passive post-edge trace, in the same order. Never used for flow control.
+    std::array<bool, 5> launched{};
     bool fault = false;
   };
   explicit MxmCore(Config c = {})

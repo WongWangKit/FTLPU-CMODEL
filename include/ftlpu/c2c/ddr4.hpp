@@ -24,7 +24,7 @@ struct Ddr4Config {
     std::size_t read_latency_cycles{pins::ddr_read_latency_cycles};
     std::size_t write_latency_cycles{pins::ddr_write_latency_cycles};
     std::size_t request_queue_depth{pins::ddr_request_queue_depth};
-    std::size_t transfer_channels{AxiProfile::distributed ? 44u : 16u};
+    std::size_t transfer_channels{AxiProfile::distributed ? 44u : AxiProfile::instruction_base};
     std::uint64_t lpu_clock_hz{pins::lpu_clock_mhz * 1000000ULL};
     std::uint64_t peak_bandwidth_bytes_per_second{pins::ddr_peak_bandwidth_mbytes_per_second * 1000000ULL};
     std::size_t read_latency_jitter_cycles{pins::ddr_read_latency_jitter_cycles};
@@ -36,7 +36,11 @@ struct Ddr4Config {
     // Service policy only: never changes address, ID allocation or due time.
     bool oldest_ready{pins::oldest_ready};
     unsigned turn_cycles{pins::turn_cycles};
-    std::size_t ports{20};
+    std::size_t ports{AxiProfile::instruction_base + AxiProfile::chains};
+    unsigned command_age_limit{pins::command_age_limit};
+    unsigned refresh_interval{pins::refresh_interval};
+    unsigned refresh_cycles{pins::refresh_cycles};
+    bool ideal{false}; // No DRAM wait; AXI beats, IDs, credits and response edges remain.
 
     void validate() const
     {
@@ -52,6 +56,10 @@ struct Ddr4Config {
         }
         if (!transfer_channels || !ports || ports>64 || transfer_channels>128)
             throw std::invalid_argument("invalid memory service width");
+        if (!command_age_limit || refresh_interval < 2 || refresh_cycles >= refresh_interval ||
+            (refresh_cycles && *std::max_element(row_penalty.begin(), row_penalty.end())
+                >= refresh_interval - refresh_cycles))
+            throw std::invalid_argument("invalid bank arbitration or refresh timing");
         if ((AxiProfile::distributed && lpu_clock_hz!=500000000) || lpu_clock_hz == 0
             || peak_bandwidth_bytes_per_second == 0) {
             throw std::invalid_argument(
@@ -99,6 +107,7 @@ public:
     };
     const auto& grants() const noexcept { return grants_; }
     const auto& histogram() const noexcept { return histogram_; }
+    const auto& refresh_counts() const noexcept { return refresh_counts_; }
     static constexpr unsigned channel(std::uint64_t a) { return (a>>8)&1; }
     std::size_t available() const {
         return config_.request_queue_depth - (active_.size()+requests_.size()+responses_.size());
@@ -109,6 +118,8 @@ public:
          <<" read_order="<<(config_.oldest_ready?"oldest-ready":"id-rr")
          <<" transfers="<<config_.transfer_channels<<" turn="<<config_.turn_cycles
          <<" ports="<<config_.ports<<" depth="<<config_.request_queue_depth<<" locality="<<config_.locality
+         <<" ideal="<<config_.ideal<<" age="<<config_.command_age_limit
+         <<" refresh="<<config_.refresh_interval<<"/"<<config_.refresh_cycles
          <<" seed="<<config_.latency_random_seed<<" read="<<config_.read_latency_cycles
          <<" write="<<config_.write_latency_cycles<<" I_O="<<pins::i_outstanding
          <<" D_O="<<pins::d_read_outstanding<<" RX="<<hw::config::kDmaFifoDepthVectors
@@ -147,6 +158,8 @@ public:
 private:
     void clear_schedule() {
         open_.clear(); rr_={}; histogram_.clear(); grants_.clear(); responses_.clear();
+        refresh_counts_={};
+        legacy_bytes_=legacy_remainder_=legacy_next_=0;
         read_bytes_transferred_ = 0;
         write_bytes_transferred_ = 0;
     }
@@ -282,21 +295,44 @@ public:
             return priority(a)<priority(b);
         });
         for (auto& r:requests_) {
-            classify(r);
+            if (config_.ideal) {
+                r.due=cycle_;
+            } else if (bank_timing() && r.axi) {
+                // The DMA already reserves all beats of an AR/AW. Only the
+                // leading beat of each 256 B stripe competes for a command.
+                r.scheduled=false;
+                r.arrival=cycle_;
+            } else {
+                classify(r);
+            }
             active_.push_back({std::move(r),0});
         }
         requests_.clear();
         std::array<std::size_t,2> capacity{budget(0),budget(1)};
         std::size_t left=config_.transfer_channels;
+        if (config_.ideal) {
+            left=active_.size();
+            capacity.fill(left);
+        } else if constexpr (!AxiProfile::distributed) {
+            // Legacy profiles share a byte budget. In particular, a MAX
+            // vector can span several cycles and is not a 32-byte AXI beat.
+            legacy_remainder_+=config_.peak_bandwidth_bytes_per_second;
+            legacy_bytes_=legacy_remainder_/config_.lpu_clock_hz;
+            legacy_remainder_%=config_.lpu_clock_hz;
+            capacity.fill(legacy_bytes_ ? left : 0);
+        } else if (bank_timing()) {
+            schedule_commands(capacity);
+        }
         // A virtual generator with no lane constraint is distinct from wired ports.
         std::array<std::vector<ActiveRequest*>,128> eligible;
         for (auto& a:active_) {
             auto& r=a.request;
-            if (cycle_<r.due) continue;
+            if (!r.scheduled || cycle_<r.due) continue;
             if (r.transport_lane) eligible[*r.transport_lane].push_back(&a);
         }
+        const auto first=AxiProfile::distributed ? cycle_ : legacy_next_;
         for (std::size_t k=0;k<config_.ports && left;++k) {
-            auto port=(cycle_+k)%config_.ports;
+            auto port=(first+k)%config_.ports;
             for (int pass=0;pass<2 && left;++pass) {
                 auto lane=2*port+1-((pass+cycle_)&1);
                 if(!(lane%2) && !ready_[port].r) continue;
@@ -327,11 +363,12 @@ public:
                 if (multi) chosen=oldest;
                 if (chosen) {
                     serve(*chosen,capacity); --left;
+                    if constexpr (!AxiProfile::distributed) legacy_next_=(port+1)%config_.ports;
                     rr_[lane]=(chosen->request.burst.id+1)&255;
                 }
             }
         }
-        for(auto& a:active_) if (left && !a.request.transport_lane && cycle_>=a.request.due &&
+        for(auto& a:active_) if (left && a.request.scheduled && !a.request.transport_lane && cycle_>=a.request.due &&
               capacity[channel(a.request.address+a.bytes_transferred)]) {
             serve(a,capacity); --left;
         }
@@ -366,11 +403,16 @@ private:
         RequestId previous{};
         unsigned bank{}, hit{}, distance{};
         bool axi{};
+        bool scheduled{true};
+        std::size_t arrival{};
     };
     struct ActiveRequest { Request request; std::size_t bytes_transferred; };
     std::vector<Grant> grants_;
     std::map<std::tuple<bool,unsigned,unsigned,unsigned,std::size_t>,std::uint64_t> histogram_;
-    struct BankState {std::uint64_t row; std::size_t ready; bool write;};
+    struct BankState {std::uint64_t row; std::size_t ready; bool write; std::size_t last_command{};};
+    std::array<std::size_t,2> refresh_counts_{};
+    std::uint64_t legacy_bytes_{}, legacy_remainder_{};
+    std::size_t legacy_next_{};
     std::unordered_map<std::uint64_t,BankState> open_;
     std::unordered_map<RequestId,bool> live_;
     std::array<RequestId,64> last_write_{};
@@ -414,10 +456,108 @@ private:
         requests_.push_back(std::move(r)); live_[id]=true;
         return id;
     }
+    bool bank_timing() const noexcept {
+        return AxiProfile::distributed && config_.locality && !config_.ideal;
+    }
+    std::size_t registered_delay(const Request& r) const {
+        const bool write=r.operation==Operation::Write;
+        const auto port=r.transport_lane.value_or(0)/2;
+        const auto jitter=write?config_.write_latency_jitter_cycles:config_.read_latency_jitter_cycles;
+        const auto delay=(write?config_.write_latency_cycles:config_.read_latency_cycles)
+            + (((write?0:(r.burst.base>>5)&255)+r.burst.id+port)%(jitter+1));
+        // R/B are consumed by the DMA on the following edge.
+        return r.axi && delay ? delay-1 : delay;
+    }
+    static std::uint64_t page_of(std::uint64_t address) {
+        return (((address>>9)<<8)|(address&255))/pins::row_bytes;
+    }
+    // Schedule bank commands separately from the data-return selector. A
+    // blocked RID cannot monopolise a bank or force other ports to wait.
+    void schedule_commands(std::array<std::size_t,2>& capacity) {
+        const auto edge=cycle_+1;
+        const auto interval=config_.refresh_interval;
+        std::array<unsigned,2> until_refresh{};
+        std::array<bool,2> refreshing{};
+        for (unsigned ch=0; ch<2; ++ch) {
+            const auto start=ch ? interval/2 : interval;
+            const unsigned phase=(edge+interval-start)%interval;
+            until_refresh[ch]=interval-phase;
+            refreshing[ch]=edge>=start && phase<config_.refresh_cycles;
+            if (!refreshing[ch]) continue;
+            capacity[ch]=0;
+            if (!phase) {
+                ++refresh_counts_[ch];
+                for (unsigned b=0;b<pins::ddr_banks;++b) open_.erase(2*b+ch);
+            }
+        }
+        struct Choice { Request* request{}; std::size_t score{}, rank{}; };
+        std::array<Choice,2*pins::ddr_banks> winners{};
+        for (auto& a:active_) {
+            auto& r=a.request;
+            if (r.scheduled || (r.burst.index && (r.address&255))) continue;
+            if (r.previous && live_.contains(r.previous)) {
+                // A burst exposes its next stripe only after the preceding beat.
+                r.arrival=edge;
+                continue;
+            }
+            const auto ch=channel(r.address);
+            if (refreshing[ch]) continue;
+            const auto page=page_of(r.address);
+            r.bank=page%pins::ddr_banks;
+            const auto key=2*r.bank+ch;
+            const auto bank=open_.find(key);
+            if (bank!=open_.end()) {
+                const auto& b=bank->second;
+                if (edge<b.ready || (b.write!=(r.operation==Operation::Write)
+                    && edge-b.last_command<config_.turn_cycles)) continue;
+            }
+            r.hit=bank==open_.end()?1:(bank->second.row==page/pins::ddr_banks?0:2);
+            const auto age=cycle_-r.arrival;
+            const std::size_t limit=config_.command_age_limit;
+            const auto score=age+(age>=limit ? 2*limit : (r.hit==0 ? limit : 0));
+            const auto port=r.transport_lane.value_or(0)/2;
+            const auto rank=2*((port+config_.ports-cycle_%config_.ports)%config_.ports)
+                +(r.operation==Operation::Write);
+            auto& w=winners[key];
+            if (!w.request || score>w.score || (score==w.score && rank<w.rank))
+                w={&r,score,rank};
+        }
+        for (unsigned key=0; key<winners.size(); ++key) {
+            if (!winners[key].request) continue;
+            auto& r=*winners[key].request;
+            const auto ch=key%2;
+            const auto cost=config_.row_penalty[r.hit];
+            if (config_.refresh_cycles && cost>=until_refresh[ch]) continue;
+            const bool write=r.operation==Operation::Write;
+            open_[key]={page_of(r.address)/pins::ddr_banks,edge+cost,write,edge};
+            const auto port=r.transport_lane.value_or(0)/2;
+            const auto side=port<16 ? port/8 : (port-16)/2;
+            r.distance=ch!=side ? 2 : (port<16 && port%8>=4 ? 1 : 0);
+            const auto delay=registered_delay(r);
+            r.due=cycle_+cost+config_.route_penalty[r.distance]+(write || r.burst.index ? 0 : delay);
+            r.scheduled=true;
+            ++histogram_[{write,r.burst.access,r.hit,r.distance,r.due-cycle_+(write?delay:0)}];
+        }
+        // All beats are queued together in burst order, including those
+        // crossing a stripe. Followers share the command, not its bandwidth.
+        Request* head=nullptr;
+        for (auto& a:active_) {
+            auto& r=a.request;
+            if (!r.axi) continue;
+            if (!r.burst.index || !(r.address&255)) head=&r;
+            if (!r.scheduled && head && head->scheduled && r.issue==head->issue &&
+                r.transport_lane==head->transport_lane && r.burst.id==head->burst.id) {
+                r.scheduled=true;
+                r.bank=head->bank; r.hit=head->hit; r.distance=head->distance;
+                r.due=head->due;
+            }
+            if (r.operation==Operation::Write && r.burst.last && r.scheduled)
+                r.b_delay=registered_delay(r);
+        }
+    }
     void classify(Request& r) {
         auto ch=channel(r.address);
-        const auto linear=((r.address>>9)<<8)|(r.address&255);
-        const auto page=linear/pins::row_bytes;
+        const auto page=page_of(r.address);
         r.bank=page%pins::ddr_banks;
         auto key=2*r.bank+ch;
         auto row=page/pins::ddr_banks;
@@ -430,12 +570,7 @@ private:
         auto extra=config_.locality ? config_.row_penalty[r.hit]+config_.route_penalty[r.distance]:0;
         const bool continuation=r.burst.index && channel(r.address-32)==ch;
         if(continuation) extra=0;
-        const auto jitter=write?config_.write_latency_jitter_cycles:config_.read_latency_jitter_cycles;
-        const auto delay=(write?config_.write_latency_cycles:config_.read_latency_cycles)
-            + (((write?0:(r.burst.base>>5)&255)+r.burst.id+port)%(jitter+1));
-        // The next DMA tick consumes registered R/B. Apply the fixture's
-        // minus-one at both boundaries, never to the host vector API.
-        const auto registered = r.axi && delay ? delay-1 : delay;
+        const auto registered=registered_delay(r);
         r.b_delay=write && r.axi && r.burst.last ? registered : 0;
         r.due=cycle_+extra+(write && r.axi ? 0 : registered);
         if(!continuation) {
@@ -457,10 +592,18 @@ private:
         auto addr=r.address+a.bytes_transferred;
         auto ch=channel(addr);
         --cap[ch];
+        auto bytes=std::min(config_.beat_bytes,hw::kPhysicalVectorBytes-a.bytes_transferred);
+        if constexpr (!AxiProfile::distributed) {
+            if (!config_.ideal) {
+                bytes=std::min<std::uint64_t>(bytes,legacy_bytes_);
+                legacy_bytes_-=bytes;
+                if (!legacy_bytes_) cap.fill(0);
+            }
+        }
         grants_.push_back({r.id,addr,r.issue,r.due,cycle_,r.transport_lane.value_or(0)/2,ch,
             r.bank,r.hit,r.distance,r.burst.id,r.burst.access,r.operation==Operation::Write,
-            a.bytes_transferred+config_.beat_bytes>=hw::kPhysicalVectorBytes, r.burst.last});
-        transfer_active_beat(a,std::min(config_.beat_bytes,hw::kPhysicalVectorBytes-a.bytes_transferred));
+            a.bytes_transferred+bytes>=hw::kPhysicalVectorBytes, r.burst.last});
+        transfer_active_beat(a,bytes);
     }
 
     void write_payload(std::uint64_t address, const C2cVector& vector)

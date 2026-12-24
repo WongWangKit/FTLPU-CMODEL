@@ -1,6 +1,6 @@
 # LPU32 分布式 AXI：执行契约、排程与合并核查
 
-2026-12-16，本地 `86d7994f327a32cec39db1f3ca3d4fb63f4a44a4` 的工作区差异。目标是按实际事务、SR 传播和 MEM 提交估算排程，**不是板卡带宽报告，也不是 RTL 逐拍等价证明**。物理时钟统一为 500 MHz；下文 1 拍为 2 ns，周期从 0 起计。事件区间为左闭右开。
+2026-12-24，main `d188800` 集成 `c9847a4` 的分布式搬运，并对照 VMODEL 本地 `sim/miu/ddr4_dual_channel.sv`（SHA-256 前缀 `fc30530b9f5d`）补充 DDR 调度。目标是按实际事务、SR 传播和 MEM 提交估算排程，**不是板卡带宽报告，也不是 RTL 逐拍等价证明**。物理时钟统一为 500 MHz；下文 1 拍为 2 ns，周期从 0 起计。事件区间为左闭右开。
 
 ## 1. 入口和单一配置源
 
@@ -39,8 +39,9 @@ flowchart LR
 |字段|取值方式|
 |---|---|
 |通道、Bank、行|通道取地址 bit 8。去掉该位的字节地址除以 row_bytes=8192，商 mod 16 选 Bank，再除以 16 选行。每 (通道,Bank) 维护开行与方向；复位或重配置关闭。|
-|端口与位置|物理端口 0…15 为两侧 D，16…19 为 I。站点 0…6，负载清单按 slice 映射；同侧站点 <4 为近，其余同侧为远，不同侧为跨侧。普通旧描述符未附站点时为 0。|
-|条件时延|每个连续同通道段仅一次，命中/首次/换行额外 0/4/10 拍，近/远/跨侧 0/1/3 拍；同 Bank 命令换方向间距 2 拍。**这些是模型初值**。按命令入队轮转顺序更新开行，不按数据最终返回顺序，也没有模拟 DRAM 刷新。|
+|端口与位置|物理端口 0…15 为两侧 D，16…19 为 I。每侧 D0…3 近、D4…7 远；I 按每侧两口计，同侧近。不同侧统一跨侧。兼容机型的 I 基址按两侧实际 D 流数顺延。|
+|条件时延|以连续同通道片段（不跨 256 B 边界）为命令，命中/首次/换行额外 0/4/10 拍，近/远/跨侧 0/1/3 拍；同 Bank 命令换方向间距至少 2 拍。首段读付基准延迟，后续段等前段传完再竞争，不重复收取首段延迟。|
+|命令和刷新|每 Bank 每拍最多一条命令，同年龄命中优先；未满 64 拍先开行命中，满 64 拍后优先处理最老请求。通道 0/1 在寄存响应边沿 3900/1950 首次刷新，此后每 3900 拍关行并停止服务 175 拍。不能跨刷新开新行；已调度段可在刷新后继续。查看 `refresh_counts()`。|
 |夹具项|读名义 35 + ((addr[12:5]+RID+port) mod 16)，B 名义 25 + ((BID+port) mod 11)。服务日历减一，下一 DMA tick 可见寄存响应。端口起点轮转、读写优先级交替、旧夹具按可服务 ID 轮转。新策略见下文；每物理口每方向每拍最多一次。|
 |统计口径|histogram() 的键为写标记、连续/跨步/元数据、行类型、距离、名义段延迟；按同类段计数归一化，实际等待另看 grants 的 issue/due/service。固定 trace 决定分布，seed 为兼容字段，不重新随机抽样。V03 的 0/32/256/262144 B 四次独立访问产生首次近、命中近、首次跨侧、冲突近各 1 次，条件频率各 1/4，不外推到 FFN。|
 
@@ -65,7 +66,9 @@ SOFTWARE `05ff535a528d020979907e6a05d8971596dde61d` 本地树；未改其源码�
 |同目录 weight_prefetch_plan.cpp：assign_disjoint_residency_pages、plan_weight_prefetches、schedule_weight_prefetches|依据页租期、分批、通道着色、消费口距离和截止拍选口；不要重写在用页。|
 |同目录 c2c_weight_pager.cpp：allocate_c2c_lanes、resolve_fabric_streams、lower_c2c_weight_page_to_icu|共享 AX-03 的绑定清单，区分同步写通知和真实末 tile。显式生成兼容中转所需的 MEM 资源。|
 
-## 4. 本地实测与限制
+## 4. 历史实测与限制（2026-12-16，无刷新）
+
+以下 §4 数字保留用于历史比较，不作为新控制器的验收值。当前设置请看 §2、§5。
 
 主测试 [distributed_axi_test.cpp](../tests/subsystem/c2c/distributed_axi_test.cpp)；分批读写另见 [DMA 整机测试](../tests/subsystem/c2c/dma_ddr4_test.cpp)，镜像见 [程序装载测试](../tests/subsystem/system/program_loader_test.cpp)，驻留见 [预取测试](../tests/kernel/prefill_weight_streams_test.cpp)。以下用例独立计时，不能相加。
 
@@ -96,16 +99,19 @@ SOFTWARE `05ff535a528d020979907e6a05d8971596dde61d` 本地树；未改其源码�
 
 ## 5. 去重与防回退
 
-基线为本地第一父链，不将本地跟踪引用当成远端最新 main。本轮不做分支合并。按 [merge.md](../merge.md) 和两份仓内 merge skill 检查。
+本次的共同基点为 `c5ba286`。在 `d188800` 上按职责选取 AXI 增量，不以旧分支整文件替换新版执行器。按 [merge.md](../merge.md) 检查。
 
 |时间线|可核查的行为|
 |---|---|
 |93feea4 → 4c5fd40|原生集成后加入团队审查工具。使用本地 Git 作者标识 fzd；没有根据昵称断定账户关系。|
 |7145bad → 42fac5e（另一父 274d4c4）→ e262278|前一父引入宽几何、output_each 等，合并另一父的 ICU/直装能力。e262278 保留渐进下溢、公开 BF16 直装时序。|
-|933a6a1 → 86d7994 → 当前|933a6a1 正文明确列出未带入逐次输出、发射统计和跨代回收。86d7994 恢复；本轮没有改 MEM/MXM/VXM/SXM 执行器。参见[基线核查](AXI基线核查-933a6a1.md)。对历史遗漏的团队批准情况未证实，不将它写成“从未回退”。|
-|当前工作区|保留 NVX1 flags bit 2、MxmCore 发射统计、BF16 双流校验、MEM 仅回收完整旧代和 FIFO/MEM 两种转置。测试覆盖 unit.rtl.native、subsystem.mxm.native、subsystem.vxm.native、unit.mem.read_mode、unit.core.wide_transport_codec。未重新引入旧 Direct16 执行器。|
+|c5ba286 → d188800|保留 NVX2 列程序、FP32 成对 SR、末行反馈、双 MXM 返回、原生发射统计和可选计算 HOLD。FFN 的沿前采样只用于显式开启的 NVX1，不改变 NVX2 发布时序。|
+|整程序切换|沿用 main 的 MEM 提交表回收点。整程序排空后重置两侧窗口的代号、相位与序号，保留未读回执、SRAM、DDR 和系统时钟。只重载计算 iMEM 不能抢占旧 owner。|
+|独立搬运|先启用 transport overlap 再提交的 D Load 使用独立 MEM 队列。支持公共屏障的配置可在计算停拍时装页；软件在验证末 tile 后通知屏障。默认 RTL-LPU32 没有声明公共屏障，不能仅凭打开 NVX2 便假定 HOLD 可用。|
 
-- 逐项查了 include 来源、.obj.d、CMake 入口和 CTest 日志。Ddr4Model、C2cDmaEngine、ProgramLoader 各只有一个定义；旧字节令牌和单活动目标不再是平行服务实现。两个芯片持有两个系统是实例数，不是两份实现。D/I 使用相同事务引擎，P 只过链路。MEM 和 SXM 的旧转引头不当成第二套运算核。
+Bank 命令调度和数据返回顺序独立。默认保留多 beat 的 oldest-ready；设置 `oldest_ready=false` 才选 ID 轮转（不等同于 SV 物理槽号轮转）。`ideal=true` 去掉控制器等待和共享预算，但保留端口、反压、前后依赖与响应边沿，不自动把工作负载变为驻留。未附 burst 的主机向量请求不经过物理命令选择器；验证硬件时序应使用 I/D 入口。兼容 profile 保留共享字节预算，允许宽向量跨拍传输。没有把新的 LPU32 接线强加给 MAX。
+
+- Ddr4Model、C2cDmaEngine、ProgramLoader 各只有一个定义。两个芯片持有两个系统是实例数，不是两份实现。D/I 使用相同事务引擎，P 只过链路。
 - 933a6a1 保留两个测试名却共用 projection 源码。现在 kernel.w8a16_projection 保留原校验；kernel.prefill_weight_streams 使用独立的实际权重测试。保留旧同步协议、两种 SXM 和 ISA 兼容路径。未因文件同名删除模块。
 - [架构](architecture.zh-CN.md)、[硬件配置](hardware_configuration.zh-CN.md) 引用本表；[三档表格](hardware_profiles.zh-CN.md) 仅留历史值。中英文 C2C 页保留通知年龄和同步写细节，接线/带宽/发布语义收敛至本页。保留[同步](common_barrier_protocol.zh-CN.md)及[测试入口](testing.zh-CN.md)，旧 prefill_weight_streams.zh-CN.md 在基线已不存在。
 - **边界**：写数据为整向量、AW 之前仅一拍缓冲，无完整 AXI pin 级锁存、窄 WSTRB、错误注入和事务隔离协议。D 描述符按带宽计费，不模拟真实描述符环访存；动态窗口只接了显式 Load 计划，不代表任意原始包都受双方向窗口验证。专家装载仍等待共享端点排空。没有新增远程 QCTL 分站原子协议、完整页管理器或多芯片计算。本次整层算子与 I/D/P 容量并发是独立负载，尚无同排程全图 RTL 误差界限。不要据此签核全架构或发布 main。

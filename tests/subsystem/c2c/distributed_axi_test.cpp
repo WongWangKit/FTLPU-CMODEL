@@ -98,6 +98,64 @@ void read_order() {
     check(single.ids==other.ids && single.cycles==other.cycles,"single-beat arbitration changed");
     std::cout<<"R order: cycles "<<rr.cycles<<" -> "<<age.cycles<<" HOL "<<rr.hol<<" -> "<<age.hol<<'\n';
 }
+void bank_commands() {
+    Ddr4Config cfg;
+    check(cfg.refresh_interval==3900 && cfg.refresh_cycles==175 && cfg.command_age_limit==64,
+          "DDR704 defaults");
+    cfg.read_latency_cycles=1;
+    cfg.read_latency_jitter_cycles=0;
+    auto read=[](Ddr4Model& d, unsigned port, unsigned addr, unsigned id) {
+        return d.request_read(addr,2*port,Ddr4Model::Burst{id,0,0,0,addr});
+    };
+    Ddr4Model d(cfg);
+    read(d,0,0,0);
+    d.tick();
+    const auto miss=read(d,0,1u<<18,1);
+    unsigned hit=0, conflict=0;
+    for (unsigned t=1;t<90;++t) {
+        if (t<68) read(d,1,32,t);
+        d.tick();
+        for (const auto& g:d.grants()) {
+            if (g.hit==0) ++hit;
+            if (g.request==miss) {
+                check(g.hit==2 && g.service==1+64+10,"aged row miss starved or issued too early");
+                ++conflict;
+            }
+        }
+    }
+    check(hit && conflict==1,"no row-hit competition");
+    // Edge numbers here are the registered R consumer edges (cycle + 1).
+    Ddr4Model phy(cfg);
+    while (phy.cycle()<1949) phy.tick();
+    auto stalled=read(phy,8,256,0);
+    auto independent=read(phy,0,0,0);
+    while (phy.cycle()<2125) phy.tick();
+    check(phy.read_completion_ready(independent) && !phy.read_completion_ready(stalled),
+          "refresh blocked the wrong channel");
+    while (phy.cycle()<2129) phy.tick();
+    check(phy.read_completion_ready(stalled) && phy.grants().at(0).hit==1,
+          "refresh did not close rows or wake at the expected edge");
+    while (phy.cycle()<3900) phy.tick();
+    check(phy.refresh_counts()==std::array<std::size_t,2>{1,1},"staggered refresh");
+    // 224 -> 256 crosses bit 8: one command in each channel, not two ARs.
+    cfg.ideal=true;
+    Ddr4Model ideal(cfg);
+    ideal.initialize_vector(224,pattern(9));
+    ideal.initialize_vector(256,pattern(10));
+    auto a=ideal.request_read(224,0,Ddr4Model::Burst{2,0,0,0,224,false});
+    auto b=ideal.request_read(256,0,Ddr4Model::Burst{2,1,0,0,224,true});
+    ideal.ready(0).r=false;
+    ideal.tick();
+    check(!ideal.read_completion_ready(a),"ideal ignored R backpressure");
+    ideal.ready(0).r=true;
+    ideal.tick();
+    check(ideal.pop_read_completion(a).vector.payload==pattern(9).payload &&
+          !ideal.read_completion_ready(b),"ideal collapsed two beats");
+    ideal.tick();
+    check(ideal.pop_read_completion(b).vector.payload==pattern(10).payload && ideal.drained(),
+          "ideal lost second stripe");
+    std::cout<<"DDR bank: aged conflict=75 refresh edges=1950/3900 ideal backpressure PASS\n";
+}
 void nominal_timing() {
     Ddr4Config cfg;
     cfg.locality=false;
@@ -446,6 +504,53 @@ void images(bool overlap) {
     std::cout<<"I A_end="<<end<<" B_AR="<<*loader.statistics().first_ddr_request
              <<" B_commit="<<*loader.statistics().all_images_committed<<'\n';
 }
+void page_in_with_compute_stopped() {
+    auto system=std::make_unique<C2cDmaSystem>();
+    auto& chip=system->chip();
+    auto& icu=chip.icu();
+    constexpr auto side=Hemisphere::East;
+    icu.set_transport_overlap_enabled(true);
+    icu.configure_common_barriers(40,{{0,1}},{{1,{90}}});
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    // Both programs are installed, but neither can issue before the page is visible.
+    MxmProgram mxm;
+    mxm.unit=0;
+    mxm.weight_q_stream=24;
+    mxm.parameter_streams={28,29,16,17,18};
+    mxm.result_stream=44;
+    mxm.runs={{MxmStream::Parameter,10,1,1,rtl::ParamLoadInstruction{}.encode()}};
+    icu.install_mxm_program(mxm);
+    icu.launch_mxm_program(0);
+    VxmCommand c;
+    c.resident.count=c.resident.interval=1;
+    c.resident.output_each=true;
+    c.columns.emplace().columns[2]={true,rtl::VxmOperation::Subtract,
+        {VxmColumnSource::Stream,4,rtl::Format::Bf16},
+        {VxmColumnSource::Stream,6,rtl::Format::Bf16},rtl::Format::Bf16,true,37,0};
+    auto [program,count]=decode_vxm_program_image(encode_vxm_program_image({{{50,c,false}}}));
+    icu.install_vxm_program(program,count);
+    icu.launch_vxm_program();
+    chip.set_compute_hold_enabled(true);
+#endif
+    system->ddr4().initialize_vector(0,pattern(17));
+    system->submit_load(side,{40,0,90,6,7,1,0,256,1},0,30);
+    while (chip.loads(side).receipts().empty() && system->cycle()<256) {
+        system->tick();
+        check(icu.logical_cycle()==0,"page barrier advanced compute before commit");
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+        check(chip.compute_frozen() && chip.vxm_unit().cycle()==0,"HOLD advanced VXM");
+#endif
+    }
+    check(chip.loads(side).receipts().size()==1 && chip.loads(side).receipts().front().committed==4,
+          "D6 could not fill a page during HOLD");
+    for (unsigned k=0;k<4;++k) for (unsigned l=0;l<8;++l)
+        check(chip.read_mem_sram_lane_byte(side,7,1,k,30,l)==pattern(17).payload[k][l],
+              "page-in payload before resume");
+    icu.notify_common_mem_commit(40,90);
+    system->tick();
+    check(icu.logical_cycle()==1 && !chip.compute_frozen(),"no resume after page-in");
+    std::cout<<"D6 -> W18 HOLD page commit and resume: "<<system->cycle()<<" physical cycles\n";
+}
 void native(const char* path) {
     auto machine=std::make_unique<C2cDmaSystem>();
     auto& s=*machine;
@@ -466,6 +571,8 @@ void native(const char* path) {
         for(unsigned i=0;i<n;++i) s.ddr4().initialize_vector(base+i*32,pattern((8*h+p)*n+i));
         s.submit_load(Hemisphere(h),{1,0,p+1,p,20+p,1,90,2000,n},base,0);
     }
+    rejects([&]{s.clear_completed_program();});
+    check(!chip.common_transport_resources_drained(),"pending D window hidden at drain");
     std::ofstream log,sr,grants;
     if(path) {
         log.open(path);
@@ -515,9 +622,24 @@ void native(const char* path) {
         for(unsigned i=0;i<n;++i) for(unsigned k=0;k<4;++k) for(unsigned l=0;l<8;++l)
             check(chip.read_mem_sram_lane_byte(Hemisphere(h),20+p,1,k,i,l)==pattern((8*h+p)*n+i).payload[k][l],"native load data");
     }
+    for (unsigned i=0;i<256 && !s.can_load_program();++i) s.tick();
+    const auto before=s.cycle();
+    chip.loads(side).set_phase(3);
+    s.clear_completed_program();
+    check(s.cycle()==before && chip.loads(side).receipts().size()==8 &&
+          chip.read_mem_sram_lane_byte(side,0,0,8191,0)==123,"switch lost time, receipt or SRAM");
+    // Reuse the exact same generation, sequence and bank after a full switch.
+    s.submit_load(side,{1,0,1,0,20,1,before,before+400,1},32,0);
+    for (unsigned i=0;i<400 && chip.loads(side).receipts().size()==8;++i) s.tick();
+    check(chip.loads(side).receipts().size()==9 && chip.loads(side).receipts().back().committed==4 &&
+          chip.read_mem_sram_lane_byte(side,20,1,0,0,0)==pattern(1).payload[0][0],
+          "reused launch inherited phase, commits or data");
 }
 }
 int main(int argc,char** argv) try {
-    service();read_order();nominal_timing();data();stalls();store(false);store(true);rates();peer();images(false);images(true);native(argc>1?argv[1]:nullptr);
+    service();read_order();bank_commands();nominal_timing();data();stalls();store(false);store(true);rates();peer();images(false);images(true);
+    if constexpr (hw::kCommonBarrierCapacity && hw::kCommonTransportOverlapVersion)
+        page_in_with_compute_stopped();
+    native(argc>1?argv[1]:nullptr);
     std::cout<<"distributed AXI PASS\n";
 } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

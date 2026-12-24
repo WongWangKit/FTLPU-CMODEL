@@ -133,7 +133,7 @@ Log 在 Q3 或 Q7 使用 `0x26`，对应 C3、C7、C11、C15。bank 3 的高 28 
 
 ```sh
 cmake -S . -B build-vxm-max -DCMAKE_BUILD_TYPE=Release -DFTLPU_HARDWARE_CONFIG=config/ftlpu-max.json
-cmake --build build-vxm-max --config Release --target native_vxm_system_test vxm_native_datapath_test vxm_input_buffer_test vxm_native_geometry_test mem_port_test
+cmake --build build-vxm-max --config Release --target native_vxm_system_test vxm_native_datapath_test vxm_input_buffer_test vxm_column_program_test mem_port_test
 ctest --test-dir build-vxm-max -C Release -R 'unit.vxm|subsystem.vxm.native|unit.mem.port' --output-on-failure
 ```
 

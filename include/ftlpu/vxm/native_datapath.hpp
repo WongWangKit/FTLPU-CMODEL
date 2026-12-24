@@ -531,6 +531,25 @@ public:
   bool ready() const {
     return !pending_ || (!special_pending_ && remaining_ == 0);
   }
+  // Both issue engines sample operands and LUT data on the issue edge.
+  static Result evaluate(unsigned stage, const Request &r, const LaneLuts &luts) {
+    Result y{0, r.tag, false};
+    if (r.operation < VxmOperation::Special0)
+      y.bits = vxmath::basic(r.operation, r.format, r.lhs, r.rhs);
+    else if (stage % 4 == 1 && r.operation == VxmOperation::Special0)
+      y.bits = VxmArithmetic::exp(r.format, r.lhs, luts[0], y.fault);
+    else if (stage % 4 == 3 && r.operation == VxmOperation::Special0)
+      y.bits = VxmArithmetic::reciprocal_or_rsqrt(false, r.format, r.lhs,
+                                                  luts[1], y.fault);
+    else if (stage % 4 == 3 && r.operation == VxmOperation::Special1)
+      y.bits = VxmArithmetic::reciprocal_or_rsqrt(true, r.format, r.lhs,
+                                                  luts[2], y.fault);
+    else if (stage % 4 == 3 && r.operation == VxmOperation::Log)
+      y.bits = VxmArithmetic::log(r.format, r.lhs, luts[3], y.fault);
+    else
+      throw std::invalid_argument("unsupported special opcode at physical stage");
+    return y;
+  }
   std::optional<Result> tick(std::optional<Request> request,
                              const LaneLuts &luts) {
     if (request && !ready())
@@ -547,25 +566,8 @@ public:
       if (pending_)
         throw std::logic_error("VXM request while ALU not ready");
       const auto &r = *request;
-      Result y{0, r.tag, false};
+      const auto y = evaluate(stage_, r, luts);
       const unsigned latency = vxm_operation_cycles(r.operation);
-      if (unsigned(r.operation) <= 5)
-        y.bits = vxmath::basic(r.operation, r.format, r.lhs, r.rhs);
-      else {
-        if (stage_ % 4 == 1 && r.operation == VxmOperation::Special0)
-          y.bits = VxmArithmetic::exp(r.format, r.lhs, luts[0], y.fault);
-        else if (stage_ % 4 == 3 && r.operation == VxmOperation::Special0)
-          y.bits = VxmArithmetic::reciprocal_or_rsqrt(false, r.format, r.lhs,
-                                                      luts[1], y.fault);
-        else if (stage_ % 4 == 3 && r.operation == VxmOperation::Special1)
-          y.bits = VxmArithmetic::reciprocal_or_rsqrt(true, r.format, r.lhs,
-                                                      luts[2], y.fault);
-        else if (stage_ % 4 == 3 && r.operation == VxmOperation::Log)
-          y.bits = VxmArithmetic::log(r.format, r.lhs, luts[3], y.fault);
-        else
-          throw std::invalid_argument(
-              "unsupported special opcode at physical stage");
-      }
       if (latency == 1) {
         if (result)
           throw std::logic_error("VXM completing output collision");

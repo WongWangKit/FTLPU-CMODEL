@@ -96,7 +96,8 @@ public:
         std::size_t fifo_depth = hw::config::kDmaFifoDepthVectors,
         ProgramLoadConfig config = {})
         : dma_(ddr, fifo_depth==hw::config::kDmaFifoDepthVectors && AxiProfile::distributed
-                       ? pins::i_rx_beats : fifo_depth,4,16,true), ddr_(ddr), icu_(icu), config_(config)
+                       ? pins::i_rx_beats : fifo_depth, AxiProfile::chains,
+               AxiProfile::instruction_base, true), ddr_(ddr), icu_(icu), config_(config)
     { config_.validate(); }
 
     void configure(ProgramLoadConfig config)

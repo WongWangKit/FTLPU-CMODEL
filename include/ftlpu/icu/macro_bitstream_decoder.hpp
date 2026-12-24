@@ -51,6 +51,11 @@ struct IcuRawImemWord {
 
 using IcuRawImemWord96 = IcuRawImemWord<96>;
 
+namespace isa {
+// Historical name for the same three-lane MEM IQ entry, not a second codec.
+using EncodedMemIcuWord = IcuRawImemWord96;
+} // namespace isa
+
 // Per-queue frontend counters sampled on each modeled clock edge.
 struct IcuMacroDecoderStatistics {
     std::size_t fetched_words{0};

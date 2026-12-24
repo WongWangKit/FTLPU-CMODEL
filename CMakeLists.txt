@@ -25,6 +25,12 @@ target_include_directories(ftlpu_cmodel PUBLIC
     "${FTLPU_GENERATED_INCLUDE_DIR}"
     include)
 
+option(FTLPU_EXPERIMENTAL_VXM_COLUMNS "Enable experimental NVX2 column programs" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    # VxmCommand and VxmSlice change layout. Consumers need the same ABI.
+    target_compile_definitions(ftlpu_cmodel PUBLIC FTLPU_EXPERIMENTAL_VXM_COLUMNS=1)
+endif()
+
 enable_testing()
 # Whole-chip fixtures are large values; Windows linkers otherwise reserve only
 # 1 MiB of stack (Unix toolchains normally provide substantially more).
@@ -72,15 +78,18 @@ target_link_libraries(native_vxm_system_test PRIVATE ftlpu_cmodel)
 add_test(NAME subsystem.vxm.native COMMAND native_vxm_system_test)
 set_tests_properties(subsystem.vxm.native PROPERTIES LABELS "subsystem;vxm;moe;fast")
 
-add_executable(mxm_raw_template_geometry_test tests/unit/core/mxm_raw_template_geometry_test.cpp)
-target_link_libraries(mxm_raw_template_geometry_test PRIVATE ftlpu_cmodel)
-add_test(NAME unit.core.mxm_raw_template_geometry COMMAND mxm_raw_template_geometry_test)
-set_tests_properties(unit.core.mxm_raw_template_geometry PROPERTIES LABELS "unit;core;mxm;fast")
+# The codec test also checks legacy encoding and the NVX2 rejection path when off.
+add_executable(vxm_column_program_test tests/unit/vxm/column_program_test.cpp)
+target_link_libraries(vxm_column_program_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.vxm.column_program COMMAND vxm_column_program_test)
+set_tests_properties(unit.vxm.column_program PROPERTIES LABELS "unit;vxm;fast")
 
-add_executable(vxm_native_geometry_test tests/unit/vxm/native_geometry_test.cpp)
-target_link_libraries(vxm_native_geometry_test PRIVATE ftlpu_cmodel)
-add_test(NAME unit.vxm.native_geometry COMMAND vxm_native_geometry_test)
-set_tests_properties(unit.vxm.native_geometry PROPERTIES LABELS "unit;vxm;fast")
+if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+    add_executable(vxm_column_datapath_test tests/subsystem/system/vxm_column_datapath_test.cpp)
+    target_link_libraries(vxm_column_datapath_test PRIVATE ftlpu_cmodel)
+    add_test(NAME subsystem.vxm.column_datapath COMMAND vxm_column_datapath_test)
+    set_tests_properties(subsystem.vxm.column_datapath PROPERTIES LABELS "subsystem;vxm;mem;fast")
+endif()
 
 add_executable(vxm_native_datapath_test tests/unit/vxm/native_datapath_test.cpp)
 target_link_libraries(vxm_native_datapath_test PRIVATE ftlpu_cmodel)
@@ -189,6 +198,8 @@ ftlpu_add_test(hardware_profile_test tests/integration/hardware_profile_test.cpp
     integration.hardware_profile integration core fast)
 ftlpu_add_test(instruction_codec_test tests/unit/core/instruction_codec_test.cpp
     unit.core.instruction_codec unit core fast)
+ftlpu_add_test(schedule_compatibility_test tests/unit/core/schedule_compatibility_test.cpp
+    unit.core.schedule_compatibility unit core mxm mem sxm fast)
 # Header-only MEM port/SXM codec coverage also builds when another FU's ISA
 # explicitly rejects the experimental target geometry.
 add_executable(geometry_encoding_test tests/unit/core/geometry_encoding_test.cpp)

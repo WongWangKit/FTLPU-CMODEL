@@ -42,8 +42,8 @@ def main():
         config["sr"]["registers_per_lane"] = value(43)
         config["c2c"]["beat_bytes"] = value(44)
         config["mxm"].update(instances_per_hemisphere=value(16), accum_contexts=value(21))
-        # Lane width follows topology; the planned ALU count (row 25)
-        # remains separate in planning.workbook_rows.
+        # Keep the compiled VXM width from the baseline. The workbook's
+        # planned ALU count (row 25) is preserved in planning.workbook_rows.
         config["throughput"].update(mxms_per_hemisphere=value(16), mxm_weight_buffers=value(20))
         # Place scratch rows within the configured per-bank depth.
         config["memory"]["attention_mask_base_row"] = value(32) - 256

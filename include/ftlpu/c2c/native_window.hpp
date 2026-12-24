@@ -50,6 +50,12 @@ public:
         pending_.push_back({w,cycle});
     }
     void set_phase(std::uint32_t phase) {phase_=phase;}
+    // A full program switch releases launch IDs, not unread receipts or counters.
+    // Compute-only iMEM reloads must not call this.
+    void reset_program() {
+        if (!pending_.empty()) throw std::logic_error("native loads not drained");
+        generation_ = phase_ = watermark_ = 0;
+    }
     bool grant(std::size_t port,std::size_t slice,std::size_t bank,std::size_t time) {
         std::size_t waves=0;
         for(auto& r:pending_) if(r.window.port==port)

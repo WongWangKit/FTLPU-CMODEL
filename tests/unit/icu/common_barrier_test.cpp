@@ -1,6 +1,7 @@
 #include "ftlpu/icu/common_barrier.hpp"
 #include "ftlpu/system/icu.hpp"
 #include "ftlpu/system/tsp_slice_system.hpp"
+#include <bit>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -19,28 +20,36 @@ template <typename Function> void rejects(Function function)
     require(rejected, "invalid common barrier program was accepted");
 }
 
-const std::vector<IcuRawImemWord96> image{
-    {{{0x00000027u, 0x00000000u, 0x00000000u}}},
-    {{{0x02000021u, 0x00000180u, 0x00303200u}}},
-    {{{0x00000400u, 0x00000000u, 0x00000000u}}},
-};
-std::vector<IcuRawImemWord96> make_long_image()
+// Keep the compact descriptors so the two contexts can be admitted
+// together. Only the initial absolute address depends on the SRAM profile.
+std::vector<IcuRawImemWord96> make_read_image(bool repeated)
 {
-    std::vector<IcuRawImemWord96> result(2);
-    result[0].lanes[0] = 0x17; // enabled packed-v1, one descriptor
+    std::vector<IcuRawImemWord96> result(repeated ? 2 : 3);
+    result[0].lanes[0] = repeated ? 0x17 : 0x27;
     unsigned offset = 0;
     const auto put = [&](std::uint32_t value, unsigned width) {
         for (unsigned bit = 0; bit < width; ++bit, ++offset)
             if ((value >> bit) & 1u)
-                result[1].lanes[offset / 32] |= 1u << (offset % 32);
+                result.at(1 + offset / 96).lanes[(offset % 96) / 32] |= 1u << (offset % 32);
     };
+    constexpr auto row_bits = std::bit_width(hw::kSramDepthRows - 1);
+    if (!repeated) {
+        put(1, 3); put(4, 22); put(1, 14); // dictionary: +4 cycles, +1 row
+        put(3, 32); put(100, row_bits);
+        put(1, 1); put(1, 16); // two records
+        put(0, 1); put(0, 1); put(0, 2); put(0, 1); put(1, 6); put(0, 1);
+        put(0, 5); // dictionary entry zero
+        return result;
+    }
     put(0, 3); // no delta dictionary
-    put(20, 32); put(100, 13); // first absolute cycle / SRAM row
+    put(20, 32); put(100, row_bits);
     put(0, 1); // one-record run
     put(0, 1); put(1, 2); put(0, 1); put(2, 6); put(0, 1);
     put(6, 11); put(2, 8); put(1, 10); // seven reads, interval=3, row stride=1
     return result;
 }
+
+const auto image = make_read_image(false);
 
 void controller_events()
 {
@@ -129,7 +138,7 @@ void physical_response_and_context_hold()
 
     using Queue = DistributedIcuQueue<MemInstruction, 96, 32, 4, 2, 4>;
     Queue raw;
-    raw.load_raw_macro(IcuMacroQueueKind::Mem, make_long_image());
+    raw.load_raw_macro(IcuMacroQueueKind::Mem, make_read_image(true));
     while (!raw.raw_macro_ready()) raw.prefetch_raw_macro();
     Queue native;
     native.push_nop(50);
@@ -149,9 +158,10 @@ void physical_response_and_context_hold()
         if (const auto instruction = raw.tick()) issued.emplace_back(logical, instruction->address);
         native.tick();
     }
-    require(issued.size() == 7 && issued[0].first == 20
-        && issued[1].first == 23 && issued.back().first == 38,
-        "single Macro crossing barriers changed logical issue sequence");
+    require(issued.size() == 7, "HOLD changed Macro issue count");
+    for (std::size_t i = 0; i < issued.size(); ++i)
+        require(issued[i].first == 20 + 3 * i && issued[i].second == 100 + i,
+            "single Macro crossing barriers changed logical issue sequence");
 
     Queue overlapping;
     overlapping.load_raw_macro(IcuMacroQueueKind::Mem, image);
@@ -242,6 +252,13 @@ void independent_transport_and_shared_clock()
 
 void unsafe_boundary_is_rejected()
 {
+    {
+        auto incompatible = std::make_unique<TspSliceSystem>();
+        incompatible->icu().configure_common_barriers(1, {{0,1}}, {{1,{1}}});
+        incompatible->icu().set_transport_overlap_enabled(true);
+        incompatible->set_compute_hold_enabled(true);
+        rejects([&] { incompatible->tick(TspSliceSystem::LogSinks{}); });
+    }
     auto system = std::make_unique<TspSliceSystem>();
     system->icu().configure_common_barriers(1, {{0, 1}}, {{1, {1}}});
     system->icu().notify_common_mem_commit(1, 1); // Even ready events require safety.
@@ -353,10 +370,83 @@ void commits_are_independent_of_compute_and_trace()
         && explicitSource.last_cycle_activity().c2c_staged_writes == 1,
         "debug naming changed physical transport provenance or RX activity");
 }
+void held_mem_relays_and_registered_reads()
+{
+    auto mem = std::make_unique<MemArrayModel>(MemStreamPortMap::BetweenBoundaries(),
+        MemArrayModel::MissingStreamPolicy::Error, MemArrayModel::ReadTiming::RegisteredR1);
+    StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
+    mem->set_sram_lane_byte(0, 0, 0, 3, 0, 0xa5);
+    mem->enqueue_instruction(0, 0, MemInstruction::Read(3, StreamId::East(0)).with_delay3());
+    fabric.begin_cycle();
+    mem->evaluate(fabric);
+    fabric.commit_cycle();
+    require(mem->read_responses().size() == 1, "missing R1 response before HOLD");
+    mem->set_sram_lane_byte(0, 0, 0, 3, 0, 0x22);
+
+    const auto held = StreamId::East(2);
+    const auto rx = StreamId::West(3);
+    fabric.initialize_cell(0, 0, 0, held, StreamCell::Valid(51,false,7));
+    auto packet = StreamCell::Valid(12);
+    packet.transport = true;
+    fabric.initialize_cell(1, 0, 0, rx, packet);
+    for (unsigned i = 0; i < 7; ++i) {
+        fabric.begin_cycle();
+        fabric.hold_compute_cells();
+        mem->evaluate_transport_only(fabric);
+        fabric.stage_linear_links();
+        fabric.commit_cycle();
+        require(mem->read_responses().size() == 1 && mem->staged_read_responses().empty()
+                    && mem->executed_instructions().empty(), "HOLD advanced MEM state");
+        require(fabric.cell(0,0,0,held).vector_tag == 7 && !fabric.cell(1,0,0,held).valid,
+            "HOLD moved a compute SR");
+        require(fabric.last_cycle_activity().staged_writes == (i == 0 ? 1 : 0)
+                && fabric.cell(0,0,0,rx).transport == (i == 0), "SR clock domain mismatch");
+    }
+    for (unsigned edge = 1; edge <= 3; ++edge) {
+        fabric.begin_cycle();
+        mem->evaluate(fabric);
+        fabric.stage_linear_links();
+        fabric.commit_cycle();
+        if (edge == 1) {
+            const auto col = mem->ports().output_column(0,StreamDirection::East);
+            require(fabric.cell(col,0,0,StreamId::East(0)).data == 0xa5
+                    && fabric.cell(1,0,0,held).data == 51, "R1 or SR failed to resume");
+        }
+        if constexpr (hw::kTileRows > 1)
+            require(mem->read_responses().size() == (edge == 3 ? 1 : 0),
+                "delay3 did not resume on the original logical edge");
+    }
+}
+
+void reject_hold_conflicts()
+{
+    auto mem = std::make_unique<MemArrayModel>();
+    StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
+    mem->enqueue_instruction(0,0,MemInstruction::Read(1,StreamId::East(0)));
+    auto store = MemInstruction::Write(3,StreamId::West(0));
+    store.transport_generation = 8;
+    store.transport_launch = 9;
+    mem->configure_transport_commit(8,9,0,0,1);
+    mem->enqueue_instruction(0,0,store);
+    fabric.initialize_cell(0,0,0,StreamId::East(0),StreamCell::Valid(77));
+    fabric.begin_cycle();
+    fabric.hold_compute_cells();
+    rejects([&] { mem->evaluate_transport_only(fabric); });
+    require(mem->transport_committed_segments(8,9,0,0) == 0, "bank conflict committed");
+    bool rejected = false;
+    try {
+        fabric.stage_write(0,0,0,StreamId::East(0),StreamCell::Valid(15),"RX",true);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "RX overwrote a held computation SR");
+    fabric.commit_cycle();
+    require(fabric.cell(0,0,0,StreamId::East(0)).data == 77, "frozen SR changed");
+}
 } // namespace
 
 int main()
 try {
+    held_mem_relays_and_registered_reads();
+    reject_hold_conflicts();
     if constexpr(hw::kCommonBarrierCapacity==0) {
         IcuCommonBarrierController controller;
         rejects([&]{controller.configure(1,{{0,1}},{{1,{1}}});});

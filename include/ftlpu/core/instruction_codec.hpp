@@ -3,6 +3,9 @@
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/mem/instruction.hpp"
+// SOFTWARE's icu_program.hpp obtains the affine MXM operand declarations
+// through this public entry point. No legacy MXM word codec is provided.
+#include "ftlpu/mxm/control_slice.hpp"
 #include "ftlpu/sxm/instruction.hpp"
 
 #include <array>

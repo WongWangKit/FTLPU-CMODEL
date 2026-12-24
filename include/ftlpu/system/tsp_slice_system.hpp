@@ -97,6 +97,16 @@ public:
         configure_hardware(hardware_configuration_);
     }
 
+    // Legacy runtime explicitly selects R1 before loading an image. Leave
+    // native programs on Main unless requested. Check both sides before
+    // touching either so a busy West bank cannot leave East reconfigured.
+    void set_mem_read_timing(MemArrayModel::ReadTiming timing)
+    {
+        if (!can_load_program())
+            throw std::logic_error("MEM timing change requires a drained program boundary");
+        for (auto& mem : mems_) mem.set_read_timing(timing);
+    }
+
     void configure_hardware(SystemHardwareConfiguration hardware)
     {
         require_phase(CyclePhase::Idle, "configuring hardware");
@@ -376,12 +386,31 @@ public:
     {
         begin_cycle_phase(sinks);
         dispatch_phase(sinks);
-        routing_phase(sinks.icu);
-        mxm_phase(sinks);
-        vxm_phase(sinks);
+        if (compute_frozen_) {
+            // Leave command inputs, MAC/ACC, LUT pipelines, column delays
+            // and all tile-local clocks at precisely the edge before C.
+            for (auto& fabric : streams_) fabric.hold_compute_cells();
+            phase_ = CyclePhase::VxmEvaluated;
+        } else {
+            routing_phase(sinks.icu);
+            mxm_phase(sinks);
+            vxm_phase(sinks);
+        }
         mem_sxm_commit_phase(sinks);
         end_cycle_phase();
     }
+
+    // Per-program opt-in. The runtime selects the mixed native ABI. As with
+    // compute_enabled(), compute_frozen() describes the last dispatch edge.
+    void set_compute_hold_enabled(bool enabled)
+    {
+        require_phase(CyclePhase::Idle, "selecting common-barrier clock domains");
+        if (compute_frozen_ && enabled != compute_hold_enabled_)
+            throw StaticScheduleError("cannot change compute HOLD policy while frozen");
+        compute_hold_enabled_ = enabled;
+    }
+
+    bool compute_frozen() const noexcept { return compute_frozen_; }
 
     std::size_t cycle() const
     {
@@ -415,6 +444,11 @@ public:
     void reset_program() {
         require_phase(CyclePhase::Idle, "switching program");
         if (!can_load_program()) throw std::logic_error("previous kernel has not drained");
+        compute_hold_enabled_ = compute_frozen_ = false;
+        // Compute-only iMEM reloads keep the current transport generation.
+        // A full program switch retires it on both sides after the drain.
+        for (auto& mem : mems_) mem.reset_program_transport_commits();
+        for (auto& table : loads_) table.reset_program();
         for(auto* dma:c2c_dmas_) if(dma) {
             while(dma->take_completion_sync_tag()) {}
             while(dma->take_completion_notification()) {}
@@ -435,9 +469,13 @@ public:
 
     bool common_transport_resources_drained() const noexcept
     {
-        for (std::size_t h = 0; h < hw::kHemispheres; ++h)
+        for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
             if (!mems_[h].transport_idle() || !streams_[h].transport_empty()
+                || !loads_[h].pending().empty()
                 || (c2cs_[h] && !c2cs_[h]->rx().idle())) return false;
+            for (const auto& port : peers_[h])
+                if (port.endpoint && !port.endpoint->rx().idle()) return false;
+        }
         return true;
     }
 
@@ -464,6 +502,7 @@ public:
     void reset_execution_state()
     {
         require_phase(CyclePhase::Idle, "resetting execution state");
+        compute_hold_enabled_ = compute_frozen_ = false;
         expert_tasks_.reset();expert_tasks_.disconnect_if(&expert_macros_);expert_weights_.reset();expert_macros_.reset();routing_combine_.reset();routing_.reset();routing_pending_.reset();
         for (auto& mem : mems_) mem.reset_execution_state();
         for (auto& streams : streams_) streams.reset();
@@ -629,14 +668,43 @@ private:
         phase_ = CyclePhase::Begun;
     }
 
+    void validate_compute_hold()
+    {
+        bool mxm_program = false;
+        for (std::size_t m = 0; m < kMxmCount; ++m)
+            mxm_program |= !icu_.native_mxm_iq(m).program().runs.empty();
+        if (!mxm_program || !icu_.native_vxm_iq().has_column_program()
+            || !icu_.transport_overlap_enabled() || icu_.program_loading()
+            || !icu_.program_issue_enabled())
+            throw StaticScheduleError("compute HOLD requires a mixed NVX2/MXM program and independent transport");
+        if (!icu_.routing_iq().done() || !icu_.routing_descriptors().empty()
+            || !routing_.idle() || routing_.plan_in_use() || routing_pending_
+            || !expert_tasks_.idle() || !expert_weights_.idle()
+            || !expert_macros_.idle() || !routing_combine_.idle())
+            throw StaticScheduleError("routing cannot cross compute HOLD");
+        for (std::size_t q = 0; q < InstructionControlUnit::kVxmQueues; ++q)
+            if (!icu_.vxm_iq(q).done())
+                throw StaticScheduleError("non-native VXM queue cannot cross compute HOLD");
+        for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
+            const auto side = static_cast<Hemisphere>(h);
+            for (const auto& port : peers_[h])
+                if (port.endpoint && (!port.endpoint->tx().idle() || !port.endpoint->rx().idle()))
+                    throw StaticScheduleError("active Peer cannot cross compute HOLD");
+            if (!sxms_[h].idle() || !quantizers_[h].idle()
+                || !icu_.c2c_tx_iq(side).done()
+                || (c2cs_[h] && (!c2cs_[h]->tx().idle() || !c2c_dmas_[h])))
+                throw StaticScheduleError("compute HOLD requires idle SXM/quantizer and RX-only DMA transport");
+        }
+    }
+
     void dispatch_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::Begun, "dispatching ICU instructions");
-        // The first implementation only admits an already-drained boundary.
-        // Active Macro Context RAM and SRAM/accumulator/transpose storage may
-        // remain populated; transient FU pipelines and SR cannot cross HOLD.
         // Validate before consuming even an early-ready barrier at cycle C.
-        if (icu_.common_barrier_due()) {
+        // All other programs keep the original drained-boundary contract.
+        if (icu_.common_barrier_due() && compute_hold_enabled_) {
+            validate_compute_hold();
+        } else if (icu_.common_barrier_due()) {
             if (!vxm_.idle())
                 throw StaticScheduleError("unsafe common barrier: VXM has in-flight computation");
             for (const auto& mxm : mxms_)
@@ -667,6 +735,8 @@ private:
             if(peers_[h][n].endpoint) peers[h][n]=&*peers_[h][n].endpoint;
         icu_.dispatch(
             mems_, vxm_, sxms_, mxms_, sinks.icu, c2c_endpoints, c2c_dmas, peers);
+        compute_frozen_ = compute_hold_enabled_ && !icu_.program_loading()
+            && icu_.program_issue_enabled() && icu_.common_barrier_holding();
         phase_ = CyclePhase::Dispatched;
     }
 
@@ -707,11 +777,14 @@ private:
                                << " cycle " << cycle_ << '\n';
                 }
 
-                mems_[hemisphere].evaluate(
-                    fabric,
-                    sinks.mem != nullptr || sinks.capture_mem_trace);
-                loads_[hemisphere].commit(mems_[hemisphere],cycle_);
-                sxms_[hemisphere].evaluate(fabric);
+                const bool trace = sinks.mem != nullptr || sinks.capture_mem_trace;
+                if (compute_frozen_) {
+                    mems_[hemisphere].evaluate_transport_only(fabric, trace);
+                } else {
+                    mems_[hemisphere].evaluate(fabric, trace);
+                    sxms_[hemisphere].evaluate(fabric);
+                }
+                loads_[hemisphere].commit(mems_[hemisphere], cycle_);
                 if (has_c2c(static_cast<Hemisphere>(hemisphere))) {
                     evaluate_c2c(hemisphere, fabric);
                 }
@@ -732,7 +805,7 @@ private:
                     + hemisphere_short_name(static_cast<Hemisphere>(hemisphere))
                     + ": " + error.what());
             }
-            if (sinks.sxm != nullptr) {
+            if (!compute_frozen_ && sinks.sxm != nullptr) {
                 *sinks.sxm << "sxm."
                             << hemisphere_short_name(static_cast<Hemisphere>(hemisphere))
                             << " system_cycle " << cycle_ << '\n';
@@ -1256,6 +1329,8 @@ private:
     std::array<SxmSlice, hw::kHemispheres> sxms_;
     std::array<Mxm, kMxmCount> mxms_{};
     InstructionControlUnit icu_{};
+    bool compute_hold_enabled_{false};
+    bool compute_frozen_{false};
     std::array<std::optional<C2cEndpoint>, hw::kHemispheres> c2cs_{};
     std::array<NativeLoads,hw::kHemispheres> loads_{};
     struct PeerPort {

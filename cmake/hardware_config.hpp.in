@@ -8,7 +8,7 @@
 #include <string_view>
 
 namespace ftlpu::hw::config {
-namespace axi {
+@FTLPU_SOURCE_ID_DECL@namespace axi {
 inline constexpr unsigned version = @AXI_VERSION@;
 inline constexpr unsigned data_sr[]{@AXI_DATA_SR@}, peer_sr[]{@AXI_PEER_SR@};
 inline constexpr unsigned mem_records=@AXI_mem_records@, mxm_records=@AXI_mxm_records@,
@@ -27,6 +27,9 @@ inline constexpr bool oldest_ready = @AXI_OLDEST_READY@;
 inline constexpr unsigned turn_cycles = @AXI_turn_cycles@;
 inline constexpr unsigned ddr_banks = @AXI_ddr_banks@;
 inline constexpr unsigned row_bytes = @AXI_row_bytes@;
+inline constexpr unsigned command_age_limit = @AXI_command_age_limit@;
+inline constexpr unsigned refresh_interval = @AXI_refresh_interval@;
+inline constexpr unsigned refresh_cycles = @AXI_refresh_cycles@;
 inline constexpr unsigned closed_cycles = @AXI_closed_cycles@;
 inline constexpr unsigned conflict_cycles = @AXI_conflict_cycles@;
 inline constexpr unsigned far_cycles = @AXI_far_cycles@;

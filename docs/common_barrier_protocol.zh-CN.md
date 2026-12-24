@@ -1,6 +1,9 @@
 # 公共分页屏障 CModel 协议
 
-当前默认配置与测试边界见[分布式 AXI](distributed_axi.zh-CN.md)。
+当前默认配置与测试边界见[分布式 AXI](distributed_axi.zh-CN.md)。下文协议要求 JSON
+显式声明公共屏障。默认 `ftlpu-rtl-lpu32.json` 尚未声明该能力，不能直接启用 HOLD。
+在支持独立搬运的配置上，先启用 `set_transport_overlap_enabled(true)` 再
+`submit_load`，以便把同步写和提交所有权一起放入独立 transport 队列。
 
 全局 BARR 与[按队列执行的 QCTL](queue_control_shared_pool.zh-CN.md) 分别控制全片暂停与局部等待。
 

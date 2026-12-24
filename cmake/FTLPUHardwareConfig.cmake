@@ -187,6 +187,9 @@ function(ftlpu_generate_hardware_config input_json output_header)
     ftlpu_timing_parameter(AXI_desc_rate_den 2 distributed_axi desc_rate_den)
     ftlpu_timing_parameter(AXI_ddr_banks 16 distributed_axi ddr_banks)
     ftlpu_timing_parameter(AXI_row_bytes 8192 distributed_axi row_bytes)
+    ftlpu_timing_parameter(AXI_command_age_limit 64 distributed_axi command_age_limit)
+    ftlpu_timing_parameter(AXI_refresh_interval 3900 distributed_axi refresh_interval)
+    ftlpu_timing_parameter(AXI_refresh_cycles 175 distributed_axi refresh_cycles)
     ftlpu_timing_parameter(AXI_turn_cycles 2 distributed_axi turn_cycles)
     ftlpu_timing_parameter(AXI_closed_cycles 4 distributed_axi closed_cycles)
     ftlpu_timing_parameter(AXI_conflict_cycles 10 distributed_axi conflict_cycles)
@@ -249,6 +252,11 @@ function(ftlpu_generate_hardware_config input_json output_header)
     ftlpu_timing_parameter(FTLPU_PROGRAM_COMMIT_LATENCY 1 program_load imem_write_commit_latency_cycles)
 
     if(AXI_VERSION)
+        math(EXPR service_window "${AXI_refresh_interval} - ${AXI_refresh_cycles}")
+        if(AXI_closed_cycles GREATER_EQUAL service_window OR
+           AXI_conflict_cycles GREATER_EQUAL service_window)
+            message(FATAL_ERROR "Invalid distributed DDR refresh timing")
+        endif()
         if(AXI_desc_rate_den GREATER 65536)
             message(FATAL_ERROR "Invalid AXI descriptor denominator")
         endif()
@@ -837,9 +845,15 @@ function(ftlpu_generate_hardware_config input_json output_header)
     # Hash resolved fields, not JSON formatting or omitted defaults.
     set(FTLPU_DISTRIBUTED_AXI "${AXI_VERSION}" PARENT_SCOPE)
     set(AXI_PROFILE_HASH "")
+    # SOFTWARE identifies the input file by its byte hash. Keep that separate
+    # from the resolved profile identity (including its existing hash values).
+    set(FTLPU_SOURCE_ID_DECL "")
     file(READ "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hardware_config.hpp.in" profile_template)
     string(CONFIGURE "${profile_template}" profile_normalized @ONLY)
     string(SHA256 AXI_PROFILE_HASH "${profile_normalized}")
+    file(SHA256 "${input_json}" source_id)
+    set(FTLPU_SOURCE_ID_DECL
+        "inline constexpr std::string_view kConfigurationFingerprint = \"${source_id}\";\n")
     configure_file(
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hardware_config.hpp.in"
         "${output_header}"

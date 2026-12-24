@@ -68,7 +68,7 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
     for (unsigned beat = 0; beat < beats; ++beat)
       for (unsigned t = 0; t < hw::kTileRows; ++t)
         for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
-          const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
+          const float x = function == 0 ? float(l % 8) / 8 : 1.f + float(l % 8) / 8;
           const auto bits =
               rtl::vxmath::narrow(std::bit_cast<std::uint32_t>(x), format);
           mem.set_sram_lane_byte(slice, t, beat, l,
@@ -112,7 +112,7 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
     check(first[t] == first[0] + t % hw::kTileRows + (t >= hw::kTileRows),
           "VXM SL command wave or mirrored lookup timing");
     for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
-      const float x = function == 0 ? float(l) / hw::kLanesPerTile : 1.f + float(l) / hw::kLanesPerTile;
+      const float x = function == 0 ? float(l % 8) / 8 : 1.f + float(l % 8) / 8;
       const float expected = function == 0   ? std::exp(x)
                              : function == 1 ? 1.f / x
                              : function == 2 ? 1.f / std::sqrt(x)

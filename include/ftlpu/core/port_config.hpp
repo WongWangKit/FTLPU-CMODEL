@@ -29,7 +29,6 @@ struct Config {
   // Count the ingress sampling edge (L1) and the first cell write edge.
   static constexpr std::size_t dequant_stages = hw::config::kMxmDequantStages;
   static constexpr std::size_t bf16_direct_stages = hw::config::kMxmBf16DirectStages;
-  static constexpr std::size_t raw_bf16_stages = bf16_direct_stages;
   static constexpr std::size_t add_stages = 3;
   static constexpr std::size_t accumulator_banks = hw::config::kMxmBanksPerResultGroup;
   static constexpr std::size_t read_to_write = hw::config::kMxmAccumulatorReadToWriteCycles;

@@ -51,9 +51,10 @@ public:
 
     // Both helpers below program existing iMEM queues. Reject a late plan
     // before reserving a commit owner or appending half of the queue pair.
-    void check_receive_setup(Hemisphere h, std::size_t queue, std::size_t words) {
+    void check_receive_setup(Hemisphere h, std::size_t queue, std::size_t words,
+                             bool independent = false) {
         auto& icu=chip_.icu();
-        auto& mem=icu.mem_iq(queue);
+        auto& mem=independent ? icu.mem_transport_iq(queue) : icu.mem_iq(queue);
         auto& rx=icu.c2c_rx_iq(h);
         if(icu.program_loading() || mem.cycle() || rx.cycle() ||
            mem.imem_occupancy()+words>InstructionControlUnit::MemIcu::imem_depth ||
@@ -76,18 +77,23 @@ public:
         auto& icu=chip_.icu();
         const auto sr=AxiProfile::data_sr(w.port);
         const auto q=InstructionControlUnit::mem_queue(h,w.slice,w.bank);
-        check_receive_setup(h,q,2);
-        const auto pc=icu.mem_iq(q).imem_occupancy();
+        // A compute HOLD stops the normal MEM PC. Its page-in must run on
+        // the separate owned transport queue, or the barrier waits on itself.
+        const bool independent=icu.transport_overlap_enabled();
+        check_receive_setup(h,q,2,independent);
+        const auto pc=(independent ? icu.mem_transport_iq(q) : icu.mem_iq(q)).imem_occupancy();
         auto load=C2cDmaInstruction::Load(address,w.quota,stride,
             std::uint64_t(w.sequence)<<32,w.port);
         load.station=w.slice*7/hw::kMemSliceColumns;
         auto write=MemInstruction::Write(row,StreamId::West(sr));
         auto rx=C2cInstruction::Receive(w.port,h,w.slice,w.bank,true,row,w.quota,row_step,sr);
         (void)C2cIcuPacketCodec::encode(C2cRxIcuInstruction::FromEndpoint(h,rx));
-        (void)InstructionControlUnit::encode_mem_synchronized_packet(w.quota,sr,w.distance(),row_step,write);
+        const auto packet=InstructionControlUnit::encode_mem_synchronized_packet(
+            w.quota,sr,w.distance(),row_step,write);
         chip_.mem_array(h).configure_transport_commit(w.generation,w.sequence,w.slice,w.bank,w.quota);
-        icu.configure_mem_transport_owner(q,pc,w.generation,w.sequence,false);
-        icu.enqueue_mem_synchronized_write(q,write,w.quota,w.distance(),row_step);
+        icu.configure_mem_transport_owner(q,pc,w.generation,w.sequence,independent);
+        if (independent) icu.push_mem_transport_synchronized_raw(q,packet);
+        else icu.enqueue_mem_synchronized_write(q,write,w.quota,w.distance(),row_step);
         icu.enqueue_c2c(h,rx);
         table.arm(w,cycle_);
         dma(h).issue(load);

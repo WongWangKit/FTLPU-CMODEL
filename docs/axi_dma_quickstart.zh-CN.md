@@ -1,8 +1,10 @@
 # CModel 手写程序与回归入口：分布式 AXI、DMA 和 Peer
 
 本版 CModel 已接入新的 DDR、I-DMA、D-DMA 和 Peer C2C 周期模型。可直接用作
-**LPU32 手写排程、运行现有原生程序和比较搬运策略**的基线。源码对照版本为
-[main 的 c5ba286](https://github.com/WongWangKit/FTLPU-CMODEL/commit/c5ba2867f86b3d0e84126598d811fc14c5d071f1)。
+**LPU32 手写排程、运行现有原生程序和比较搬运策略**的基线。以
+[main 的 d188800](https://github.com/WongWangKit/FTLPU-CMODEL/commit/d188800cea3c1356069cbb904ca3146996c20803)
+为基础，集成 c9847a4 的搬运模型及双池错相刷新、按 Bank 选命令。原有
+[NVX2 列执行](vxm_columns.zh-CN.md)保持显式开启，未改变 NVX1 或 NVX2 的默认选择。
 下面的快速检查不依赖 SOFTWARE、Vivado、模型权重或仓外实验代码。
 
 ## 1. 选对执行入口
@@ -22,7 +24,9 @@
 I 有 4 条只读链；D 每侧 8 口，端口 0–7 依次绑定 SR24–29、18、19，
 Load 用 W，Store 用 E，每口读/写在途上限为 24/16。Peer 每侧两口绑定 SR30/31。
 接线约束只限定搬运入口，不把对应 SR 变成 DMA 私有寄存器。
-DDR 服务按地址、行状态、距离和队列仲裁决定，不应以字节数除峰值代替 tick。
+DDR 服务按地址、行状态、距离、刷新和队列仲裁决定，不应以字节数除峰值代替 tick。
+物理服务是默认值。仅做对照时可在构造系统前设 `Ddr4Config::ideal=true`；
+它不预装数据、不跳过 AXI 传输和 MEM 提交，驻留计时的开始点由调用者控制。
 
 ## 2. 先跑仓内已有程序
 
@@ -102,8 +106,8 @@ RunCase compile_load @('g++','-std=c++20','-O1','-Wa,-mbig-obj',
 RunCase load @("$B/load.exe")
 ~~~
 
-本版默认配置独立运行上述例子的输出为 `PASS last_tile=102 retired=102`。
-两件事在这个例子中恰好同拍；有其他请求时不要依赖这种巧合。
+程序应打印 `PASS`，分别报告 `last_tile` 和 `retired`。前者是末 tile 提交，
+后者还要等更早的请求，两者不保证同拍。
 `first`、`limit` 是绝对拍，`quota` 是向量数。按同一代递增 sequence。
 `submit_load` 是手写 D 描述符和配对 MEM/RX 的入口，不包含主机写寄存器或 I 镜像装载时间。
 不要把 DDR 返回、末次原生发射、末 tile 写回、顺序退休和消费者首拍混为一项。

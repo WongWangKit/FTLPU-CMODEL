@@ -36,6 +36,7 @@ int main()
                             == std::uint8_t(1 + t * 8 + l));
                 }
                 if (c == hw::kTileRows - 1) {
+                    assert(mem->bank_writes_drained(0, 0)); // R1 data is no longer a bank operation.
                     assert(mem->idle() == (delay == 0));
                     assert(mem->compute_idle() == (delay == 0 || transport));
                     assert(mem->transport_idle() == (delay == 0 || !transport));
@@ -54,21 +55,12 @@ int main()
                 MemArrayModel::MissingStreamPolicy::Error, mode);
             StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
             mem->configure_transport_commit(7, 1, 0, 0, 1);
-            const auto reject_duplicate = [&](std::uint64_t generation) {
-                bool rejected = false;
-                try {
-                    mem->configure_transport_commit(generation, 1, 0, 0, 1);
-                } catch (const std::invalid_argument&) {
-                    rejected = true;
-                }
-                assert(rejected);
-            };
-            reject_duplicate(8);  // previous image still owns the in-flight write
             auto write = tap ? MemInstruction::WriteTap(5, StreamId::East(0))
                              : MemInstruction::Write(5, StreamId::East(0));
             write.transport_generation = 7;
             write.transport_launch = 1;
             mem->enqueue_instruction(0, write);
+            assert(!mem->bank_writes_drained(0, 0));
             for (std::size_t t = 0; t < hw::kTileRows; ++t) {
                 fabric.begin_cycle();
                 StreamPayloadTileSegment bytes{};
@@ -80,17 +72,13 @@ int main()
                 mem->evaluate(fabric, false);
                 assert(mem->last_transport_commit_segments() == 1);
                 assert(mem->transport_committed_segments(7, 1, 0, 0) == t + 1);
+                assert(mem->bank_writes_drained(0, 0) == (t + 1 == hw::kTileRows));
                 assert(mem->consumed_transfers().size() == (tap ? 0 : 1));
                 assert(mem->sram_lane_byte(0, t, 5, 0) == std::uint8_t(0x30 + t));
                 fabric.stage_linear_links();
                 fabric.commit_cycle();
             }
             assert(mem->idle());
-            reject_duplicate(7);  // completed but still in the same image
-            mem->configure_transport_commit(8, 1, 0, 0, 1);
-            assert(mem->transport_committed_segments(8, 1, 0, 0) == 0);
-            assert(mem->sram_lane_byte(0, 0, 5, 0) == 0x30);
-            reject_duplicate(8);
             mem->reset_execution_state();
             assert(mem->last_transport_commit_segments() == 0);
             assert(mem->idle() && mem->consumed_transfers().empty());

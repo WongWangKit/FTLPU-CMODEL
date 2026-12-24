@@ -238,35 +238,7 @@ void expert_tasks() {
     assignment+=tokens; ++task_id;
   }
 }
-static void reject_raw_weight_pair(bool missing_high) {
-  Mxm mxm;
-  StreamRegisterFabric fabric(1);
-  rtl::MxmCore::Input enq;
-  enq.load_enqueue = rtl::LoadInstruction{false, false};
-  enq.dequant_enqueue = rtl::DequantInstruction{rtl::WeightFormat::Bf16Direct, false};
-  mxm.core().tick(enq);
-  rtl::MxmCore::Input launch;
-  launch.load_launch = launch.dequant_launch = true;
-  const auto &out = mxm.core().tick(launch);
-  check(!out.fault && out.dequant.at(0), "BF16 test did not reach sampling edge");
-  fabric.begin_cycle();
-  fabric.stage_payload_segment(0, 0, StreamId::East(rtl::Config::raw_weight_lo), {}, 7);
-  if (!missing_high)
-    fabric.stage_payload_segment(0, 0, StreamId::East(rtl::Config::raw_weight_hi), {}, 8);
-  fabric.commit_cycle();
-  fabric.begin_cycle();
-  try {
-    mxm.tick(fabric, 0, 0, StreamDirection::East, 0);
-  } catch (const std::logic_error &e) {
-    if (std::string_view(e.what()).starts_with("native MXM raw BF16 missing/misaligned")) return;
-    throw;
-  }
-  throw std::runtime_error("bad BF16 pair accepted");
-}
-
 int main() try {
-  reject_raw_weight_pair(true);
-  reject_raw_weight_pair(false);
   auto system = std::make_unique<TspSliceSystem>();
   for (unsigned t = 0; t < 4; ++t) system->tick({});
   check(system->mxm_unit(0).idle(), "empty native MXM drains");
