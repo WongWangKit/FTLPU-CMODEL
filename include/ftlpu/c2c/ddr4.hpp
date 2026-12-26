@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ftlpu/c2c/types.hpp"
+#include "ftlpu/c2c/ddr_bank_timing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,23 +19,35 @@ namespace ftlpu {
 
 struct Ddr4Config {
     std::size_t beat_bytes{hw::kC2cBytesPerStreamPerCycle};
-    // Default platform: a 500 MHz LPU attached to dual-channel DDR4-3200.
-    // 51.2 GB/s corresponds to an average 102.4 bytes per LPU cycle.
-    std::size_t read_latency_cycles{35};
-    std::size_t write_latency_cycles{25};
-    std::size_t request_queue_depth{256};
+    // Keep the historical standalone defaults on the flat path. ModelSession
+    // applies the runtime target parameters to either implementation.
+    std::size_t read_latency_cycles{hw::config::kDdrBankTiming ? hw::config::kDdrReadLatency : 35};
+    std::size_t write_latency_cycles{hw::config::kDdrBankTiming ? hw::config::kDdrWriteLatency : 25};
+    std::size_t request_queue_depth{hw::config::kDdrBankTiming ? hw::config::kDdrQueueDepth : 256};
     // Maximum requests serviced in one cycle. Aggregate byte bandwidth is
     // independently limited by peak_bandwidth_bytes_per_second.
     std::size_t transfer_channels{
         hw::kHemispheres * hw::kC2cStreamsPerDirection};
-    std::uint64_t lpu_clock_hz{500'000'000};
-    std::uint64_t peak_bandwidth_bytes_per_second{51'200'000'000};
-    std::size_t read_latency_jitter_cycles{15};
-    std::size_t write_latency_jitter_cycles{10};
-    std::uint64_t latency_random_seed{0x46544c5055444452ULL};
+    std::uint64_t lpu_clock_hz{hw::config::kDdrBankTiming ? hw::config::kDdrClockHz : 500'000'000};
+    std::uint64_t peak_bandwidth_bytes_per_second{hw::config::kDdrBankTiming ? hw::config::kDdrBytesPerSecond : 51'200'000'000};
+    std::size_t read_latency_jitter_cycles{hw::config::kDdrBankTiming ? hw::config::kDdrReadJitter : 15};
+    std::size_t write_latency_jitter_cycles{hw::config::kDdrBankTiming ? hw::config::kDdrWriteJitter : 10};
+    std::uint64_t latency_random_seed{hw::config::kDdrBankTiming ? hw::config::kDdrSeed : 0x46544c5055444452ULL};
+    // Appended to preserve positional initializers used by existing clients.
+    bool bank_timing{hw::config::kDdrBankTiming};
+    std::array<unsigned, 3> row_penalty{0, 4, 10};
+    std::array<unsigned, 3> route_penalty{0, 1, 3};
+    unsigned turn_cycles{2}, command_age_limit{64};
+    unsigned refresh_interval{3900}, refresh_cycles{175};
 
     void validate() const
     {
+        if (!command_age_limit || refresh_interval < 2 ||
+            refresh_cycles >= refresh_interval || (refresh_cycles &&
+            *std::max_element(row_penalty.begin(), row_penalty.end()) >=
+                refresh_interval - refresh_cycles) ||
+            read_latency_jitter_cycles == SIZE_MAX || write_latency_jitter_cycles == SIZE_MAX)
+            throw std::invalid_argument("invalid DDR bank arbitration or refresh timing");
         if (beat_bytes == 0 || beat_bytes > hw::kPhysicalVectorBytes) {
             throw std::invalid_argument(
                 "DDR4 beat_bytes must fit within one C2C vector");
@@ -79,6 +92,22 @@ public:
         std::size_t byte_count{0};
     };
 
+    // One entry per real data fragment on the most recent edge.
+    struct Grant {
+        RequestId request;
+        std::uint64_t address;
+        std::size_t issue, command, ready, service, port, channel, bank, bytes;
+        unsigned hit, distance;
+        bool write, tail;
+    };
+    struct Ready { bool ar{true}, r{true}, aw{true}, w{true}, b{true}; };
+    Ready& ready(std::size_t port) { return ready_.at(port); }
+    const auto& grants() const noexcept { return grants_; }
+    const auto& refresh_counts() const noexcept { return banks_.refresh_counts; }
+    static constexpr auto channel(std::uint64_t addr) {
+        return DdrBankTiming::decode(addr).channel;
+    }
+
     explicit Ddr4Model(Ddr4Config config = {})
         : config_(config)
     {
@@ -87,17 +116,30 @@ public:
 
     void configure(Ddr4Config config)
     {
-        if (!idle())
+        if (!drained())
             throw std::logic_error(
                 "cannot reconfigure DDR4 while requests are active");
         config.validate();
         config_ = config;
+        clear_timing();
+    }
+
+private:
+    void clear_timing()
+    {
+        banks_ = {};
+        ready_.fill({});
+        accepted_.fill(false);
+        responses_.clear();
+        grants_.clear();
+        last_beat_.reset();
         bandwidth_remainder_ = 0;
         round_robin_cursor_ = 0;
         read_bytes_transferred_ = 0;
         write_bytes_transferred_ = 0;
     }
 
+public:
     void reset_execution_state()
     {
         requests_.clear();
@@ -106,14 +148,12 @@ public:
         write_completions_.clear();
         cycle_ = 0;
         next_request_id_ = 1;
-        last_beat_.reset();
-        bandwidth_remainder_ = 0;
-        round_robin_cursor_ = 0;
-        read_bytes_transferred_ = 0;
-        write_bytes_transferred_ = 0;
+        clear_timing();
     }
 
     const Ddr4Config& config() const noexcept { return config_; }
+    // Nominal flat estimate only. Bank arbitration, refresh and downstream
+    // stalls require observing actual completion through tick().
     std::size_t read_vector_service_cycles() const noexcept
     {
         const auto transferCycles = static_cast<std::size_t>(
@@ -129,7 +169,7 @@ public:
     std::size_t cycle() const noexcept { return cycle_; }
     bool idle() const noexcept
     {
-        return requests_.empty() && active_.empty();
+        return requests_.empty() && active_.empty() && responses_.empty();
     }
     bool drained() const noexcept {
         return idle() && read_completions_.empty() && write_completions_.empty();
@@ -152,16 +192,20 @@ public:
     }
     bool can_accept_request() const noexcept
     {
-        return requests_.size() + active_.size()
+        return requests_.size() + active_.size() + responses_.size()
             < config_.request_queue_depth;
+    }
+    bool can_accept_request(std::size_t lane) const {
+        validate_transport_lane(lane);
+        return can_accept_request() && (!config_.bank_timing ||
+            (!accepted_[lane] && (lane % 2 ? ready_[lane / 2].aw : ready_[lane / 2].ar)));
     }
 
     RequestId request_read(std::uint64_t address,
         std::optional<std::size_t> transport_lane = std::nullopt)
     {
-        validate_transport_lane(transport_lane);
-        require_request_credit();
         validate_vector_range(address);
+        accept_address(transport_lane, false);
         const auto id = allocate_request_id();
         requests_.push_back(Request {
             id, Operation::Read, address, {},
@@ -173,9 +217,8 @@ public:
     RequestId request_write(std::uint64_t address, C2cVector vector,
         std::optional<std::size_t> transport_lane = std::nullopt)
     {
-        validate_transport_lane(transport_lane);
-        require_request_credit();
         validate_vector_range(address);
+        accept_address(transport_lane, true);
         const auto id = allocate_request_id();
         requests_.push_back(Request {
             id,
@@ -265,10 +308,18 @@ public:
     void tick()
     {
         last_beat_.reset();
+        grants_.clear();
         while (!requests_.empty()) {
             active_.push_back(
-                ActiveRequest {std::move(requests_.front()), 0});
+                ActiveRequest {std::move(requests_.front()), 0, cycle_, cycle_});
             requests_.pop_front();
+        }
+
+        if (config_.bank_timing) {
+            tick_banked();
+            accepted_.fill(false);
+            ++cycle_;
+            return;
         }
 
         bandwidth_remainder_ += config_.peak_bandwidth_bytes_per_second;
@@ -337,7 +388,144 @@ private:
     struct ActiveRequest {
         Request request{};
         std::size_t bytes_transferred{0};
+        std::size_t issue{}, arrival{}, command{}, due{};
+        unsigned hit{}, distance{};
+        bool scheduled{};
+        std::uint64_t address() const { return request.address + bytes_transferred; }
+        bool write() const { return request.operation == Operation::Write; }
+        std::size_t port() const {
+            return request.transport_lane ? *request.transport_lane / 2 : DdrBankTiming::no_port;
+        }
     };
+    struct Response {
+        std::size_t due, port;
+        WriteCompletion reply;
+    };
+    DdrBankTiming banks_{};
+    std::array<Ready, DdrBankTiming::ports> ready_{};
+    // Program loading and data DMA can address the same physical port.
+    std::array<bool, kTransportLaneCount> accepted_{};
+    std::deque<Response> responses_;
+    std::vector<Grant> grants_;
+
+    // Nominal R and B latency includes the next DMA sampling edge.
+    static std::size_t registered_delay(const Request& r) {
+        return r.remaining_latency ? r.remaining_latency - 1 : 0;
+    }
+
+    void schedule_commands() {
+        using Timing = DdrBankTiming;
+        const auto edge = cycle_ + 1;
+        banks_.begin(edge, config_);
+        std::array<bool, Timing::ports> writing{};
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            auto& a = active_[i];
+            // W data stays ordered even when an older vector spans stripes.
+            if (a.write() && a.port() != Timing::no_port) {
+                if (writing[a.port()]) {
+                    a.arrival = edge;
+                    continue;
+                }
+                writing[a.port()] = true;
+            }
+            if (!a.scheduled)
+                banks_.consider(config_, i, Timing::decode(a.address()), a.write(),
+                    a.port(), a.arrival, cycle_);
+        }
+        for (const auto& w : banks_.winners) {
+            if (!w.valid) continue;
+            auto& a = active_[w.index];
+            const auto addr = Timing::decode(a.address());
+            const auto cost = config_.row_penalty[w.hit];
+            if (config_.refresh_cycles && cost >= banks_.until_refresh[addr.channel])
+                continue;
+            banks_.state[addr.key()] = {true, a.write(), addr.row, edge + cost, edge};
+            a.command = cycle_;
+            a.hit = w.hit;
+            a.distance = Timing::distance(a.port(), addr.channel);
+            a.due = cycle_ + cost + config_.route_penalty[a.distance];
+            if (!a.write() && !a.bytes_transferred) a.due += registered_delay(a.request);
+            a.scheduled = true;
+        }
+    }
+
+    void serve_stripe(ActiveRequest& a) {
+        const auto address = a.address();
+        const auto addr = DdrBankTiming::decode(address);
+        auto& budget = banks_.capacity[addr.channel];
+        const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(
+            {budget, config_.beat_bytes, addr.remaining,
+                hw::kPhysicalVectorBytes - a.bytes_transferred}));
+        budget -= bytes;
+        transfer_active_beat(a, bytes);
+        grants_.push_back({a.request.id, address, a.issue, a.command, a.due,
+            cycle_, a.port(), addr.channel, addr.bank, bytes, a.hit, a.distance,
+            a.write(), a.bytes_transferred == hw::kPhysicalVectorBytes});
+        // Budget exhaustion inside a stripe never creates another command.
+        if (bytes == addr.remaining) {
+            a.scheduled = false;
+            a.arrival = cycle_ + 1;
+        }
+    }
+
+    void tick_banked() {
+        schedule_commands();
+        // Each active vector owns exactly one request credit. Re-evaluate
+        // eligibility after every grant since unrelated ports share each bus.
+        std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
+            kTransportLaneCount> choices{};
+        for (auto& a : active_) {
+            if (!a.scheduled || a.due > cycle_ || !a.request.transport_lane ||
+                !banks_.capacity[channel(a.address())]) continue;
+            const auto lane = *a.request.transport_lane;
+            auto& candidate = choices[lane][channel(a.address())];
+            if (!candidate) candidate = &a;
+        }
+        auto left = config_.transfer_channels;
+        for (std::size_t k = 0; k < DdrBankTiming::ports && left; ++k) {
+            const auto p = (cycle_ + k) % DdrBankTiming::ports;
+            for (unsigned pass = 0; pass < 2 && left; ++pass) {
+                const auto lane = 2 * p + 1 - ((pass + cycle_) & 1);
+                ActiveRequest* a = nullptr;
+                for (unsigned ch = 0; ch < DdrBankTiming::channels; ++ch) {
+                    auto* candidate = choices[lane][ch];
+                    if (candidate && banks_.capacity[ch] &&
+                        (!a || candidate->request.id < a->request.id))
+                        a = candidate;
+                }
+                if (!a || !(a->write() ? ready_[p].w : ready_[p].r)) continue;
+                serve_stripe(*a);
+                --left;
+            }
+        }
+        for (auto& a : active_) {
+            if (!left) break;
+            if (a.request.transport_lane || !a.scheduled || a.due > cycle_ ||
+                !banks_.capacity[channel(a.address())]) continue;
+            serve_stripe(a);
+            --left;
+        }
+        std::erase_if(active_, [&](ActiveRequest& a) {
+            if (a.bytes_transferred != hw::kPhysicalVectorBytes) return false;
+            auto& r = a.request;
+            if (a.write())
+                responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});
+            else
+                read_completions_.push_back({r.id, r.address, std::move(r.vector)});
+            return true;
+        });
+        std::array<bool, DdrBankTiming::ports> acknowledged{};
+        std::erase_if(responses_, [&](const Response& b) {
+            if (b.due > cycle_) return false;
+            if (b.port != DdrBankTiming::no_port) {
+                if (!ready_[b.port].b || acknowledged[b.port]) return false;
+                acknowledged[b.port] = true;
+            }
+            write_completions_.push_back(b.reply);
+            return true;
+        });
+    }
+
 
     void complete_active_request(std::size_t index)
     {
@@ -366,8 +554,17 @@ private:
         }
     }
 
-    void require_request_credit() const
+    void accept_address(std::optional<std::size_t> lane, bool write)
     {
+        validate_transport_lane(lane);
+        if (config_.bank_timing && lane) {
+            if (bool(*lane % 2) != write)
+                throw std::invalid_argument("DDR lane direction mismatch");
+            if (!can_accept_request(*lane))
+                throw std::logic_error("DDR address port unavailable");
+            accepted_[*lane] = true;
+            return;
+        }
         if (!can_accept_request()) {
             throw std::logic_error("DDR4 request queue is full");
         }

@@ -42,3 +42,9 @@ DDR 是外部 backing store，不是初始化 LPU MEM 的旁路。`initialize_ve
 读写共享的 102.4 bytes/cycle 小数 token budget。默认读延迟为 35 cycle 加
 0..15 cycle 确定性抖动，写延迟为 25 cycle 加 0..10 cycle。queue depth、通道数、
 带宽、基础延迟、抖动范围和 seed 均可配置。
+
+独立 CModel 或 SOFTWARE 构建默认使用 `FTLPU_DDR_TIMING=FLAT`。
+选择 `BANKED` 可开启分 Bank 时序，选择 `AUTO` 仅在 MAX 开启。
+标准 MAX 保留 16 项 DMA FIFO，32 项对照使用[单独配置](../config/ftlpu-max-fifo32.json)。
+MAX 保留 1 GHz、1.2 TB/s、320 字节向量及原 DMA 端口。两个 DDR 通道各自
+提供读写共享的每拍 600 字节预算。详见 [DDR 行为与实测](ddr_bank_timing.zh-CN.md)。

@@ -51,3 +51,12 @@ The default platform assumes a 500 MHz LPU and dual-channel DDR4-3200. Its
 budget shared by reads and writes. Read latency is 35 cycles plus 0..15 cycles
 of deterministic jitter; write latency is 25 cycles plus 0..10 cycles. Queue
 depth, channel count, bandwidth, base latency, jitter, and seed are configurable.
+
+The standalone and SOFTWARE builds keep `FTLPU_DDR_TIMING=FLAT` by default.
+Use `BANKED` to opt in or `AUTO` to enable it only on `ftlpu-max`.
+The standard MAX DMA FIFO depth remains 16. Select
+[`ftlpu-max-fifo32.json`](../config/ftlpu-max-fifo32.json) separately for the depth-32 experiment.
+Rebuild all C++ users of the generated header together. MAX keeps its 1 GHz
+clock, 1.2 TB/s peak, 320-byte vectors and existing DMA ports. Its two DDR
+channels each have a shared read/write budget of 600 bytes per cycle.
+See [DDR timing, tests and MAX validation](ddr_bank_timing.zh-CN.md).

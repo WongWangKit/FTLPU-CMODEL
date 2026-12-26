@@ -261,7 +261,7 @@ private:
         }
         if (active.next_vector_index < active.instruction.vector_count
             && pending.size() + inbound_[stream].size() < fifo_depth_vectors_
-            && ddr4_.can_accept_request()) {
+            && ddr4_.can_accept_request(2 * (transport_lane_base_ + stream))) {
             const auto vector_index = active.next_vector_index++;
             last_read_request_ = active.instruction.vector_address(vector_index);
             trace("ddr_read_request",stream,*last_read_request_,vector_index,active.instruction.vector_tag_base+vector_index);
@@ -300,8 +300,9 @@ private:
         finish_transfer_if_complete(stream);
         if (!active_[stream].has_value()) return;
         while (!outbound_[stream].empty()
+            && active.next_vector_index < active.instruction.vector_count
             && pending.size() < fifo_depth_vectors_
-            && ddr4_.can_accept_request()) {
+            && ddr4_.can_accept_request(2 * (transport_lane_base_ + stream) + 1)) {
             auto vector = std::move(outbound_[stream].front());
             outbound_[stream].pop_front();
             const auto vector_index = active.next_vector_index++;

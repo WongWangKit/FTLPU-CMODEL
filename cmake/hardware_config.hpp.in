@@ -32,6 +32,15 @@ inline constexpr std::array<IcuBuildParameter, @FTLPU_ICU_BUILD_PARAMETER_COUNT@
 
 inline constexpr std::string_view kTargetName = "@FTLPU_HW_TARGET_NAME@";
 inline constexpr std::size_t kDmaFifoDepthVectors = @FTLPU_DMA_FIFO_DEPTH@;
+inline constexpr bool kDdrBankTiming = @FTLPU_DDR_BANKED@;
+inline constexpr std::uint64_t kDdrClockHz = @DDR_CLOCK@ULL * 1000000;
+inline constexpr std::uint64_t kDdrBytesPerSecond = @DDR_RATE@ULL * 1000000;
+inline constexpr std::size_t kDdrReadLatency = @DDR_READ@;
+inline constexpr std::size_t kDdrWriteLatency = @DDR_WRITE@;
+inline constexpr std::size_t kDdrReadJitter = @DDR_READ_JITTER@;
+inline constexpr std::size_t kDdrWriteJitter = @DDR_WRITE_JITTER@;
+inline constexpr std::size_t kDdrQueueDepth = @DDR_DEPTH@;
+inline constexpr std::uint64_t kDdrSeed = @DDR_SEED@ULL;
 inline constexpr std::size_t kProgramLoadBusBytesPerCycle = @FTLPU_PROGRAM_BUS_BYTES@;
 inline constexpr std::size_t kProgramLoadRouteLatencyCycles = @FTLPU_PROGRAM_ROUTE_LATENCY@;
 inline constexpr std::size_t kProgramLoadImemWriteIiCycles = @FTLPU_PROGRAM_WRITE_II@;

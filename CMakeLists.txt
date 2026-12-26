@@ -282,6 +282,8 @@ ftlpu_add_test(c2c_test tests/subsystem/c2c/dual_chip_test.cpp
     subsystem.c2c.dual_chip subsystem c2c fast)
 ftlpu_add_test(c2c_dma_ddr4_test tests/subsystem/c2c/dma_ddr4_test.cpp
     subsystem.c2c.dma_ddr4 subsystem c2c dma ddr4 fast)
+ftlpu_add_test(ddr_bank_timing_test tests/subsystem/c2c/ddr_bank_timing_test.cpp
+    subsystem.c2c.ddr_bank_timing subsystem c2c dma ddr4 fast)
 ftlpu_add_test(stream_topology_test tests/subsystem/system/stream_topology_test.cpp
     subsystem.topology.stream subsystem topology fast)
 ftlpu_add_test(passive_vxm_bridge_test tests/subsystem/system/passive_vxm_bridge_test.cpp
