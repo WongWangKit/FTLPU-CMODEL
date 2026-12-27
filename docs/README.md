@@ -1,5 +1,9 @@
 # Documentation layout
 
+- [Distributed DMA and DDR](distributed_axi.zh-CN.md) describes the opt-in LPU32 endpoints,
+  the shared BANKED controller and the baseline interface.
+  [Migration tests](dma_hz_validation.zh-CN.md) lists the tested modes and their limits.
+
 - [Experimental NVX2 column programs](vxm_columns.zh-CN.md) covers opt-in builds, the ISA, SR timing and hardware limits.
 
 - [FU programs and issue paths](fu_instruction_frontends.zh-CN.md) covers MXM, MEM, VXM, SXM and MoE.

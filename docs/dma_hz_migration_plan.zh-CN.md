@@ -1,6 +1,8 @@
 # 从 dma_hz 向 main 迁移 DMA 与 DDR 功能
 
-2026-12-27 · CModel 本地分支 `codex/dma-hz-port` · 评审计划，尚未迁入产品代码
+2026-12-27 · CModel 本地分支 `codex/dma-hz-port` · 迁移前的评审快照
+
+下文保留制定计划时的版本和实测值。实现和当前开关见[分布式 AXI 功能参考](distributed_axi.zh-CN.md)。按后续要求，旧 DMA 专属测试只在基线模式注册。最终交付范围和结果见[迁移验收记录](dma_hz_validation.zh-CN.md)。
 
 **建议保留 main 的 DDR 控制器，先增加能原子接收整笔突发事务的接口，再接入数据 DMA、指令 DMA 和 Peer。** 最新 main 已移植源分支的 Bank 命令时序。如果直接替换 `ddr4.hpp`，会丢失 MAX 宽向量、部分带宽计量和现有的地址准入约束。首批交付建议只在两份现有 LPU32 配置上显式启用新端点，保留默认路径。
 
