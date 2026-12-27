@@ -21,7 +21,8 @@ int main() try
     for (std::size_t i=0;i<hw::kPhysicalVectorBytes;++i)
         vector.payload[i/hw::kLanesPerTile][i%hw::kLanesPerTile]=static_cast<std::uint8_t>(i+1);
     constexpr auto beatBytes = hw::kC2cBytesPerStreamPerCycle;
-    C2cLink link({beatBytes,0,1});
+    const C2cLinkConfig linkConfig{beatBytes,0,1};
+    C2cLink link(linkConfig);
     link.send(vector);
     const auto beats=(hw::kPhysicalVectorBytes+beatBytes-1)/beatBytes;
     for (std::size_t i=0;i<beats;++i) {
@@ -30,9 +31,20 @@ int main() try
         require(!link.can_send(),"C2C released credit before the whole vector was consumed");
     }
     const auto received=link.pop_received();
-    require(received.payload==vector.payload && received.vector_tag==91 && link.can_send(),
-        "C2C reassembly or credit return failed");
+    require(received.payload==vector.payload && received.vector_tag==91, "C2C reassembly failed");
+    for (std::size_t t=0;t<linkConfig.credit_latency_cycles;++t) {
+        require(!link.can_send(),"C2C returned credit before its registered edge");
+        link.tick();
+    }
+    require(link.can_send(),"C2C credit return failed");
     Ddr4Config config;
+    // Isolate serialization from open-row and refresh timing. Real BANKED
+    // timing is checked by the burst and DDR bank tests.
+#if FTLPU_DETAILED_DMA
+    config.ideal=true;
+#else
+    config.bank_timing=false;
+#endif
     config.beat_bytes=beatBytes;config.read_latency_cycles=0;config.write_latency_cycles=0;
     config.read_latency_jitter_cycles=0;config.write_latency_jitter_cycles=0;
     config.transfer_channels=1;
@@ -55,10 +67,14 @@ int main() try
     concurrent.initialize_vector(0x1000,vector);
     concurrent.initialize_vector(0x1100,vector);
     const auto first=concurrent.request_read(0x1000,0);
-    const auto second=concurrent.request_read(0x1100,0);
+    auto second = config.bank_timing ? Ddr4Model::RequestId{} : concurrent.request_read(0x1100,0);
+    if (config.bank_timing)
+        require(!concurrent.can_accept_request(0),"same address lane accepted two AR in one tick");
     for (std::size_t i=0;i<2*beats;++i) {
         const auto before=concurrent.read_bytes_transferred();
         concurrent.tick();
+        if (i==0 && config.bank_timing)
+            second=concurrent.request_read(0x1100,0);
         require(concurrent.read_bytes_transferred()-before<=beatBytes,
             "pending requests multiplied one C2C lane's beat bandwidth");
         if (i+1<2*beats)
