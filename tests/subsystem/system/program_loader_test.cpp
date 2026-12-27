@@ -1,8 +1,10 @@
 #include "ftlpu/system/c2c_dma_system.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <string_view>
 
 using namespace ftlpu;
 
@@ -87,14 +89,14 @@ void compare(C2cDmaSystem& system, const ProgramImage& image,
 }
 
 ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
-    bool weight_reads = false)
+    bool weight_reads = false, std::uint64_t source = 3)
 {
     auto system = std::make_unique<C2cDmaSystem>(ddr_config(), depth,
         SystemHardwareConfiguration{}, config);
     auto& loader = system->program_loader();
     const auto bytes = mem_image_bytes(160);
-    stage(*system, 3, bytes); // Deliberately unaligned DDR source.
-    loader.submit({{3, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
+    stage(*system, source, bytes); // Include unaligned and 4 KiB crossing legacy images.
+    loader.submit({{source, IcuMacroQueueKind::Mem, 0, bytes.size()}}, system->cycle());
     C2cDmaEngine weights(system->ddr4(), 16);
     if (weight_reads) weights.issue(C2cDmaInstruction::Load(0x10000, 120));
     loader.start(); // Early start must stay held until every gate is satisfied.
@@ -128,7 +130,8 @@ ProgramLoadStatistics sweep(ProgramLoadConfig config, std::size_t depth = 16,
     require(*stats.images[0].source_done <= *stats.images[0].image_committed,
         "source_done occurred after image_committed");
     require(*stats.frontend_ready > *stats.all_images_committed, "prefetch did not consume time");
-    require(stats.effective_bytes == bytes.size() && stats.dma_bytes == 1920
+    const auto physical = AxiProfile::distributed && source % 32 ? 1952u : 1920u;
+    require(stats.effective_bytes == bytes.size() && stats.dma_bytes == physical
         && stats.written_words == 160, "incorrect physical transfer accounting");
     loader.set_dependencies_ready(true);
     const auto start = system->cycle();
@@ -276,6 +279,9 @@ int main() try
     config.route_latency_cycles = config.imem_write_ii_cycles
         = config.imem_write_commit_latency_cycles = 1;
     const auto baseline = sweep(config);
+    require(sweep(config,16,false,0x1000).dma_bytes==1920,"aligned image traffic changed");
+    if(AxiProfile::distributed)
+        require(sweep(config,16,false,4093).dma_bytes==1952,"4 KiB split did not cover byte range");
     const auto configured = sweep(ProgramLoadConfig{}, hw::config::kDmaFifoDepthVectors);
     std::cout << "configured_load_cycles="
         << *configured.all_images_committed - *configured.request_accepted
@@ -361,7 +367,9 @@ int main() try
     auto mixed=a;mixed.storage=ProgramStorage::Barr;mixed.byte_count=0;mixed.generation=1;
     rejects([&]{loader.submit({a,qctl,mixed},0);});
     require(system->cycle() == 0, "validation advanced physical time");
-    loader.submit({a,b}, system->cycle());
+    auto dependent = b;
+    dependent.wait_for_previous = AxiProfile::distributed;
+    loader.submit({a,dependent}, system->cycle());
     rejects([&] { loader.submit({a}, system->cycle()); });
     rejects([&] { system->chip().icu().mem_iq(0).read_raw_imem(0); });
     while (!loader.ready_to_start()) {
@@ -396,6 +404,31 @@ int main() try
     for(std::size_t n=0;!safe.kernel_done();++n) {require(n<100,"Native kernel failed to drain");system->tick();}
     require(!safe.busy() && safe.can_load_program(),"completed kernel cannot switch");
     const auto done=safe.statistics().kernel_done_cycle;
+    // Rejection must leave the previous, completed program intact.
+    require(longImage.transport_abi == (AxiProfile::distributed ? AxiProfile::abi() : 0),
+        "unexpected transport ABI for a locally generated image");
+    const auto reject_transport = [&](std::uint64_t abi) {
+        auto wrong = longImage;
+        wrong.transport_abi = abi;
+        const auto generation = safe.last_generation();
+        const auto cycle = system->cycle();
+        const auto traffic = system->ddr4().bytes_transferred();
+        bool rejected = false;
+        try {
+            safe.submit({wrong}, cycle);
+        } catch (const std::invalid_argument& ex) {
+            rejected = std::string_view(ex.what()).find("transport ABI") != std::string_view::npos;
+        }
+        require(rejected, "missing or mismatched transport ABI was not rejected");
+        require(system->cycle() == cycle && safe.last_generation() == generation &&
+                safe.can_load_program() && safe.statistics().kernel_done_cycle == done &&
+                safe.statistics().request_accepted == accepted && safe.dma().drained() &&
+                system->ddr4().bytes_transferred() == traffic &&
+                system->chip().icu().read_program_image(longImage) == nativeBytes,
+            "transport ABI rejection changed the old program or started a transfer");
+    };
+    reject_transport(AxiProfile::abi() ^ 1);
+    if (AxiProfile::distributed) reject_transport(0);
     // Returned DMA vectors and unconsumed DDR responses remain live resources.
     auto& data=system->dma(Hemisphere::East);data.issue(C2cDmaInstruction::Load(0x8000,1));
     while(!data.idle()) system->tick();

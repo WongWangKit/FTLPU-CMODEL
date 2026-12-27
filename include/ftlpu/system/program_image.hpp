@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/icu/macro_bitstream_decoder.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include <limits>
 #include <tuple>
 namespace ftlpu {
@@ -14,6 +15,9 @@ struct ProgramImage {
     std::size_t physical_word_bytes{0};
     std::uint32_t end_cycle{0};
     std::uint64_t generation{0};
+    // Host manifest only, not part of an instruction word.
+    std::uint64_t transport_abi{AxiProfile::distributed ? AxiProfile::abi() : 0};
+    bool wait_for_previous{};
     std::size_t word_bytes() const noexcept {
         if (physical_word_bytes) return physical_word_bytes;
         switch(storage) {
