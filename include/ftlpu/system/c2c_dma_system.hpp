@@ -9,8 +9,7 @@
 
 namespace ftlpu {
 
-// One chip with a DMA-controlled external C2C port on each hemisphere.
-// Both DMA engines share the modeled DDR4 command/data interface.
+// One physical clock, shared I+D service. Peer links attach independently.
 class C2cDmaSystem {
 public:
     explicit C2cDmaSystem(
@@ -32,6 +31,13 @@ public:
         for (std::size_t index = 0; index < hw::kHemispheres; ++index) {
             const auto hemisphere = static_cast<Hemisphere>(index);
             chip_.attach_c2c_dma(hemisphere, dmas_[index]);
+#if FTLPU_DETAILED_DMA
+            chip_.icu().rx_windows_[index] = &chip_.loads(hemisphere);
+            chip_.c2c_endpoint(hemisphere).rx().windows_ = &chip_.loads(hemisphere);
+            dmas_[index].window_owns_port_ = [this, hemisphere](std::size_t port) {
+                return chip_.loads(hemisphere).owns_port(port);
+            };
+#endif
         }
     }
 
@@ -49,6 +55,93 @@ public:
     {
         return dmas_[hemisphere_index(hemisphere)];
     }
+
+    // Both helpers below program existing iMEM queues. Reject a late plan
+    // before reserving a commit owner or appending half of the queue pair.
+    void check_receive_setup(Hemisphere h, std::size_t queue, std::size_t words,
+                             bool independent = false) {
+        auto& icu=chip_.icu();
+        auto& mem=independent ? icu.mem_transport_iq(queue) : icu.mem_iq(queue);
+        auto& rx=icu.c2c_rx_iq(h);
+        if(icu.program_loading() || mem.cycle() || rx.cycle() ||
+           !mem.accepts_native_append() || !rx.accepts_native_append() ||
+           mem.imem_occupancy()+words>InstructionControlUnit::MemIcu::imem_depth ||
+           rx.imem_occupancy()>=InstructionControlUnit::C2cRxIcu::imem_depth)
+            throw std::logic_error("plan requires idle, writable MEM and RX queues with space");
+    }
+
+#if FTLPU_DETAILED_DMA
+    // Link a timed native MEM write to the real RX queue. No host SRAM copy.
+    // The completion below is distinct from the AXI source completion.
+    void submit_load(Hemisphere h, NativeWindow w, std::uint64_t address,
+                     std::size_t row, std::size_t stride=32, std::size_t row_step=1) {
+        if(hemisphere_index(h)>=hw::kHemispheres || !AxiProfile::distributed || address%32 || !stride || stride%32 ||
+            w.port>=dma(h).stream_count() || !row_step || chip_.icu().program_loading())
+            throw std::invalid_argument("invalid D load binding");
+        auto& table=chip_.loads(h);
+        table.validate(w,cycle_);
+        auto depth=chip_.hardware_configuration().sram_depth_rows;
+        if(row>=depth || w.quota-1>(depth-1-row)/row_step)
+            throw std::invalid_argument("invalid D load extent");
+        auto load=C2cDmaInstruction::Load(address,w.quota,stride,
+            std::uint64_t(w.sequence)<<32,w.port);
+        load.station=w.slice*7/hw::kMemSliceColumns;
+        // RX consumes its port in FIFO order. Check ownership and credits before
+        // allocating a MEM commit slot, touching iMEM, or advancing the sequence.
+        dma(h).validate_issue(load, true);
+        auto& icu=chip_.icu();
+        if (icu.program_generation() && w.generation != icu.program_generation())
+            throw std::logic_error("native load does not match active program generation");
+        if (!chip_.mem_array(h).routing_bank_available(w.slice, w.bank))
+            throw std::logic_error("native load conflicts with MEM bank owner");
+        const auto sr=AxiProfile::data_sr(w.port);
+        // The engine cannot see a descriptor still in local ICU storage.
+        // Decode headers only, never mistake a continuation for an opcode.
+        const auto& descriptors = icu.c2c_dma_iq(h);
+        for (std::size_t pc = 0; pc < descriptors.imem_occupancy(); ++pc) {
+            const auto word = descriptors.read_committed_imem(pc);
+            if (detail::raw_icu_opcode(word) != isa::IcuCommandOpcode::Instruction) continue;
+            const auto route = C2cIcuPacketCodec::decode_dma_route(word);
+            if (route.lane == w.port && route.direction == C2cDmaDirection::Ddr4ToC2c)
+                throw std::logic_error("native window conflicts with an existing raw DMA load");
+            ++pc;
+        }
+        // A previously queued RX can consume a window's head beat even with
+        // MEM notifications disabled. Count only this D port, excluding Peer.
+        auto& rx_queue = icu.c2c_rx_iq(h);
+        std::size_t paired = 0;
+        for (const auto& r : table.pending()) paired += r.window.port == w.port;
+        for (std::size_t pc = 0; pc < rx_queue.imem_occupancy(); ++pc) {
+            const auto word = rx_queue.read_committed_imem(pc);
+            if (detail::raw_icu_opcode(word) != isa::IcuCommandOpcode::Instruction) continue;
+            const auto prior = C2cIcuPacketCodec::decode_rx(word);
+            if (prior.lane != w.port || prior.fabric_stream >= AxiProfile::peer_sr(0)) continue;
+            if (!paired) throw std::logic_error("native window conflicts with an existing raw RX");
+            --paired;
+        }
+        if (chip_.c2c_endpoint(h).rx().pending_on_port(w.port))
+            throw std::logic_error("native window conflicts with an existing direct RX");
+        const auto q=InstructionControlUnit::mem_queue(h,w.slice,w.bank);
+        // A compute HOLD stops the normal MEM PC. Its page-in must run on
+        // the separate owned transport queue, or the barrier waits on itself.
+        const bool independent=icu.transport_overlap_enabled();
+        check_receive_setup(h,q,2,independent);
+        const auto pc=(independent ? icu.mem_transport_iq(q) : icu.mem_iq(q)).imem_occupancy();
+        auto write=MemInstruction::Write(row,StreamId::West(sr));
+        auto rx=C2cInstruction::Receive(w.port,h,w.slice,w.bank,true,row,w.quota,row_step,sr);
+        const auto rx_packet = C2cIcuPacketCodec::encode(C2cRxIcuInstruction::FromEndpoint(h,rx));
+        const auto packet=InstructionControlUnit::encode_mem_synchronized_packet(
+            w.quota,sr,w.distance(),row_step,write);
+        icu.check_mem_transport_owner(q, pc, w.generation, w.sequence, independent);
+        chip_.mem_array(h).configure_transport_commit(w.generation,w.sequence,w.slice,w.bank,w.quota);
+        icu.configure_mem_transport_owner(q,pc,w.generation,w.sequence,independent);
+        if (independent) icu.push_mem_transport_synchronized_raw(q,packet);
+        else icu.push_mem_synchronized_raw(q,packet);
+        rx_queue.push_encoded_c2c_endpoint_packet(rx_packet);
+        table.arm(w,cycle_);
+        dma(h).enqueue_validated(load);
+    }
+#endif
 
     std::size_t cycle() const noexcept { return cycle_; }
     ProgramLoader& program_loader() noexcept { return program_loader_; }

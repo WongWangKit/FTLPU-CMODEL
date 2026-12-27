@@ -25,6 +25,7 @@ public:
         in_flight_.clear();
         rx_ready_.clear();
         outstanding_vectors_ = 0;
+        credits_.clear();
         cycle_ = 0;
     }
 
@@ -72,7 +73,8 @@ public:
         }
         auto vector = std::move(rx_ready_.front());
         rx_ready_.pop_front();
-        --outstanding_vectors_;
+        if(config_.credit_latency_cycles) credits_.push_back(cycle_+config_.credit_latency_cycles);
+        else --outstanding_vectors_;
         return vector;
     }
 
@@ -102,6 +104,9 @@ public:
         }
 
         ++cycle_;
+        while(!credits_.empty() && credits_.front()<=cycle_) {
+            --outstanding_vectors_; credits_.pop_front();
+        }
     }
 
 private:
@@ -133,6 +138,7 @@ private:
     std::optional<SerializingTransfer> serializing_{};
     std::deque<InFlightTransfer> in_flight_{};
     std::deque<C2cVector> rx_ready_{};
+    std::deque<std::size_t> credits_;
     std::size_t outstanding_vectors_{0};
     std::size_t cycle_{0};
 };

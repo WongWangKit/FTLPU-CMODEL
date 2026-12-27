@@ -561,6 +561,12 @@ public:
     }
 
     bool raw_macro_mode() const noexcept { return raw_macro_mode_ || !pending_mem_macros_.empty(); }
+    bool accepts_native_append() const {
+        if (launched_ || !raw_imem_.empty() || raw_macro_mode()) return false;
+        if constexpr (QueueRole == IcuQueueRole::Mem)
+            validate_imem_packet_boundary(imem_.size());
+        return true;
+    }
     void reserve_task_queue(bool output=false) {
         if(cycle_ || issued_count_)throw StaticScheduleError("reserving a queue after execution");
         task_owned_=true;task_running_=task_preparing_=false;task_output_queue_=output;

@@ -265,6 +265,8 @@ struct C2cDmaIcuInstruction {
         const C2cDmaInstruction& instruction,
         std::uint32_t sync_tag = std::numeric_limits<std::uint32_t>::max())
     {
+        if(instruction.indexed || instruction.station)
+            throw std::invalid_argument("indexed load/placement requires an AXI manifest, not a legacy packet");
         auto result = C2cDmaIcuInstruction {instruction.direction,
             endpoint_hemisphere, instruction.stream_index,
             instruction.ddr4_address, instruction.vector_count,
@@ -411,17 +413,30 @@ public:
         return packet;
     }
 
+    struct DmaRoute {
+        C2cDmaDirection direction;
+        Hemisphere hemisphere;
+        std::size_t lane;
+    };
+
+    // Ownership is known from the first physical word. A conflicting
+    // descriptor must not leave a dangling header in the local iMEM.
+    static DmaRoute decode_dma_route(const C2cEndpointIcuPacket& header)
+    {
+        if (read(header, 0, 2) != 0 || !zero(header, 55, 96))
+            throw std::invalid_argument("C2C DMA packet has non-zero reserved bits");
+        return {read(header, 2, 1) == 0
+                    ? C2cDmaDirection::Ddr4ToC2c : C2cDmaDirection::C2cToDdr4,
+                decode_hemisphere(read(header, 3, 1)),
+                static_cast<std::size_t>(read(header, 4, 3))};
+    }
+
     static C2cDmaIcuInstruction decode_dma(const C2cDmaIcuPacket& packet)
     {
-        if (read(packet.words[0], 0, 2) != 0
-            || !zero(packet.words[0], 55, 96)
-            || !zero(packet.words[1], 64, 95)
+        const auto [direction, hemisphere, lane] = decode_dma_route(packet.words[0]);
+        if (!zero(packet.words[1], 64, 95)
             || read(packet.words[1], 95, 1) != 1)
             throw std::invalid_argument("C2C DMA packet has non-zero reserved bits");
-        const auto direction = read(packet.words[0], 2, 1) == 0
-            ? C2cDmaDirection::Ddr4ToC2c : C2cDmaDirection::C2cToDdr4;
-        const auto hemisphere = decode_hemisphere(read(packet.words[0], 3, 1));
-        const auto lane = read(packet.words[0], 4, 3);
         const auto address = read(packet.words[1], 0, 64);
         const auto count = read(packet.words[0], 7, 16) + 1;
         const auto stride = read(packet.words[0], 23, 16);

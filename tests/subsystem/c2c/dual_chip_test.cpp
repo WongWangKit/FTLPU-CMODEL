@@ -1,3 +1,4 @@
+#include "ftlpu/c2c/axi_profile.hpp"
 #include "ftlpu/c2c/slice.hpp"
 #include "ftlpu/icu/instruction.hpp"
 #include "ftlpu/icu/location.hpp"
@@ -166,7 +167,7 @@ void test_tx_diagonal_pipeline_emits_one_vector_per_cycle()
 
 void test_link_credit_and_serialization()
 {
-    auto link = C2cLink(C2cLinkConfig {8, 2, 1});
+    auto link = C2cLink(C2cLinkConfig {8, 2, 1, 0});
     auto vector = C2cVector {};
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -188,9 +189,77 @@ void test_link_credit_and_serialization()
     require(link.can_send(), "C2C RX pop did not return link credit");
 }
 
+#if FTLPU_DETAILED_DMA
+void test_peer_drain_includes_both_links_and_credits()
+{
+    auto dual = std::make_unique<DualChipC2cSystem>(
+        C2cLinkConfig{hw::kPhysicalVectorBytes, 2, 1, 1});
+    auto& out = dual->link_0_to_1(Hemisphere::East, 1);
+    auto& back = dual->link_1_to_0(Hemisphere::West, 1);
+    auto check_drain = [&](bool expected) {
+        for (unsigned side = 0; side < 2; ++side) {
+            auto& system = dual->system(side);
+            require(system.can_load_program() == expected &&
+                    system.chip().common_transport_resources_drained() == expected,
+                    "Peer flight, unread data or credit crossed a program boundary");
+            require(!system.ddr4().bytes_transferred(), "Peer used local DDR bandwidth");
+        }
+    };
+    check_drain(true);
+    out.send(make_vector(7, 4));
+    back.send(make_vector(97, 5));
+    for (int t = 0; t < 3; ++t) {
+        check_drain(false);
+        require(!out.can_send() && !back.can_send() && !out.receive_ready() &&
+                !back.receive_ready(), "Peer credit or data became visible too soon");
+        dual->tick();
+    }
+    require(out.receive_ready() && back.receive_ready(), "bidirectional Peer did not deliver");
+    check_drain(false);
+    require(out.pop_received().payload == make_vector(7, 4).payload, "P1 return mismatch");
+    dual->tick();
+    require(out.can_send() && !back.can_send(), "opposite Peer credits were coupled");
+    check_drain(false);
+    require(back.pop_received().payload == make_vector(97, 5).payload, "P1 reverse mismatch");
+    check_drain(false);
+    dual->tick();
+    check_drain(true);
+}
+
+void test_peer_dispatch_rejects_bad_routes()
+{
+    constexpr auto east = Hemisphere::East;
+    for (unsigned lane : {6u, 7u}) {
+        auto dual = std::make_unique<DualChipC2cSystem>();
+        auto& icu = dual->chip(0).icu();
+        bool rejected = false;
+        try {
+            icu.enqueue_c2c_receive(east, lane, east, 0, 0, false, 0, 1, 1, 24 + lane);
+            dual->tick();
+        } catch (const std::invalid_argument& e) {
+            rejected = std::string(e.what()).find("native Peer") != std::string::npos;
+        }
+        require(rejected, "legacy D6/D7 route was mapped onto Peer");
+    }
+    auto dual = std::make_unique<DualChipC2cSystem>();
+    auto& icu = dual->chip(0).icu();
+    const auto packet = C2cIcuPacketCodec::encode(C2cTxIcuInstruction::Send(
+        east, 0, AxiProfile::peer_sr(0), 1, 42, C2cMemNotifyRoute::Mem(east, 16, 0)));
+    bool rejected = false;
+    try {
+        icu.enqueue_c2c_tx_raw(east, packet);
+    } catch (const std::invalid_argument& e) {
+        rejected = std::string(e.what()).find("Peer TX") != std::string::npos;
+    }
+    require(rejected && !icu.c2c_tx_iq(east).imem_occupancy(),
+            "unsupported synchronized Peer TX entered the queue");
+}
+#endif
+
 void test_dual_chip_rx_notifies_mem_and_writes_sram()
 {
-    constexpr auto kStream = 5U;
+    constexpr auto kStream = AxiProfile::distributed ? 1U : 5U;
+    constexpr auto kFabric = AxiProfile::distributed ? AxiProfile::peer_sr(kStream) : kStream;
     constexpr auto kSourceSlice = 48U;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kSourceRow = 23U;
@@ -229,12 +298,12 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     source.icu().enqueue_mem(
         source_queue,
-        MemInstruction::Read(kSourceRow, StreamId::East(kStream)));
-    source.icu().enqueue_c2c_send(Hemisphere::East, kStream);
+        MemInstruction::Read(kSourceRow, StreamId::East(kFabric)));
+    source.icu().enqueue_c2c_send(Hemisphere::East, kStream, 1, kFabric);
 
     destination.icu().enqueue_c2c_receive(
         Hemisphere::West,
-        kStream, Hemisphere::West, kTargetSlice);
+        kStream, Hemisphere::West, kTargetSlice, 0, true, 0, 1, 1, kFabric);
     destination.icu().enqueue_control(
         IcuLocation::Mem(Hemisphere::West, kTargetSlice),
         IcuControlInstruction::Sync());
@@ -243,7 +312,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
         kRxToTargetNops);
     destination.icu().enqueue_mem(
         target_queue,
-        MemInstruction::Write(kTargetRow, StreamId::West(kStream)));
+        MemInstruction::Write(kTargetRow, StreamId::West(kFabric)));
 
     bool observed_sync_wait = false;
     bool observed_sync_release = false;
@@ -258,9 +327,16 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     require(observed_sync_wait, "destination MEM did not wait on C2C receive");
     require(observed_sync_release, "C2C receive did not notify destination MEM ICU");
-    require(source.c2c_endpoint(Hemisphere::East).tx().idle(),
+#if FTLPU_DETAILED_DMA
+    auto& sender = source.peer_endpoint(Hemisphere::East, kStream);
+    auto& receiver = destination.peer_endpoint(Hemisphere::West, kStream);
+#else
+    auto& sender = source.c2c_endpoint(Hemisphere::East);
+    auto& receiver = destination.c2c_endpoint(Hemisphere::West);
+#endif
+    require(sender.tx().idle(),
         "C2C TX did not finish four-tile gather");
-    require(destination.c2c_endpoint(Hemisphere::West).rx().idle(),
+    require(receiver.rx().idle(),
         "C2C RX did not finish four-tile replay");
 
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
@@ -285,7 +361,8 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
 void test_dual_hemisphere_endpoints_transfer_in_parallel()
 {
-    constexpr auto kStream = 7U;
+    constexpr auto kStream = AxiProfile::distributed ? 0U : 7U;
+    constexpr auto kFabric = AxiProfile::distributed ? AxiProfile::peer_sr(kStream) : kStream;
     constexpr auto kSourceSlice = 48U;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kTargetGroup =
@@ -332,13 +409,13 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         source.icu().enqueue_mem(
             source_queue,
             MemInstruction::Read(
-                kSourceRows[source_index], StreamId::East(kStream)));
-        source.icu().enqueue_c2c_send(source_hemisphere, kStream);
+                kSourceRows[source_index], StreamId::East(kFabric)));
+        source.icu().enqueue_c2c_send(source_hemisphere, kStream, 1, kFabric);
         destination.icu().enqueue_c2c_receive(
             destination_hemisphere,
             kStream,
             destination_hemisphere,
-            kTargetSlice);
+            kTargetSlice, 0, true, 0, 1, 1, kFabric);
         destination.icu().enqueue_control(
             IcuLocation::Mem(destination_hemisphere, kTargetSlice),
             IcuControlInstruction::Sync());
@@ -346,7 +423,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         destination.icu().enqueue_mem(
             target_queue,
             MemInstruction::Write(
-                kTargetRows[source_index], StreamId::West(kStream)));
+                kTargetRows[source_index], StreamId::West(kFabric)));
     }
 
     for (std::size_t cycle = 0; cycle < 24; ++cycle) system->tick();
@@ -380,6 +457,10 @@ try {
     test_rx_diagonal_pipeline_accepts_one_vector_per_cycle();
     test_tx_diagonal_pipeline_emits_one_vector_per_cycle();
     test_link_credit_and_serialization();
+#if FTLPU_DETAILED_DMA
+    test_peer_drain_includes_both_links_and_credits();
+    test_peer_dispatch_rejects_bad_routes();
+#endif
     test_dual_chip_rx_notifies_mem_and_writes_sram();
     test_dual_hemisphere_endpoints_transfer_in_parallel();
     return 0;

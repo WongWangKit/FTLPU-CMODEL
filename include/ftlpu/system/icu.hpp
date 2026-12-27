@@ -2,6 +2,7 @@
 #include <set>
 
 #include "ftlpu/c2c/dma.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include "ftlpu/system/program_image.hpp"
 #include "ftlpu/c2c/icu_instruction.hpp"
 #include "ftlpu/c2c/slice.hpp"
@@ -929,17 +930,12 @@ public:
         Hemisphere endpoint_hemisphere,
         C2cInstruction instruction)
     {
-        const auto endpoint = hemisphere_index(endpoint_hemisphere);
         if (instruction.opcode == C2cOpcode::Send) {
-            c2c_tx_queues_[endpoint].push_encoded_c2c_endpoint_packet(
-                C2cIcuPacketCodec::encode(
-                    C2cTxIcuInstruction::FromEndpoint(
-                        endpoint_hemisphere, instruction)));
+            enqueue_c2c_tx_raw(endpoint_hemisphere, C2cIcuPacketCodec::encode(
+                C2cTxIcuInstruction::FromEndpoint(endpoint_hemisphere, instruction)));
         } else {
-            c2c_rx_queues_[endpoint].push_encoded_c2c_endpoint_packet(
-                C2cIcuPacketCodec::encode(
-                    C2cRxIcuInstruction::FromEndpoint(
-                        endpoint_hemisphere, instruction)));
+            enqueue_c2c_rx_raw(endpoint_hemisphere, C2cIcuPacketCodec::encode(
+                C2cRxIcuInstruction::FromEndpoint(endpoint_hemisphere, instruction)));
         }
     }
 
@@ -993,10 +989,8 @@ public:
         Hemisphere endpoint_hemisphere,
         C2cDmaInstruction instruction)
     {
-        c2c_dma_queues_[hemisphere_index(endpoint_hemisphere)]
-            .push_encoded_c2c_dma_packet(C2cIcuPacketCodec::encode(
-                C2cDmaIcuInstruction::FromDma(
-                    endpoint_hemisphere, instruction)));
+        enqueue_c2c_dma_raw(endpoint_hemisphere, C2cIcuPacketCodec::encode(
+            C2cDmaIcuInstruction::FromDma(endpoint_hemisphere, instruction)));
     }
 
     // Raw local-iMEM ingress used by software paging. Packets are decoded at
@@ -1007,6 +1001,9 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_tx(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
+        if (AxiProfile::distributed && instruction.notify.enabled &&
+            instruction.fabric_stream >= AxiProfile::peer_sr(0))
+            throw std::invalid_argument("Peer TX has no synchronized MEM read port");
         c2c_tx_queues_[hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_endpoint_packet(packet);
     }
@@ -1017,6 +1014,12 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_rx(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
+#if FTLPU_DETAILED_DMA
+        const auto* windows = rx_windows_[hemisphere_index(endpoint_hemisphere)];
+        if (windows && instruction.fabric_stream < AxiProfile::peer_sr(0) &&
+            windows->owns_port(instruction.lane))
+            throw std::logic_error("raw RX conflicts with a pending native window");
+#endif
         c2c_rx_queues_[hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_endpoint_packet(packet);
     }
@@ -1027,6 +1030,9 @@ public:
         const auto instruction = C2cIcuPacketCodec::decode_dma(packet);
         require_c2c_packet_hemisphere(endpoint_hemisphere,
             instruction.endpoint_hemisphere);
+#if FTLPU_DETAILED_DMA
+        check_dma_window(endpoint_hemisphere, instruction.direction, instruction.lane);
+#endif
         c2c_dma_queues_[hemisphere_index(endpoint_hemisphere)]
             .push_encoded_c2c_dma_packet(packet);
     }
@@ -1072,6 +1078,11 @@ public:
     {
         const auto endpoint = hemisphere_index(endpoint_hemisphere);
         if (!pending_c2c_dma_raw_words_[endpoint].has_value()) {
+#if FTLPU_DETAILED_DMA
+            const auto route = C2cIcuPacketCodec::decode_dma_route(word);
+            require_c2c_packet_hemisphere(endpoint_hemisphere, route.hemisphere);
+            check_dma_window(endpoint_hemisphere, route.direction, route.lane);
+#endif
             c2c_dma_queues_[endpoint].push_encoded_c2c_dma_word(word);
             pending_c2c_dma_raw_words_[endpoint] = word;
             return;
@@ -1261,16 +1272,23 @@ public:
     bool common_barrier_holding() const noexcept { return common_barriers_.holding(); }
     void set_transport_overlap_enabled(bool enabled) { transport_overlap_enabled_ = enabled; }
     bool transport_overlap_enabled() const noexcept { return transport_overlap_enabled_; }
-    void configure_mem_transport_owner(std::size_t queue, std::size_t pc,
-        std::uint64_t generation, std::uint32_t launch, bool transport_store = true)
+    void check_mem_transport_owner(std::size_t queue, std::size_t pc,
+        std::uint64_t generation, std::uint32_t launch, bool transport_store) const
     {
         if (queue >= kMemQueues || !generation || !launch
             || mem_transport_owner_count_ >= 65535)
             throw std::invalid_argument("invalid or oversized MEM transport owner table");
+        const auto& owners = transport_store ? mem_transport_owners_ : mem_native_owners_;
+        if (!owners.empty() && owners[queue].contains(pc))
+            throw std::invalid_argument("duplicate MEM transport descriptor owner");
+    }
+    void configure_mem_transport_owner(std::size_t queue, std::size_t pc,
+        std::uint64_t generation, std::uint32_t launch, bool transport_store = true)
+    {
+        check_mem_transport_owner(queue, pc, generation, launch, transport_store);
         auto& owners=transport_store ? mem_transport_owners_ : mem_native_owners_;
         if (owners.empty()) owners.resize(kMemQueues);
-        if (!owners[queue].emplace(pc, TransportOwner{generation, launch}).second)
-            throw std::invalid_argument("duplicate MEM transport descriptor owner");
+        owners[queue].emplace(pc, TransportOwner{generation, launch});
         ++mem_transport_owner_count_;
     }
     void configure_queue_completion_events(std::uint64_t generation,
@@ -1400,7 +1418,8 @@ public:
         std::array<Mxm, kMxmQueues>& mxms,
         std::ostream* os = nullptr,
         std::array<C2cEndpoint*, hw::kHemispheres> c2cs = {},
-        std::array<C2cDmaEngine*, hw::kHemispheres> c2c_dmas = {})
+        std::array<C2cDmaEngine*, hw::kHemispheres> c2c_dmas = {},
+        std::array<std::array<C2cEndpoint*,2>,hw::kHemispheres> peers = {})
     {
         log_cycle_header(os);
         if(!program_loading_) queue_control_pool_.begin_cycle();
@@ -1418,9 +1437,28 @@ public:
         for (std::size_t hemisphere = 0;
              hemisphere < hw::kHemispheres;
              ++hemisphere) {
+            auto bound=[&](const C2cInstruction& op) -> C2cEndpoint* {
+                // A legacy, Peer-attached side has no distinct D/P encoding.
+                // Preserve its transport endpoint rather than sending into DMA.
+                if(!AxiProfile::distributed && peers[hemisphere][0])
+                    return peers[hemisphere][0];
+                if(op.fabric_stream_index>=AxiProfile::peer_sr(0) && AxiProfile::distributed) {
+                    if(op.stream_index >= AxiProfile::peer_ports ||
+                       AxiProfile::peer_sr(op.stream_index)!=op.fabric_stream_index)
+                        throw std::invalid_argument("native Peer must use P0/SR30 or P1/SR31");
+                    if (op.opcode == C2cOpcode::Send && op.consumer.notify_mem)
+                        throw std::invalid_argument("Peer TX has no synchronized MEM read port");
+                    return peers[hemisphere][op.stream_index];
+                }
+                if(AxiProfile::distributed && (AxiProfile::data_sr(op.stream_index)!=op.fabric_stream_index ||
+                    !c2c_dmas[hemisphere] || op.stream_index>=c2c_dmas[hemisphere]->stream_count()))
+                    throw std::invalid_argument("D endpoint lane/SR mismatch");
+                return c2cs[hemisphere];
+            };
             const auto c2c_tx = program_loading_ ? decltype(c2c_tx_queues_[hemisphere].dispatch_next()){} : c2c_tx_queues_[hemisphere].dispatch_next();
             if (c2c_tx.has_value()) {
-                if (c2cs[hemisphere] == nullptr) {
+                auto* ep=bound(*c2c_tx);
+                if (!ep) {
                     throw std::logic_error(
                         "ICU issued C2C TX without an attached hemisphere endpoint");
                 }
@@ -1436,7 +1474,7 @@ public:
                             c2c_tx->consumer.mem_slice,
                             c2c_tx->consumer.mem_bank)].launch();
                 }
-                c2cs[hemisphere]->tx().issue(*c2c_tx);
+                ep->tx().issue(*c2c_tx);
                 any = true;
                 if (os != nullptr) {
                     *os << "  ICU -> C2C."
@@ -1449,11 +1487,12 @@ public:
 
             const auto c2c_rx = program_loading_ ? decltype(c2c_rx_queues_[hemisphere].dispatch_next()){} : c2c_rx_queues_[hemisphere].dispatch_next();
             if (c2c_rx.has_value()) {
-                if (c2cs[hemisphere] == nullptr) {
+                auto* ep=bound(*c2c_rx);
+                if (!ep) {
                     throw std::logic_error(
                         "ICU issued C2C RX without an attached hemisphere endpoint");
                 }
-                c2cs[hemisphere]->rx().issue(*c2c_rx);
+                ep->rx().issue_from_icu(*c2c_rx);
                 any = true;
                 if (os != nullptr) {
                     *os << "  ICU -> C2C."
@@ -1467,7 +1506,11 @@ public:
             }
 
             const auto c2c_dma =
-                program_loading_ ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next();
+                (program_loading_
+#if FTLPU_DETAILED_DMA
+                 || (c2c_dmas[hemisphere] && !c2c_dmas[hemisphere]->can_issue())
+#endif
+                 ) ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next();
             if (c2c_dma.has_value()) {
                 if (c2c_dmas[hemisphere] == nullptr) {
                     throw std::logic_error(
@@ -1979,6 +2022,15 @@ private:
     std::array<C2cTxIcu, hw::kHemispheres> c2c_tx_queues_{};
     std::array<C2cDmaIcu, hw::kHemispheres> c2c_dma_queues_{};
     std::array<C2cRxIcu, hw::kHemispheres> c2c_rx_queues_{};
+#if FTLPU_DETAILED_DMA
+    friend class C2cDmaSystem;
+    std::array<const NativeLoads*, hw::kHemispheres> rx_windows_{};
+    void check_dma_window(Hemisphere side, C2cDmaDirection direction, std::size_t lane) const {
+        const auto* windows = rx_windows_[hemisphere_index(side)];
+        if (direction == C2cDmaDirection::Ddr4ToC2c && windows && windows->owns_port(lane))
+            throw std::logic_error("raw DMA load conflicts with a pending native window");
+    }
+#endif
     std::array<std::optional<C2cEndpointIcuPacket>, hw::kHemispheres>
         pending_c2c_dma_raw_words_{};
     std::size_t barrier_latency_cycles_{hw::kIcuBarrierLatencyCycles};

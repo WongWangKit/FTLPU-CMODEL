@@ -3,6 +3,9 @@
 #include "ftlpu/c2c/instruction.hpp"
 #include "ftlpu/c2c/types.hpp"
 #include "ftlpu/core/stream_port.hpp"
+#if FTLPU_DETAILED_DMA
+#include "ftlpu/c2c/native_window.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -82,6 +85,7 @@ public:
         for (auto& pipeline : stream_pipelines_) pipeline = {};
         for (auto& completed : stream_completed_) completed.clear();
         read_requests_.clear();
+        reserved_ = {};
     }
 
     void issue(C2cInstruction instruction)
@@ -89,6 +93,10 @@ public:
         if (instruction.opcode != C2cOpcode::Send) {
             throw std::invalid_argument("C2C TX accepts only Send instructions");
         }
+#if FTLPU_DETAILED_DMA
+        if (!indexed_transport_ && instruction.consumer.notify_mem)
+            throw std::invalid_argument("Peer TX has no synchronized MEM read port");
+#endif
         const auto vector_count = instruction.vector_count;
         instruction.vector_count = 1;
         auto& queue = indexed_transport_
@@ -228,10 +236,42 @@ private:
 
             auto& queue = stream_queues_[stream];
             auto& pipeline = stream_pipelines_[stream];
-            if (!queue.empty() && !pipeline[0].has_value()) {
+            // MEM_READ_SYNC: reserve TX space before asking for a read. Waiting
+            // for tile 0 to arrive before launching the next request would
+            // serialize a whole round trip per vector. Keep Bank changes fenced
+            // until every previous return has been sampled, independently of B.
+            auto& reserved = reserved_[stream];
+            if constexpr (requires { external.tx_free(stream); }) {
+                if (reserved < queue.size() && queue[reserved].consumer.notify_mem) {
+                    const auto& op = queue[reserved];
+                    const auto& bank = op.consumer;
+                    auto same = [&](const C2cInstruction& other) {
+                        return other.consumer.notify_mem &&
+                               other.consumer.hemisphere == bank.hemisphere &&
+                               other.consumer.mem_slice == bank.mem_slice &&
+                               other.consumer.mem_bank == bank.mem_bank &&
+                               other.sync_tag == op.sync_tag;
+                    };
+                    auto used = reserved + completed.size();
+                    bool compatible = !reserved || same(queue.front());
+                    for (const auto& stage : pipeline) if (stage) {
+                        ++used;
+                        compatible &= same(stage->instruction);
+                    }
+                    if (compatible && used < external.tx_free(stream)) {
+                        publish_mem_read_request(op);
+                        ++reserved;
+                    }
+                }
+            }
+            const bool promote = !queue.empty() && !pipeline[0] &&
+                (reserved || !queue.front().consumer.notify_mem ||
+                 !requires { external.tx_free(stream); });
+            if (promote) {
                 pipeline[0] = ActiveSend {std::move(queue.front()), {}};
                 queue.pop_front();
-                publish_mem_read_request(pipeline[0]->instruction);
+                if (reserved) --reserved;
+                else publish_mem_read_request(pipeline[0]->instruction);
             }
 
             auto advance = std::array<bool, hw::kTileRows> {};
@@ -320,6 +360,7 @@ private:
         hw::kC2cStreamsPerDirection> stream_pipelines_{};
     std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection>
         stream_completed_{};
+    std::array<std::size_t, hw::kC2cStreamsPerDirection> reserved_{};
     std::deque<C2cTransmitReadRequest> read_requests_{};
 };
 
@@ -348,6 +389,24 @@ public:
 
     void issue(C2cInstruction instruction)
     {
+#if FTLPU_DETAILED_DMA
+        if (windows_ && windows_->owns_port(instruction.stream_index))
+            throw std::logic_error("direct RX conflicts with a pending native window");
+#endif
+        issue_from_icu(std::move(instruction));
+    }
+
+private:
+    friend class InstructionControlUnit;
+    friend class C2cDmaSystem;
+#if FTLPU_DETAILED_DMA
+    const NativeLoads* windows_{};
+    bool pending_on_port(std::size_t port) const {
+        return !stream_queues_.at(port).empty() || stream_active_.at(port).has_value();
+    }
+#endif
+    void issue_from_icu(C2cInstruction instruction)
+    {
         if (instruction.opcode != C2cOpcode::Receive) {
             throw std::invalid_argument("C2C RX accepts only Receive instructions");
         }
@@ -359,6 +418,7 @@ public:
         }
     }
 
+public:
     bool idle() const noexcept
     {
         const auto stream_queues_idle = std::all_of(
@@ -413,7 +473,12 @@ public:
             }
             if (active.has_value() && external.receive_ready(stream)
                 && ready(active->instruction)) {
-                auto vector = external.pop_received(stream);
+                auto vector = [&] {
+                    if constexpr (requires { external.pop_received_from_rx(stream); })
+                        return external.pop_received_from_rx(stream);
+                    else
+                        return external.pop_received(stream);
+                }();
                 auto consumer = active->instruction.consumer;
                 consumer.base_row +=
                     active->vector_index * consumer.row_stride;
@@ -483,13 +548,12 @@ public:
             auto vector = external.pop_received();
             notification = C2cReceiveNotification {
                 queue_.front().consumer,
-                queue_.front().stream_index,
+                queue_.front().fabric_stream_index,
                 queue_.front().sync_tag,
                 vector.vector_tag,
             };
-            pipeline_[0] = ActiveReceive {
-                std::move(queue_.front()), std::move(vector)};
-            queue_.pop_front();
+            pipeline_[0] = ActiveReceive {queue_.front(), std::move(vector)};
+            if(!--queue_.front().consumer.vector_count) queue_.pop_front();
         }
 
         auto output = StreamOutputPort(
@@ -501,7 +565,7 @@ public:
             }
             output.write_payload_segment(
                 tile,
-                stage->instruction.stream_index,
+                stage->instruction.fabric_stream_index,
                 stage->vector.payload[tile],
                 stage->vector.vector_tag);
         }

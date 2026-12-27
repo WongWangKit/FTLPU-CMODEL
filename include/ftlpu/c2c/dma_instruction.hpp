@@ -24,6 +24,10 @@ struct C2cDmaInstruction {
     // CModel diagnostic vector tags are deliberately distinct from the
     // hardware synchronization tag carried by the fixed DMA ICU packet.
     std::uint32_t sync_tag{0};
+    std::uint32_t station{}; // 0..6: physical target station, not an AXI ID
+    bool indexed{};
+    std::uint64_t index_address{};
+    std::uint32_t index_limit{};
 
     static C2cDmaInstruction Load(
         std::uint64_t ddr4_address,
@@ -87,7 +91,12 @@ struct C2cDmaInstruction {
             throw std::out_of_range(
                 "C2C DMA lane index is outside the configured lane range");
         }
-        (void)vector_address(vector_count - 1);
+        if(station>=7 || vector_address(vector_count-1)>UINT64_MAX-(hw::kPhysicalVectorBytes-1)
+            || vector_tag_base>UINT64_MAX-(vector_count-1))
+            throw std::out_of_range("invalid DMA extent or station");
+        if(indexed && (direction!=C2cDmaDirection::Ddr4ToC2c || !index_limit || index_address%4 ||
+            address_stride_bytes!=32 || hw::kPhysicalVectorBytes!=32))
+            throw std::invalid_argument("invalid indexed load");
     }
 };
 
