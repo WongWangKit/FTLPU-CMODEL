@@ -39,6 +39,7 @@ Ddr4Config ideal_ddr4(std::size_t beat_bytes,
     std::size_t channels = 1)
 {
     Ddr4Config config;
+    config.bank_timing = false; // This fixture specifies flat, byte-level timing.
     config.beat_bytes = beat_bytes;
     config.read_latency_cycles = read_latency;
     config.write_latency_cycles = write_latency;
@@ -87,6 +88,34 @@ void test_ddr4_transfers_one_beat_per_cycle()
         "DDR4 beat sequence did not commit the complete vector");
 }
 
+
+// On a cold row the first data transfer follows the four-cycle activate.
+// A single channel gets half the budget, and the B is a separate response.
+void test_banked_partial_write()
+{
+    auto cfg = ideal_ddr4(8, 2, 2, 2);
+    cfg.bank_timing = true;
+    Ddr4Model ddr(cfg);
+    const auto value = make_vector(0x20);
+    const auto request = ddr.request_write(0x800, value);
+    constexpr auto end = 4 + hw::kPhysicalVectorBytes / 4;
+    for (std::size_t tick = 1; tick <= end + 1; ++tick) {
+        ddr.tick();
+        const auto& beat = ddr.last_beat();
+        if (tick > 4 && tick <= end) {
+            require(beat && beat->byte_count == 4 && beat->address == 0x800 + 4 * (tick - 5),
+                    "banked fragment or timing changed");
+        } else {
+            require(!beat, "unexpected beat during bank activate or B");
+        }
+        require(ddr.write_completion_ready(request) == (tick == end + 1),
+                "banked response timing changed");
+    }
+    require(ddr.read_vector(0x800).payload == value.payload, "banked partial write data");
+    ddr.pop_write_completion(request);
+    require(ddr.drained(), "banked write did not drain");
+}
+
 void test_ddr4_exposes_eight_vector_channels()
 {
     constexpr auto kBaseAddress = std::uint64_t {0x4000};
@@ -120,6 +149,7 @@ void test_default_ddr4_bandwidth_and_latency_jitter()
             && config.peak_bandwidth_bytes_per_second == 51'200'000'000,
         "default DDR4 platform is not 500 MHz dual-channel DDR4-3200");
 
+    config.bank_timing = false;
     config.read_latency_cycles = 0;
     config.read_latency_jitter_cycles = 0;
     auto bandwidthModel = Ddr4Model(config);
@@ -165,6 +195,7 @@ void test_default_ddr4_bandwidth_and_latency_jitter()
     };
 
     config = Ddr4Config {};
+    config.bank_timing = false;
     config.peak_bandwidth_bytes_per_second =
         config.lpu_clock_hz * hw::kPhysicalVectorBytes
         * config.transfer_channels;
@@ -842,6 +873,7 @@ void test_sixteen_lane_shared_ingress_sustains_qwen_page()
 int main()
 try {
     test_ddr4_transfers_one_beat_per_cycle();
+    test_banked_partial_write();
     test_ddr4_exposes_eight_vector_channels();
     test_default_ddr4_bandwidth_and_latency_jitter();
     test_c2c_stream_count_is_runtime_selectable();
