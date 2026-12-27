@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ftlpu/core/hardware_params.hpp"
+#if FTLPU_DETAILED_DMA
+#include "ftlpu/c2c/axi_profile.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,7 +20,14 @@ struct DdrBankTiming {
     static constexpr std::size_t banks = 16;
     static constexpr std::size_t row_bytes = 8192;
     static constexpr std::size_t stripe_bytes = 256;
-    static constexpr std::size_t ports = hw::kHemispheres * hw::kC2cStreamsPerDirection;
+    static constexpr std::size_t data_ports = hw::kHemispheres * hw::kC2cStreamsPerDirection;
+#if FTLPU_DETAILED_DMA
+    static_assert(AxiProfile::distributed && hw::kPhysicalVectorBytes == AxiProfile::beat);
+    static_assert(pins::ddr_banks == banks && pins::row_bytes == row_bytes);
+    static constexpr std::size_t ports = data_ports + AxiProfile::chains;
+#else
+    static constexpr std::size_t ports = data_ports;
+#endif
     static constexpr std::size_t no_port = ports;
 
     struct Address {
@@ -40,6 +50,10 @@ struct DdrBankTiming {
         // The unbound traffic generator in dma_hz uses East D0 for locality.
         // Only a physical lane takes a port credit.
         if (port == no_port) port = 0;
+#if FTLPU_DETAILED_DMA
+        // Two read-only I ports per side, both close to their local DDR.
+        if (port >= data_ports) return (port - data_ports) / 2 == channel ? 0 : 2;
+#endif
         // West starts after ALL physical East streams. On each side the
         // first four D stations are near, as in the source controller.
         if (port / hw::kC2cStreamsPerDirection != channel) return 2;
@@ -109,6 +123,15 @@ struct DdrBankTiming {
     template<class Config>
     void begin(std::size_t edge, const Config& c) {
         winners.fill({});
+#if FTLPU_DETAILED_DMA
+        // Explicit port-test fixtures. The normal system keeps both bank
+        // locality and all bandwidth limits; no runtime fallback selects these.
+        if (c.ideal || !c.locality) {
+            if (c.ideal) capacity.fill(std::numeric_limits<std::uint64_t>::max());
+            else allocate_bandwidth(c);
+            return;
+        }
+#endif
         // Neither an unused grant nor bandwidth lost to refresh rolls over.
         allocate_bandwidth(c);
         for (unsigned ch = 0; ch < channels; ++ch) {
