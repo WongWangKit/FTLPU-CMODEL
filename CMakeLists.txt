@@ -272,18 +272,32 @@ ftlpu_add_test(icu_c2c_packet_codec_test
 ftlpu_add_test(rmsnorm_test tests/kernel/rmsnorm_test.cpp kernel.rmsnorm kernel native fast)
 ftlpu_add_test(w8a16_projection_test tests/kernel/w8a16_projection_test.cpp kernel.w8a16_projection kernel native fast)
 ftlpu_add_test(w8a16_swiglu_test tests/kernel/w8a16_swiglu_test.cpp kernel.w8a16_swiglu kernel native fast)
-ftlpu_add_test(prefill_weight_streams_test tests/kernel/w8a16_projection_test.cpp kernel.prefill_weight_streams kernel native fast)
+ftlpu_add_test(prefill_weight_streams_test tests/kernel/prefill_weight_streams_test.cpp kernel.prefill_weight_streams kernel native fast)
 ftlpu_add_test(smollm2_decode_ffn_test tests/model/smollm2/decode_ffn_test.cpp model.native.ffn model native fast)
 ftlpu_add_test(smollm2_prefill_attention_test tests/model/smollm2/prefill_attention_test.cpp model.native.attention model native fast)
 ftlpu_add_test(decoder_decode_layer_test tests/model/decoder/decode_layer_test.cpp model.native.decoder_layer model native slow)
 
 # Subsystem tests: multiple hardware blocks connected by physical SR routes.
+if(FTLPU_DISTRIBUTED_AXI)
+    ftlpu_add_test(axi_burst_test tests/subsystem/c2c/axi_burst_test.cpp
+        subsystem.axi.burst subsystem dma c2c ddr4 fast)
+    ftlpu_add_test(distributed_axi_test tests/subsystem/c2c/distributed_axi_test.cpp
+        subsystem.axi.distributed subsystem dma c2c icu)
+    ftlpu_add_test(native_window_test tests/subsystem/c2c/native_window_test.cpp
+        subsystem.axi.native_window subsystem dma c2c fast)
+endif()
+ftlpu_add_test(dma_timing_test tests/subsystem/c2c/dma_timing_test.cpp
+    subsystem.c2c.dma_timing subsystem c2c dma ddr4 fast)
 ftlpu_add_test(c2c_test tests/subsystem/c2c/dual_chip_test.cpp
     subsystem.c2c.dual_chip subsystem c2c fast)
-ftlpu_add_test(c2c_dma_ddr4_test tests/subsystem/c2c/dma_ddr4_test.cpp
-    subsystem.c2c.dma_ddr4 subsystem c2c dma ddr4 fast)
-ftlpu_add_test(ddr_bank_timing_test tests/subsystem/c2c/ddr_bank_timing_test.cpp
-    subsystem.c2c.ddr_bank_timing subsystem c2c dma ddr4 fast)
+# Legacy controls assume one address per vector and allow narrow beats.
+# The distributed endpoint is validated by the burst and window suites.
+if(NOT FTLPU_DISTRIBUTED_AXI)
+    ftlpu_add_test(c2c_dma_ddr4_test tests/subsystem/c2c/dma_ddr4_test.cpp
+        subsystem.c2c.dma_ddr4 subsystem c2c dma ddr4 fast)
+    ftlpu_add_test(ddr_bank_timing_test tests/subsystem/c2c/ddr_bank_timing_test.cpp
+        subsystem.c2c.ddr_bank_timing subsystem c2c dma ddr4 fast)
+endif()
 ftlpu_add_test(stream_topology_test tests/subsystem/system/stream_topology_test.cpp
     subsystem.topology.stream subsystem topology fast)
 ftlpu_add_test(passive_vxm_bridge_test tests/subsystem/system/passive_vxm_bridge_test.cpp

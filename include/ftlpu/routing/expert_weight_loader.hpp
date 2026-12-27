@@ -3,6 +3,7 @@
 #include "ftlpu/c2c/dma.hpp"
 #include "ftlpu/c2c/icu_instruction.hpp"
 #include "ftlpu/routing/expert_task_controller.hpp"
+#include <deque>
 #include <tuple>
 
 namespace ftlpu {
@@ -11,12 +12,14 @@ struct ExpertWeightStatistics {
       residency_hits{}, wait_cycles{}, prefetches{}, prefetch_hits{};
 };
 
-// Area-oriented indirect control adapter. Uses the existing RX and MEM Write
-// datapaths; one RX notification/vector may be outstanding. No host pager runs.
+// RX and MEM Write share the existing transport path. Baseline serializes
+// vectors through bank idle. Distributed D can overlap a bounded set of waves.
 class ExpertWeightBufferLoader final : public ExpertWeightService {
 public:
   static constexpr std::uint64_t owner = UINT64_MAX;
   static constexpr std::uint32_t sync_tag = 65535;
+  static constexpr std::size_t wave_limit = AxiProfile::distributed ? pins::d_waves : 1;
+  std::size_t pending_vectors() const { return waves_.size(); }
   bool idle() const { return state_ == State::Idle && banks_.empty(); }
   const ExpertWeightStatistics &statistics() const { return statistics_; }
   void configure(const ExpertWeightTableDescriptor *table, std::uint32_t bank_xor) {
@@ -72,17 +75,23 @@ public:
            tag == sync_tag;
   }
   bool can_receive() const {
-    return state_ == State::Transfer && !pending_vector_ &&
+    return state_ == State::Transfer && waves_.size() < wave_limit &&
            received_ < segment_.vector_count;
+  }
+  void validate_receiver(const C2cInstruction& rx, std::uint64_t vector_tag) const {
+    if (!matches(hemisphere_index(rx.consumer.hemisphere), rx.sync_tag) ||
+        !rx.consumer.notify_mem || rx.consumer.mem_slice != segment_.slice ||
+        rx.consumer.mem_bank != segment_.bank || rx.fabric_stream_index != segment_.fabric_stream ||
+        rx.stream_index != expert_weight_port(segment_.fabric_stream) ||
+        vector_tag != next_tag_ - segment_.vector_count + received_)
+      throw std::logic_error("expert weight RX owner or vector order mismatch");
   }
   void notify_vector(std::uint64_t vector_tag) {
     if (!can_receive())
       throw std::logic_error("weight RX without credit");
-    pending_vector_ = true;
-    write_issued_ = false;
-    pending_tag_ = vector_tag;
-    due_ = clock_ + hw::kMemEastBoundaryStreamRegisterColumn -
-           (segment_.slice / hw::kMemSlicesPerGroup + 1) + 2;
+    const auto due = clock_ + hw::kMemEastBoundaryStreamRegisterColumn -
+                     (segment_.slice / hw::kMemSlicesPerGroup + 1) + 2;
+    waves_.push_back({due, vector_tag, received_});
     ++received_;
   }
   void tick(std::array<MemArrayModel, hw::kHemispheres> &mems,
@@ -157,49 +166,61 @@ public:
         ++statistics_.wait_cycles;
         break;
       }
-      // RX is installed before DMA. Lane 0 and the configured West SR burst
-      // are reserved by the program for this serial transfer.
+      const auto port = expert_weight_port(segment_.fabric_stream);
+#if FTLPU_DETAILED_DMA
+      if (port >= dma->stream_count())
+        throw std::invalid_argument("disabled expert D port");
+#endif
       const auto rx = C2cRxIcuInstruction::Receive(
-          static_cast<Hemisphere>(segment_.hemisphere), 0,
+          static_cast<Hemisphere>(segment_.hemisphere), port,
           segment_.fabric_stream, segment_.vector_count, sync_tag,
           C2cMemNotifyRoute::Mem(static_cast<Hemisphere>(segment_.hemisphere),
                                  segment_.slice, segment_.bank));
       (void)C2cIcuPacketCodec::encode(rx);
-      endpoint->rx().issue(rx.to_endpoint(segment_.base_row));
+      const auto receive = rx.to_endpoint(segment_.base_row);
       auto load =
           C2cDmaInstruction::Load(segment_.ddr_address, segment_.vector_count,
-                                  hw::kPhysicalVectorBytes, ++next_tag_, 0);
-      next_tag_ += segment_.vector_count;
+                                  hw::kPhysicalVectorBytes, next_tag_ + 1, port);
+      if constexpr (AxiProfile::distributed)
+        load.station = segment_.slice * 7 / hw::kMemSliceColumns;
       load.sync_tag = sync_tag;
+      // A native window can still own this D port after RX has drained.
+      // Reserve the validated RX in the same tick only if DMA accepts.
       dma->issue(load);
+      endpoint->rx().issue(receive);
+      next_tag_ = load.vector_tag_base + segment_.vector_count;
       received_ = written_ = 0;
-      pending_vector_ = false;
+      waves_.clear();
       ++statistics_.dma_segments;
       state_ = State::Transfer;
       break;
     }
     case State::Transfer: {
       auto &mem = mems[segment_.hemisphere];
-      if (pending_vector_) {
-        if (!write_issued_ && clock_ >= due_) {
-          auto write =
-              MemInstruction::Write(segment_.base_row + written_,
-                                    StreamId::West(segment_.fabric_stream));
-          write.routing_owner = owner;
-          write.routing_transfer = pending_tag_;
-          mem.enqueue_instruction(segment_.slice, segment_.bank, write);
-          write_issued_ = true;
-        } else if (write_issued_ &&
-                   mem.routing_commit_count(owner, pending_tag_) ==
-                       hw::kTileRows &&
-                   mem.routing_bank_idle(segment_.slice, segment_.bank)) {
-          mem.retire_routing_commit(owner, pending_tag_);
-          pending_vector_ = false;
-          ++written_;
-          ++statistics_.committed_vectors;
-        }
+      // Each RX notification owns a distinct destination row. Issue at most
+      // one write per tick, then retire by the matching last tile commit.
+      for (auto& wave : waves_) {
+        if (wave.issued) continue;
+        if (clock_ < wave.due) break;
+        auto write = MemInstruction::Write(segment_.base_row + wave.index,
+                                           StreamId::West(segment_.fabric_stream));
+        write.routing_owner = owner;
+        write.routing_transfer = wave.tag;
+        mem.enqueue_instruction(segment_.slice, segment_.bank, write);
+        wave.issued = true;
+        break;
       }
-      if (written_ == segment_.vector_count && !pending_vector_ &&
+      while (!waves_.empty() && waves_.front().issued &&
+             mem.routing_commit_count(owner, waves_.front().tag) == hw::kTileRows &&
+             (AxiProfile::distributed ||
+              mem.routing_bank_idle(segment_.slice, segment_.bank))) {
+        mem.retire_routing_commit(owner, waves_.front().tag);
+        waves_.pop_front();
+        ++written_;
+        ++statistics_.committed_vectors;
+      }
+      if (written_ == segment_.vector_count && waves_.empty() &&
+          mem.routing_bank_idle(segment_.slice, segment_.bank) &&
           dmas[segment_.hemisphere]->drained() &&
           endpoints[segment_.hemisphere]->rx().idle()) {
         if (++segment_index_ == entry_[1]) {
@@ -262,10 +283,16 @@ private:
   std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> banks_;
   std::optional<std::size_t> read_request_;
   std::optional<std::uint32_t> read_response_;
-  std::uint64_t clock_{}, due_{}, pending_tag_{}, next_tag_{};
+  struct Wave {
+    std::uint64_t due, tag;
+    std::uint32_t index;
+    bool issued{};
+  };
+  std::deque<Wave> waves_;
+  std::uint64_t clock_{}, next_tag_{};
   std::uint32_t field_{}, segment_index_{}, received_{}, written_{},
       resident_expert_{}, bank_xor_{};
-  bool pending_vector_{}, write_issued_{}, resident_{};
+  bool resident_{};
 };
 
 // A/B leases are independent. Only one buffer can be loading through the
@@ -338,11 +365,15 @@ public:
   }
   const ExpertTaskContext &loading_task() const { return buffers_[transfer_slot_].task(); }
   std::size_t loading_slot() const { return transfer_slot_; }
+  std::size_t pending_vectors() const { return buffers_[transfer_slot_].pending_vectors(); }
   bool loading_is_prefetch() const { return transfer_prefetch_; }
   bool matches(std::size_t hemisphere, std::uint32_t tag) const {
     return buffers_[transfer_slot_].matches(hemisphere, tag);
   }
   bool can_receive() const { return buffers_[transfer_slot_].can_receive(); }
+  void validate_receiver(const C2cInstruction& rx, std::uint64_t vector_tag) const {
+    buffers_[transfer_slot_].validate_receiver(rx, vector_tag);
+  }
   void notify_vector(std::uint64_t tag) { buffers_[transfer_slot_].notify_vector(tag); }
   void tick(std::array<MemArrayModel, hw::kHemispheres> &mems,
             const std::array<C2cEndpoint *, hw::kHemispheres> &endpoints,

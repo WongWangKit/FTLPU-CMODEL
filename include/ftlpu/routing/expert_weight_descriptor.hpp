@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/core/hardware_params.hpp"
+#include "ftlpu/c2c/axi_profile.hpp"
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -7,13 +7,25 @@
 #include <vector>
 
 namespace ftlpu {
+// Legacy programs choose a fabric stream on lane zero. Distributed programs
+// carry the SR number in the same word, with the D port fixed by wiring.
+inline constexpr std::uint32_t kExpertWeightStream =
+    AxiProfile::distributed ? AxiProfile::data_sr(0) : 30;
+
+inline constexpr std::size_t expert_weight_port(std::uint32_t stream) {
+  if constexpr (!AxiProfile::distributed) return 0;
+  for (std::size_t port = 0; port < AxiProfile::data_ports; ++port)
+    if (AxiProfile::data_sr(port) == stream) return port;
+  throw std::invalid_argument("expert weight stream has no D port");
+}
+
 struct ExpertWeightEntry {
   std::uint32_t first_segment{}, segment_count{};
 };
 struct ExpertWeightSegment {
   std::uint64_t ddr_address{};
   std::uint32_t vector_count{}, hemisphere{}, slice{}, bank{}, base_row{},
-      fabric_stream{30};
+      fabric_stream{kExpertWeightStream};
 };
 // Stored in the existing finite Routing descriptor RAM, not in host pointers.
 // Entries occupy two u32 words each; physical segments occupy eight words each.
@@ -72,6 +84,7 @@ validate_expert_weight_table(const ExpertWeightTableDescriptor &t,
         std::uint64_t(s.base_row) + s.vector_count > depth)
       throw std::invalid_argument(
           "invalid expert weight segment address/layout");
+    (void)expert_weight_port(s.fabric_stream);
   }
   for (std::size_t e = 0; e < t.experts; ++e) {
     const auto first = t.words[2 * e], count = t.words[2 * e + 1];

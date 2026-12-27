@@ -55,8 +55,10 @@ public:
     std::set<std::size_t> primary;
     for (std::size_t i = 0; i < weights_->segments; ++i) {
       const auto s = expert_weight_segment(*weights_, i);
-      if (s.fabric_stream != 30)
-        throw std::invalid_argument("expert double buffering reserves W30 for weights");
+      if (s.fabric_stream != kExpertWeightStream)
+        throw std::invalid_argument(AxiProfile::distributed
+            ? "expert double buffering reserves D0 for weights"
+            : "expert double buffering reserves W30 for weights");
       primary.insert(InstructionControlUnit::mem_queue(
           static_cast<Hemisphere>(s.hemisphere), s.slice, s.bank));
     }
