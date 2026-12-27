@@ -259,11 +259,27 @@ void data() {
     auto placed=C2cDmaInstruction::Load(0);
     placed.station=1;
     rejects([&]{ (void)C2cDmaIcuInstruction::FromDma(Hemisphere::East,placed); });
+    auto misaligned=indexed;
+    misaligned.index_address=2;
+    rejects([&]{m.issue(misaligned);});
+    d.ready(0).ar=false;
     m.issue(indexed);
+    for (int t=0;t<20;++t) {m.tick();d.tick();}
+    check(!m.receive_ready() && !d.read_bytes_transferred() && d.drained(),"blocked metadata AR");
+    d.ready(0).ar=true;
+    d.ready(0).r=false;
+    for (int t=0;t<80;++t) {m.tick();d.tick();}
+    check(!m.receive_ready() && !d.read_bytes_transferred() && !d.drained(),"blocked metadata R");
+    d.ready(0).r=true;
     for(int t=0;t<200 && !m.receive_ready();++t){m.tick();d.tick();}
     check(m.pop_received().payload==pattern(19).payload && d.read_bytes_transferred()==64,"metadata");
     indexed.index_limit=3;
     rejects([&]{m.issue(indexed);for(int t=0;t<200;++t){m.tick();d.tick();}});
+    m.reset();d.reset_execution_state();
+    indexed.index_limit=4;
+    indexed.ddr4_address=UINT64_MAX-31;
+    rejects([&]{m.issue(indexed);for(int t=0;t<200;++t){m.tick();d.tick();}});
+    check(!m.receive_ready() && d.read_bytes_transferred()==32,"indexed overflow read data");
 }
 void stalls() {
     Ddr4Model d;
@@ -670,7 +686,8 @@ void native(const char* path) {
         check(log && sr && grants,"cannot open trace");
         log<<"cycle,east_r,west_r,ch0,ch1,commit_e,commit_w\n";
         sr<<"cycle,hemisphere,direction,native_mask,transport_mask\n";
-        grants<<"request,address,issue,due,service,port,channel,bank,row_state,distance,id,access,write\n";
+        grants<<"request,address,issue,due,service,port,channel,bank,row_state,distance,id,access,write,"
+                "command,bytes,vector_tail,beat,burst_last,has_transport_lane\n";
     }
     unsigned t=0;
     for(;t<2000;++t) {
@@ -680,7 +697,8 @@ void native(const char* path) {
             ++ch[g.channel];
             if(path) grants<<g.request<<','<<g.address<<','<<g.issue<<','<<g.ready<<','<<g.service<<','
                 <<g.port<<','<<g.channel<<','<<g.bank<<','<<g.hit<<','<<g.distance<<','<<g.id<<','
-                <<g.access<<','<<g.write<<'\n';
+                <<g.access<<','<<g.write<<','<<g.command<<','<<g.bytes<<','<<g.tail<<','
+                <<g.index<<','<<g.burst_last<<','<<g.has_transport_lane<<'\n';
         }
         // OR all valid lanes, tiles and columns after the fabric commit edge.
         if(path) for(unsigned h=0;h<2;++h) for(unsigned dir=0;dir<2;++dir) {
