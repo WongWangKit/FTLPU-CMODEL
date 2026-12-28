@@ -19,9 +19,9 @@ public:
         ProgramLoadConfig program_load = {})
         : ddr4_(ddr4_config)
         , dmas_ {
-            C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
+            C2cDmaEngine(ddr4_, AxiProfile::data_rx_depth(dma_fifo_depth_vectors),
                 hardware.c2c_streams_per_direction),
-            C2cDmaEngine(ddr4_, dma_fifo_depth_vectors,
+            C2cDmaEngine(ddr4_, AxiProfile::data_rx_depth(dma_fifo_depth_vectors),
                 hardware.c2c_streams_per_direction,hw::kC2cStreamsPerDirection)}
         , chip_(hardware)
         , program_loader_(ddr4_, chip_.icu(), dma_fifo_depth_vectors, program_load)

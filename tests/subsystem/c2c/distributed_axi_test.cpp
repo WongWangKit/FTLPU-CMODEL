@@ -13,8 +13,8 @@ namespace {
 static_assert(AxiProfile::distributed && hw::kTileRows == 4 && hw::kLanesPerTile == 8);
 static_assert(hw::kMemSliceColumns == 52 && hw::kMemBanksPerSlice == 2);
 static_assert(hw::kSramDepthRows == 2048 || hw::kSramDepthRows == 8192);
-static_assert(hw::config::kDmaFifoDepthVectors == 16 && pins::i_rx_beats == 16 &&
-              pins::d_tx_beats == 16);
+static_assert(hw::config::kDmaFifoDepthVectors == 16 && AxiProfile::data_rx_beats == 128 &&
+              pins::i_rx_beats == 16 && pins::d_tx_beats == 16);
 void check(bool b,const char* s) {if(!b) throw std::runtime_error(s);}
 template<class F> void rejects(F f) {
     try { f(); } catch(const std::exception&) {return;}
@@ -60,9 +60,7 @@ void read_order() {
         cfg.locality=false;
         cfg.oldest_ready=ordered;
         Ddr4Model d(cfg);
-        // A standalone, larger receiver isolates read ordering among four
-        // simultaneous 32-beat bursts. This is not the chip configuration.
-        C2cDmaEngine m(d,128);
+        C2cDmaEngine m(d);
         AxiLimits a;
         a.read_ids=24;
         a.rid_base=128;
@@ -248,7 +246,8 @@ void data() {
             m.tick();d.tick();
             if(m.receive_ready()) check(m.pop_received().payload==pattern(n++).payload,"read burst");
         }
-        check(n==count && m.counters().ar==m.counters().aw,"4KiB split");
+        const auto read_bursts = 1+(count-1+31)/32;
+        check(n==count && m.counters().ar==read_bursts,"4KiB read split");
     }
     m.reset();d.reset_execution_state();
     C2cVector index{};index.payload[0][4]=3;
@@ -307,9 +306,9 @@ void stalls() {
     m.reset();d.reset_execution_state();
     const auto half=m.fifo_depth_vectors()/2;
     m.issue(C2cDmaInstruction::Load(0,half));
-    m.issue(C2cDmaInstruction::Load(1024,half));
-    for(int i=0;i<5;++i){m.tick();d.tick();}
-    check(m.counters().ar==2 && m.counters().r==0,"second load serialized");
+    m.issue(C2cDmaInstruction::Load(4096,half));
+    for(int i=0;i<10;++i){m.tick();d.tick();}
+    check(m.counters().ar==4 && m.counters().r==0,"second load serialized");
     for(int i=0;i<500 && !m.idle();++i){m.tick();d.tick();}
     check(m.receive_queue_size()==2*half && m.completions().size()==2,"context credit leak");
 }
@@ -399,7 +398,7 @@ void store(bool locality) {
 }
 void rates() {
     for(unsigned den:{4u,2u,1u}) for(unsigned bytes:{256u,512u,1024u}) {
-        Ddr4Model d; C2cDmaEngine m(d,hw::config::kDmaFifoDepthVectors,8);
+        Ddr4Model d; C2cDmaEngine m(d,AxiProfile::data_rx_beats,8);
         AxiLimits limits;limits.denominator=den;
         if(den==1) {rejects([&]{m.configure(limits);});limits.input_bits=512;}
         m.configure(limits);
@@ -657,7 +656,8 @@ void native(const char* path) {
     auto side=Hemisphere::East;
     constexpr auto last_row = hw::kSramDepthRows - 1;
     check(chip.hardware_configuration().sram_depth_rows == hw::kSramDepthRows &&
-          s.dma(side).fifo_depth_vectors()==hw::config::kDmaFifoDepthVectors &&
+          s.dma(side).fifo_depth_vectors()==AxiProfile::data_rx_beats &&
+          s.dma(Hemisphere::West).fifo_depth_vectors()==AxiProfile::data_rx_beats &&
           s.program_loader().dma().fifo_depth_vectors()==pins::i_rx_beats, "chip profile");
     chip.initialize_mem_sram_lane_byte(side,0,0,last_row,0,123);
     rejects([&]{chip.initialize_mem_sram_lane_byte(side,0,0,last_row+1,0,1);});

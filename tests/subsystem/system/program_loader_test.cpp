@@ -433,7 +433,14 @@ int main() try
     auto& data=system->dma(Hemisphere::East);data.issue(C2cDmaInstruction::Load(0x8000,1));
     while(!data.idle()) system->tick();
     require(!safe.can_load_program() && safe.kernel_done(),"DMA FIFO was excluded from drain");
-    rejects([&]{safe.submit({},system->cycle());});data.pop_received();
+    rejects([&]{safe.submit({},system->cycle());});
+    if constexpr (AxiProfile::distributed) {
+        require(!data.receive_ready(), "D RX bypassed synchronous RAM");
+        system->tick();
+        require(!safe.can_load_program(), "RX prefetch released a live slot");
+    }
+    require(data.receive_ready(), "D RX lost the last beat");
+    data.pop_received();
     const auto request=system->ddr4().request_read(0x9000);
     while(!system->ddr4().idle()) system->tick();
     require(!safe.can_load_program(),"DDR response was excluded from drain");

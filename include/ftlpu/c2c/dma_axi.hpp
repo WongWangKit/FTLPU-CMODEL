@@ -40,7 +40,7 @@ public:
 
     explicit C2cDmaEngine(
         Ddr4Model& ddr4,
-        std::size_t fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
+        std::size_t fifo_depth_vectors = AxiProfile::data_rx_beats,
         std::size_t stream_count = 1,
         std::size_t transport_lane_base = 0,
         bool instruction_port = false)
@@ -69,7 +69,7 @@ public:
         cycle_trace_.clear(); events_.clear();
         for (auto& queue : queues_) queue.clear();
         for (auto& p:ports_) p={};
-        input_.clear(); phase_=0; serial_=0; stats_={};
+        input_.clear(); phase_=0; serial_=0; stats_={}; ar_cursor_=0;
         for (auto& fifo : outbound_) fifo.clear();
         for (auto& fifo : inbound_) fifo.clear();
 
@@ -140,6 +140,12 @@ public:
     std::size_t fifo_depth_vectors() const noexcept { return fifo_depth_vectors_; }
     std::size_t outstanding_reads(std::size_t stream = 0) const noexcept
     { return stream < stream_count_ ? ports_[stream].reads.size() : 0; }
+    // Includes an AR held under backpressure, even before a DDR request exists.
+    std::size_t reserved_rx_beats(std::size_t stream = 0) const noexcept {
+        if (stream >= stream_count_) return 0;
+        const auto& p = ports_[stream];
+        return p.reads.size() + inbound_[stream].size() + (p.ar ? p.ar->beats : 0);
+    }
     const std::optional<BeatTrace>& last_beat() const noexcept
     {
         return last_beat_;
@@ -187,7 +193,8 @@ public:
     // C2C RX-facing FIFO.
     bool receive_ready(std::size_t stream = 0) const noexcept
     {
-        return stream < stream_count_ && !inbound_[stream].empty();
+        return stream < stream_count_ && !inbound_[stream].empty()
+            && (!registered_ar() || ports_[stream].readable != 0);
     }
 
     std::size_t receive_queue_size(std::size_t stream = 0) const noexcept
@@ -206,8 +213,8 @@ public:
     const C2cVector& front_received(std::size_t stream = 0) const
     {
         require_stream(stream);
-        if (inbound_[stream].empty())
-            throw std::logic_error("C2C DMA RX FIFO is empty");
+        if (!receive_ready(stream))
+            throw std::logic_error("C2C DMA RX data not ready");
         return inbound_[stream].front();
     }
 
@@ -232,9 +239,13 @@ public:
                 q.push_back(input_.front()); input_.pop_front(); ++stats_.published;
             } else ++stats_.desc_wait;
         }
+        const auto deferred = arbitrate_read_credits();
         for(std::size_t s=0;s<stream_count_;++s) {
             auto& p=ports_[s];
             auto& q=queues_[s];
+            // Synchronous D RAM: fetch from the pre-edge filled bitmap.
+            // An R beat sampled by collect below cannot bypass the read port.
+            if(registered_ar()) p.readable=inbound_[s].size();
             if(!q.empty()) {
                 const bool store=q.front().direction==C2cDmaDirection::C2cToDdr4;
                 auto n=std::count_if(p.contexts.begin(),p.contexts.end(),[&](auto& c){return c.store()==store;});
@@ -247,9 +258,18 @@ public:
                 p.rx_reserved=inbound_[s].size();
                 continue;
             }
-            if(limits_.registered_credit) p.ar_busy=p.rid;
+            if(registered_ar() || limits_.registered_credit) {
+                p.ar_busy=p.rid;
+                if(p.ar) p.ar_busy[p.ar->id]=true;
+            }
             collect(s,p);
-            bool ar=false,aw=false;
+            // The distributed D port can replace a firing AR on the same
+            // edge. Its owner, cursor, ID and reservation are stable until fire.
+            if(p.ar && !deferred[s]) {
+                const auto request=*p.ar;
+                if(post_read(s,p,owner(p,request.owner),request)) p.ar.reset();
+            }
+            bool ar=p.ar.has_value(),aw=false;
             for(auto& c:p.contexts) {
                 if(c.next==c.inst.vector_count) continue;
                 bool hazard=false;
@@ -274,9 +294,8 @@ public:
                     ar=true;
                 }
             }
-            // The legacy mover prepares the next AR from the credit level
-            // before this tick's native dequeue. It does not yet hold an ID.
-            p.rx_reserved=p.reads.size()+inbound_[s].size();
+            // The next prepare sees the pre-edge count, before Native pops.
+            p.rx_reserved=reserved_rx_beats(s);
             while(!p.contexts.empty()) {
                 auto& c=p.contexts.front();
                 if(c.done!=c.inst.vector_count) break;
@@ -296,9 +315,10 @@ private:
     friend class C2cRxSlice;
     C2cVector pop_received_from_rx(std::size_t stream) {
         require_stream(stream);
-        if (inbound_[stream].empty()) {
-            throw std::logic_error("C2C DMA RX FIFO is empty");
+        if (!receive_ready(stream)) {
+            throw std::logic_error("C2C DMA RX data not ready");
         }
+        if(registered_ar()) --ports_[stream].readable;
         auto vector = std::move(inbound_[stream].front());
         inbound_[stream].pop_front();
         return vector;
@@ -362,15 +382,47 @@ private:
         bool last;
         std::optional<C2cVector> value;
     };
+    struct ReadAddress {
+        std::uint64_t owner;
+        unsigned id;
+        std::size_t beats; // Zero for an index fetch, which bypasses the D RAM.
+    };
+    bool registered_ar() const { return AxiProfile::distributed && !instruction_port_; }
     struct Port {
         std::deque<Context> contexts;
         std::deque<Pending> reads,writes;
         std::array<bool,48> rid{},ar_busy{};
         std::array<bool,32> wid{};
-        std::size_t sending{},rx_reserved{};
+        std::size_t sending{},rx_reserved{},readable{};
+        std::optional<ReadAddress> ar;
         std::optional<unsigned> held_read,held_write;
         bool skid{};
     };
+    // The finite DDR queue is shared. When several held ARs compete for
+    // its last credits, reserve full bursts in rotating order. Keep the
+    // actual port tick order (including completions and AWs) unchanged.
+    std::array<bool,hw::kC2cStreamsPerDirection> arbitrate_read_credits() {
+        std::array<bool,hw::kC2cStreamsPerDirection> deferred{};
+        auto free = ddr4_.available();
+        if (!registered_ar() || free >= stream_count_ * AxiProfile::burst) return deferred;
+        const auto start = ar_cursor_;
+        for (std::size_t i = 0; i < stream_count_; ++i) {
+            const auto s = (start + i) % stream_count_;
+            const auto& ar = ports_[s].ar;
+            if (!ar || !ddr4_.ready(transport_lane_base_ + s).ar) continue;
+            const auto cost = ar->beats ? ar->beats : 1;
+            if (free < cost) {
+                deferred[s] = true;
+                // Do not let a stream of short tails starve a full AR.
+                free = 0;
+            } else {
+                free -= cost;
+                ar_cursor_ = (s + 1) % stream_count_;
+            }
+        }
+        return deferred;
+    }
+
     void trace(const char* stage,std::size_t s,const Context& c,std::size_t index) {
         if(!cycle_trace_enabled_) return;
         auto address=c.inst.vector_address(std::min(index,c.inst.vector_count-1));
@@ -433,9 +485,8 @@ private:
     }
     void read(std::size_t s,Port& p,Context& c) {
         auto& i=c.inst;
-        const auto port=transport_lane_base_+s;
         auto count=instruction_port_?pins::i_outstanding:limits_.read_ids;
-        const auto& busy=limits_.registered_credit?p.ar_busy:p.rid;
+        const auto& busy=(registered_ar() || limits_.registered_credit)?p.ar_busy:p.rid;
         auto id=unsigned(std::find(busy.begin(),busy.begin()+count,false)-busy.begin());
         if(i.indexed && c.metadata) {
             if(!ddr4_.read_completion_ready(*c.metadata)) return;
@@ -452,27 +503,41 @@ private:
         }
         if(p.held_read) id=*p.held_read;
         if(id==count){++stats_.read_id_wait;return;}
-        const auto physical=limits_.rid_base+id;
-        auto address_ready=[&] {
-            if(!ddr4_.can_accept_request(2*port)) {p.held_read=id;++stats_.addr_wait;return false;}
-            p.held_read.reset();
-            return true;
-        };
-        if(i.indexed) {
-            if(!ddr4_.available() || !address_ready()) return;
-            auto addr=i.index_address&~31ull;
-            c.metadata=ddr4_.request_read_burst(addr,2*port,{physical,1,i.station,2});
-            c.meta_id=id;p.rid[id]=true;return;
-        }
-        auto a=i.vector_address(c.next);
-        auto n=AxiProfile::length(a,i.vector_count-c.next,i.address_stride_bytes,
+        const auto n=i.indexed ? 0 : AxiProfile::length(i.vector_address(c.next),
+            i.vector_count-c.next,i.address_stride_bytes,
             std::min(fifo_depth_vectors_,ddr4_.config().request_queue_depth));
         const auto reserved=p.reads.size()+inbound_[s].size();
         if(reserved+n>fifo_depth_vectors_ ||
-           (limits_.registered_credit && p.rx_reserved+n>fifo_depth_vectors_)) {
+           ((registered_ar() || limits_.registered_credit) && p.rx_reserved+n>fifo_depth_vectors_)) {
             ++stats_.rx_wait;load_credit_wait_=true;trace("credit_wait",s,c,c.next);return;
         }
-        if(n>ddr4_.available() || !address_ready()) return;
+        ReadAddress request{c.serial,id,n};
+        if(registered_ar()) {
+            p.ar=request;
+            stats_.peak_rx=std::max(stats_.peak_rx,reserved+n);
+            trace("ar_prepare",s,c,c.next);
+        } else {
+            post_read(s,p,c,request);
+        }
+    }
+    bool post_read(std::size_t s,Port& p,Context& c,ReadAddress request) {
+        auto& i=c.inst;
+        const auto port=transport_lane_base_+s;
+        const auto id=request.id, physical=limits_.rid_base+id;
+        const auto n=request.beats;
+        if(ddr4_.available()<(n?n:1)) return false;
+        if(!ddr4_.can_accept_request(2*port)) {
+            // I only holds an ID on AR backpressure, not on queue exhaustion.
+            if(!registered_ar()) p.held_read=id;
+            ++stats_.addr_wait;return false;
+        }
+        p.held_read.reset();
+        if(!n) {
+            c.metadata=ddr4_.request_read_burst(i.index_address&~31ull,2*port,
+                                               {physical,1,i.station,2});
+            c.meta_id=id;p.rid[id]=true;return true;
+        }
+        const auto a=i.vector_address(c.next);
         const auto first = ddr4_.request_read_burst(a, 2*port,
             {physical, n, i.station, unsigned(i.address_stride_bytes != AxiProfile::beat)});
         if(instruction_port_ || cycle_trace_enabled_)
@@ -486,6 +551,7 @@ private:
         }
         stats_.peak_rx=std::max(stats_.peak_rx,p.reads.size()+inbound_[s].size());
         stats_.peak_reads=std::max(stats_.peak_reads,std::size_t(std::count(p.rid.begin(),p.rid.end(),true)));
+        return true;
     }
     void write(std::size_t s,Port& p,Context& c) {
         auto& i=c.inst;
@@ -531,7 +597,7 @@ private:
     Ddr4Model& ddr4_;
     bool cycle_trace_enabled_{};
     std::vector<CycleTrace> cycle_trace_; // One tick only; bounded by streams and finite outstanding credits.
-    std::size_t fifo_depth_vectors_{hw::config::kDmaFifoDepthVectors};
+    std::size_t fifo_depth_vectors_;
     std::size_t stream_count_{1};
     std::size_t transport_lane_base_{0};
     std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection> outbound_{};
@@ -543,7 +609,7 @@ private:
     AxiLimits limits_{};
     Counters stats_{};
     bool instruction_port_{};
-    std::size_t phase_{};
+    std::size_t phase_{}, ar_cursor_{};
     std::uint64_t serial_{};
     std::optional<BeatTrace> last_beat_{};
     std::vector<Completion> completions_{};

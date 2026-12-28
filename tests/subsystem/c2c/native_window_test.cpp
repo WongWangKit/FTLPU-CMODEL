@@ -68,6 +68,11 @@ void unpaired_first() {
     reject_window(); // AR in flight.
     run_until(*s, [&] { return dma.idle(); });
     reject_window(); // Completed, but unread in RX.
+    check(!dma.receive_ready() && dma.reserved_rx_beats()==1,
+          "source completion bypassed the synchronous RX RAM");
+    s->tick();
+    check(dma.receive_ready(), "last D beat did not reach the read port");
+    reject_window(); // Prefetch does not release the slot either.
     check(dma.pop_received().payload == pattern(9).payload && dma.drained(),
           "original RX payload changed");
 }

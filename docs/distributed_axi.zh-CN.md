@@ -28,11 +28,21 @@ ctest --test-dir out/axi-lpu32 -C Release --no-tests=error --output-on-failure -
 |---|---|---|
 | SRAM 每 Bank 行数 | 8192 | [RTL-LPU32](../config/ftlpu-rtl-lpu32.json) 仍为 2048，[LPU32](../config/ftlpu-lpu32.json) 仍为 8192。保持各自的 MEM Macro 地址宽度及 ICU 深度。 |
 | DDR 峰值配置、效率字段、请求项 | 704 GB/s、100%、4096 | 51.2 GB/s、90%、256。DDR 服务按峰值字段分配拍内预算，效率字段保留给排程估算。 |
-| 端口与容量 | 44 个服务槽，D RX/TX 各 128/64，I RX 128 | 16 个 D 口加 4 个只读 I 口。全局 `transfer_channels` 默认 16，D RX、D TX、I RX 每口各 16 个向量。服务上限与端口数量独立。 |
+| 端口与容量 | 44 个服务槽，D RX/TX 各 128/64，I RX 128 | 16 个 D 口加 4 个只读 I 口。全局 `transfer_channels` 默认 16，D RX 每口共享 128 个 32 B 位置，D TX 和 I RX 保持各 16。服务上限与端口数量独立。 |
 | 事务与完成 | 逐 beat 调用 DDR 并附带突发元数据 | 一个地址握手接收整笔事务，按 beat 占用信用。读逐拍回应，写只在末拍后产生一次 B。复用主线 [DdrBankTiming](../include/ftlpu/c2c/ddr_bank_timing.hpp) 和 [Ddr4Model](../include/ftlpu/c2c/ddr4.hpp)，两条路径共享存储和 Bank 实现。 |
 | 归属与兼容 | 镜像允许未声明传输 ABI，窗口可能消费同口普通 Load 的数据 | 详细装载器逐镜像校验传输 ABI。窗口占用端口时拒绝混入未配对 Load、RX 或由外部取走队首，发射前检查实际向量标记。 |
 
 ## 整机时钟和数据流
+
+### D 口读请求与接收容量
+
+[原 LPU32 的 DMA](../include/ftlpu/c2c/dma_baseline.hpp) 用 `dma_fifo_depth_vectors=16` 统一限制未返回和已返回未消费的向量。[develop_hz 的读引擎](https://github.com/WongWangKit/FTLPU-VMODEL/blob/805f491ccf058d438e97b1bf3816e2090b13bf1b/rtl/dma_distributed/lpu_dma_axi_read.sv#L28-L36) 每个 D 口仅有一块 `ram[128]`，由两个上下文共享。沿[数据口](https://github.com/WongWangKit/FTLPU-VMODEL/blob/805f491ccf058d438e97b1bf3816e2090b13bf1b/rtl/dma_distributed/lpu_dma_data_port.sv#L42-L46)到 Native 传输流水，没有第二级 16 深度 FIFO。详细模式使用 [AxiProfile::data_rx_beats](../include/ftlpu/c2c/axi_profile.hpp) 映射同一接收预算，合计 128 格。直接构造 `C2cDmaEngine` 时可显式指定小容量做回压测试。整机入口仍接受原 JSON 的 FIFO 参数，D RX 取分布式容量，指令装载器保持原有 I RX 容量。
+
+1. 连续读以剩余向量数、32 beat 和 4 KiB 边界确定长度。准备 AR 时检查边沿前的 ID、整笔接收空间，地址寄存器在握手前保持。DDR 只在握手时计费，同拍可准备下一笔。首个 R 到达前可连续发出四笔 32 beat。
+2. `reserved_rx_beats()` 包括已准备但未握手的普通读、已发出未交付的 beat 和等候下游取走的数据。索引元数据单独占 ID。RLAST 归还 ID，接收空间仍由数据占用。采样 R 的边沿写入 RAM，下一拍预取，随后 Native 可接受，禁止同拍旁路。
+3. Native 每取走一个向量释放一个位置。若第 32 次消费发生在 t，满足其他条件时 t+1 可以准备下一笔 32 beat，t+2 握手。仅剩一个向量时释放一格即可准备尾包。Native 最终写入 MEM 的回执独立计数。
+
+[AXI 测试](../tests/subsystem/c2c/axi_burst_test.cpp) 覆盖 AR 停顿、四笔连续读、满载后按整笔补发、单拍尾包、单 ID 复用、同步读和 4 KiB 分割。更新该时序后应重建使用这些头文件的程序。指令编码、DDR 带宽、I RX、D TX 和旧模型均保持原设定。
 
 每个物理周期只调用一次 [C2cDmaSystem::tick](../include/ftlpu/system/c2c_dma_system.hpp)。它依次推进 ProgramLoader、片内系统（含两侧 DMA 和 ICU）、本芯片共享 DDR，再观察程序完成。不要在外层另调 DDR 或 DMA 的 `tick()`。双芯片用 [DualChipC2cSystem::tick](../include/ftlpu/system/dual_chip_c2c_system.hpp) 驱动两套独立的芯片和 DDR，随后推进双向 Peer 链路。
 
@@ -45,6 +55,8 @@ ctest --test-dir out/axi-lpu32 -C Release --no-tests=error --output-on-failure -
 调用方应使用 [AxiProfile::data_sr 和 peer_sr](../include/ftlpu/c2c/axi_profile.hpp) 选择接点。D6/SR30 和 D7/SR31 会被拒绝。计算可以在无冲突周期复用 SR。Peer TX 没有同步 MEM 读请求端口，带该通知的发送会报错。跨芯片后需要改用另一条 SR 时，可用 `enqueue_relay` 显式预约空闲 Bank 和暂存行，先从 P 写入 MEM，再按排程读出。发送完成不能替代对端接收和 MEM 提交。程序切换须排空在途数据、接收队列和未回信用，活动 Peer 不能跨计算 HOLD。
 
 ## DDR 请求、仲裁与响应
+
+- **D 口读请求准入。** 同一半球内多个已准备好的 AR 竞争有限 DDR 请求信用时，按轮转次序为整笔 Burst 分配空间，跳过 AR 背压的端口。轮到的长请求空间不足时不让后面的短请求连续抢占。共享 DDR 仍按实际握手扣除信用，D 口各自保留 RX 和 ID。该规则处理 CModel 有限请求队列的竞争，未对跨半球和 I 口作同等公平性保证。VMODEL 的双通道服务夹具没有实现相同的队列准入策略。
 
 详细模式的 `request_read_burst(address, lane, burst)` 和 `request_write_burst(address, lane, burst, data)` 使用 `lane=2*port` 表示读，`lane=2*port+1` 表示写。`Burst{id, count, station, access, skid}` 中 `id` 为 8 位 AXI ID，`count` 是向量数，`station` 取 0–6，`access` 取连续、跨步、索引元数据对应的 0、1、2。跨步和元数据请求一次只取一拍。仅写首拍可使用 AW 前已接收的一个 W 缓冲。
 

@@ -12,6 +12,13 @@ struct AxiProfile {
     static constexpr bool distributed = pins::version == 1;
     static constexpr std::size_t beat = 32, burst = 32, chains = 4;
     static constexpr std::size_t data_ports = 8, peer_ports = 2;
+    // lpu_dma_axi_read.sv: both contexts on a D port share ram[128].
+    // Pending responses and unread data occupy the same physical slots.
+    static constexpr std::size_t data_rx_beats =
+        distributed ? 128 : hw::config::kDmaFifoDepthVectors;
+    static constexpr std::size_t data_rx_depth(std::size_t legacy_fifo) {
+        return legacy_fifo == hw::config::kDmaFifoDepthVectors ? data_rx_beats : legacy_fifo;
+    }
     // Compatibility profiles may have more than eight D streams per side.
     static constexpr std::size_t instruction_base = hw::kHemispheres * hw::kC2cStreamsPerDirection;
     static constexpr std::size_t data_sr(std::size_t port) {

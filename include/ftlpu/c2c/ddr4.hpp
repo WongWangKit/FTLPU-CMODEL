@@ -153,7 +153,7 @@ public:
           << " age=" << config_.command_age_limit << " refresh=" << config_.refresh_interval
           << "/" << config_.refresh_cycles << " seed=" << config_.latency_random_seed
           << " read=" << config_.read_latency_cycles << " write=" << config_.write_latency_cycles
-          << " RX=" << hw::config::kDmaFifoDepthVectors << " TX=" << pins::d_tx_beats;
+          << " RX=" << AxiProfile::data_rx_beats << " TX=" << pins::d_tx_beats;
     }
 
     // One AR/AW handshake reserves a contiguous range of request numbers and

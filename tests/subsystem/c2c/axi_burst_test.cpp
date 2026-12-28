@@ -189,11 +189,132 @@ void shared_calendar() {
           "refresh stalled the other channel or leaked credit");
 }
 
+// The D reorder RAM reserves a whole burst, including beats still on the wire.
+// Block Native until every first-wave RLAST has returned, then release exactly
+// enough room for a full burst or for the single-beat tail.
+void dma_read_credit(unsigned tail) {
+    Ddr4Model d;
+    C2cDmaEngine dma(d);
+    dma.enable_cycle_trace();
+    constexpr unsigned depth = 128;
+    const unsigned total = depth + tail;
+    for (unsigned i = 0; i < total; ++i) d.initialize_vector(4096 + i*32, pattern(i));
+    dma.issue(C2cDmaInstruction::Load(4096, total));
+
+    unsigned received = 0, issued = 0, last = 0;
+    auto tick = [&] {
+        dma.tick();
+        for (const auto& ar : dma.events()) {
+            check(!ar.returned && ar.address == 4096 + issued*32 &&
+                  ar.count == (issued < depth ? 32 : tail), "wrong D burst extent");
+            issued += ar.count;
+            check(issued <= total && issued - received <= depth, "D RX overcommitted");
+        }
+        d.tick();
+        for (const auto& g : d.grants()) if (g.burst_last) ++last;
+    };
+    auto consume = [&] {
+        const auto v = dma.pop_received();
+        check(v.vector_tag == received && v.payload == pattern(received).payload,
+              "D RX tag or data reordered");
+        ++received;
+        tick();
+    };
+
+    d.ready(0).r = false;
+    d.ready(0).ar = false;
+    for (unsigned t = 0; t < 8; ++t) tick();
+    check(!issued && dma.reserved_rx_beats() == 32 && !dma.outstanding_reads() &&
+          dma.counters().addr_wait, "stalled AR must reserve exactly one burst");
+    d.ready(0).ar = true;
+    for (unsigned t = 1; t <= 4; ++t) {
+        tick();
+        check(issued == t*32 && dma.reserved_rx_beats() == std::min((t+1)*32, depth),
+              "AR did not replace on handshake");
+    }
+    check(issued == depth && dma.counters().ar == 4 && dma.counters().peak_reads == 4 &&
+          dma.counters().r == 0, "D RX must admit four full bursts before first return");
+    d.ready(0).r = true;
+    for (unsigned t = 0; t < 1024 && dma.receive_queue_size() < depth; ++t) tick();
+    for (unsigned t = 0; t < 8; ++t) tick();
+    check(last == 4 && dma.counters().ar == 4 && dma.receive_queue_size() == depth &&
+          dma.counters().rx_wait && d.drained(), "RLAST incorrectly reclaimed RX storage");
+
+    while (received + 1 < tail) consume();
+    for (unsigned t = 0; t < 4; ++t) tick();
+    check(dma.counters().ar == 4, "D burst issued without full reservation");
+    consume();
+    check(dma.reserved_rx_beats() == depth-tail && dma.counters().ar == 4,
+          "Native pop returned combinational credit");
+    tick();
+    check(dma.reserved_rx_beats() == depth && dma.counters().ar == 4,
+          "missing registered AR reservation");
+    tick();
+    check(dma.counters().ar == 5 && issued == total && dma.receive_queue_size() == depth - tail,
+          "D burst waited for RX to empty");
+    for (unsigned t = 0; t < 1024 && !dma.drained(); ++t) {
+        if (dma.receive_ready()) consume();
+        else tick();
+    }
+    check(last == 5 && received == total && dma.counters().r == total && !dma.reserved_rx_beats() &&
+          dma.counters().peak_rx == depth && dma.drained() && d.drained(), "D RX drain");
+}
+
+// With a single RID a new AR cannot use the ID on the sampling edge
+// of RLAST. The synchronous D RAM cannot bypass that write on a pop.
+void dma_read_edges() {
+    Ddr4Model d(deterministic());
+    C2cDmaEngine dma(d);
+    AxiLimits limits;
+    limits.read_ids=1;
+    dma.configure(limits);
+    dma.issue(C2cDmaInstruction::Load(0,2,64));
+    auto tick = [&]{ dma.tick(); d.tick(); };
+    for(unsigned t=0; t<128 && !dma.counters().r; ++t) tick();
+    check(dma.counters().r==1 && dma.counters().ar==1 && dma.reserved_rx_beats()==1 &&
+          !dma.receive_ready(), "RLAST bypassed a registered D port");
+    reject([&]{ dma.front_received(); });
+    reject([&]{ dma.pop_received(); });
+    tick();
+    check(dma.receive_ready() && dma.reserved_rx_beats()==2 && dma.counters().ar==1,
+          "RAM prefetch or RID reservation edge");
+    check(dma.pop_received().vector_tag==0, "wrong first D beat");
+    tick();
+    check(dma.counters().ar==2 && !dma.receive_ready(), "RID reuse handshake edge");
+    for(unsigned t=0; t<128 && !dma.receive_ready(); ++t) tick();
+    check(dma.receive_ready() && dma.pop_received().vector_tag==1 &&
+          dma.drained() && d.drained(), "last beat lost after descriptor completion");
+}
+
+void competing_reads() {
+    auto cfg = deterministic();
+    cfg.request_queue_depth = 32;
+    Ddr4Model d(cfg);
+    C2cDmaEngine dma(d, AxiProfile::data_rx_beats, 4);
+    dma.enable_cycle_trace();
+    for (unsigned s = 0; s < 4; ++s)
+        dma.issue(C2cDmaInstruction::Load(s * 4096, 128, 32, 0, s));
+    std::array<unsigned, 4> reads{};
+    unsigned grants = 0;
+    for (unsigned t = 0; t < 4096 && !dma.drained(); ++t) {
+        dma.tick();
+        for (const auto& e : dma.events()) if (!e.returned) {
+            check(e.stream == grants % 4 && e.count == 32, "fixed priority starved a held D read");
+            ++grants;
+        }
+        for (unsigned s = 0; s < 4; ++s) if (dma.receive_ready(s)) {
+            check(dma.pop_received(s).vector_tag == reads[s]++, "read ordering");
+        }
+        d.tick();
+    }
+    check(grants == 16 && dma.drained() && d.drained(), "D port admission failed to drain");
+}
+
 void dma_split() {
     Ddr4Model d(deterministic());
     C2cDmaEngine dma(d);
     constexpr unsigned n = 33;
-    check(dma.fifo_depth_vectors() == 16 && dma.tx_free(0) == 16, "unexpected target FIFO");
+    check(dma.fifo_depth_vectors() == 128 && dma.tx_free(0) == 16, "D RX/TX profile");
     dma.issue(C2cDmaInstruction::Store(4064, n));
     unsigned sent = 0;
     for (unsigned t = 0; t < 512 && !dma.drained(); ++t) {
@@ -211,8 +332,8 @@ void dma_split() {
         if (dma.receive_ready()) check(dma.pop_received().payload == pattern(received++).payload,
                                        "bad DMA split data");
     }
-    check(received == n && dma.counters().ar == 3 && dma.counters().peak_rx <= 16 &&
-          dma.drained() && d.drained(), "bad AR split or credits");
+    check(received == n && dma.counters().ar == 2 && dma.counters().peak_rx == n &&
+          dma.drained() && d.drained(), "expected 1+32 AR split across 4 KiB");
 }
 }
 
@@ -221,6 +342,10 @@ int main() try {
     stripes_and_data();
     write_response();
     shared_calendar();
+    dma_read_credit(32);
+    dma_read_credit(1);
+    dma_read_edges();
+    competing_reads();
     dma_split();
     std::cout << "AXI burst admission, stripes, R/B and DMA split PASS\n";
 } catch (const std::exception& e) {
