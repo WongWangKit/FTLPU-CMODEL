@@ -34,6 +34,7 @@ public:
   void tick(StreamRegisterFabric &fabric, std::size_t activation_column,
             std::size_t weight_column, StreamDirection weight_direction,
             std::size_t result_column) {
+    if (!pending_ && core_.quiet()) return;
     auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
     pending_.reset();
     in.activation.resize(config_.rows);
@@ -70,9 +71,10 @@ public:
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
       for (std::size_t s = 0; s < rtl::Config::streams; ++s)
-        for (std::size_t lane = 0; lane < config_.terms; ++lane)
-          if (out.weight_consume[r][s] & (std::uint32_t{1} << lane))
-            weight.consume_cell(r, lane, s);
+        if (const auto mask = out.weight_consume[r][s])
+          for (std::size_t lane = 0; lane < config_.terms; ++lane)
+            if (mask & (std::uint32_t{1} << lane))
+              weight.consume_cell(r, lane, s);
     const auto result = StreamId::from_packed(result_stream_);
     StreamOutputPort output(fabric, result_column, result.direction(), "native MXM result");
     for (std::size_t col = 0; col < config_.columns; ++col) {

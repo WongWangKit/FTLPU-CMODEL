@@ -121,6 +121,7 @@ public:
   }
   void reset() { flush(true); }
   void flush(bool reset_storage = false) {
+    quiet_ = false;
     if (reset_storage) {
       parameter_queue_.clear();
       dequant_queue_.clear();
@@ -161,6 +162,7 @@ public:
   }
   const Output &output() const { return out_; }
   bool idle() const {
+    if (quiet_) return true;
     if (!compute_queue_.empty() || !load_queue_.empty() ||
         !parameter_queue_.empty() || !dequant_queue_.empty() ||
         !backend_queue_.empty() || !compute_.idle() || !load_.idle() ||
@@ -174,7 +176,17 @@ public:
     for (const auto &r : out_.result) if (r.values) return false;
     return true;
   }
-  Accumulator &accumulator(std::size_t c) { return accumulators_.at(c); }
+  Accumulator &accumulator(std::size_t c) {
+    // A testbench can keep this reference and enqueue outside MxmCore.
+    external_accumulator_ = true;
+    quiet_ = false;
+    return accumulators_.at(c);
+  }
+  // One real empty tick after drain clears post-edge pulses (launch,
+  // per-lane consumes and accumulator bank events). Thereafter empty
+  // edges are fixed points. Accumulator timestamps are relative to a
+  // pending request; no requests exist while quiet_ is true.
+  bool quiet() const noexcept { return quiet_; }
   void bind_weight_streams(std::size_t q, const std::array<std::size_t, 5> &parameters) {
     if (!idle()) throw std::logic_error("rebind busy native MXM");
     auto next = c_;
@@ -191,6 +203,12 @@ public:
       readiness(out_, false);
       return out_;
     }
+    const bool empty_edge = !external_accumulator_ && !out_.fault &&
+        !in.compute_launch && !in.load_launch && !in.parameter_launch &&
+        !in.dequant_launch && !in.backend_launch && !in.compute_enqueue &&
+        !in.load_enqueue && !in.parameter_enqueue && !in.dequant_enqueue &&
+        !in.backend_enqueue && idle();
+    quiet_ = false;
     Output next;
     next.fault = out_.fault;
     next.top.resize(c_.columns);
@@ -294,6 +312,7 @@ public:
     enqueue_all(in, next.fault);
     readiness(next, true);
     out_ = std::move(next);
+    quiet_ = empty_edge && !out_.fault;
     return out_;
   }
 
@@ -369,6 +388,7 @@ private:
   std::deque<DequantInstruction> dequant_queue_;
   std::deque<BackendInstruction> backend_queue_;
   std::uint16_t tag_ = 0;
+  bool quiet_ = false, external_accumulator_ = false;
   Output out_;
 };
 } // namespace ftlpu::rtl
