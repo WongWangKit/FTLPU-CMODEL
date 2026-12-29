@@ -1,0 +1,30 @@
+// Offline smoke check. Exercise all filter combinations, including missing pairs.
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const page = fs.readFileSync(process.argv[2], 'utf8');
+const data = JSON.parse(page.match(/id="data">([\s\S]*?)<\/script>/)[1]);
+const nodes = {};
+function make() {
+  return {items:[],set textContent(t){this.txt=t;this.items=[]},get textContent(){return this.txt},
+    setAttribute(k,v){this[k]=v},addEventListener(k,f){this[k]=f},appendChild(child){this.items.push(child)}};
+}
+const document = {
+  getElementById(key) {return nodes[key] ||= make()},
+  createElement() {return make()},
+  querySelector(key) {assert.equal(key,'#data');return {textContent:JSON.stringify(data)}}
+};
+vm.runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], {document});
+let done = 0;
+for (const tab of Array.from(nodes.cases.items)) {
+  tab.click();
+  for (const sub of Array.from(nodes.modes.items)) {
+    sub.click();
+    assert(nodes.context.textContent);
+    if (nodes.context.textContent.includes('当前组合')) continue;
+    for (const k of ['cards','measure','windows','packages','detail']) {
+      assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
+    }
+    ++done;
+  }
+}
+assert(done);
+console.log('Rendered '+done+' populated filters, '+data.runs.length+' measured runs.');

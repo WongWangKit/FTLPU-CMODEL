@@ -1,0 +1,100 @@
+// Test-only passive observers. Installed only in temporary audit builds.
+// Signatures are computed in simulation order. No host address or padding
+// participates. The profiled and timed binaries do not contain these hooks.
+#pragma once
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <type_traits>
+#include <bit>
+#include <cstddef>
+
+namespace simbench {
+using U = std::uint64_t;
+struct Digest {
+    U a=0xcbf29ce484222325ull,b=0x6a09e667f3bcc909ull,n=0;
+    void word(U v) {
+        ++n;
+        a = (a ^ v) * 0x100000001b3ull;
+        b = std::rotl(b + 0x9e3779b97f4a7c15ull + v, 29) * 0xd6e8feb86659fd93ull;
+    }
+    template<class... Args> void operator()(Args... args) {
+        (word(static_cast<U>(args)), ...);
+    }
+    template<class Values> void list(const Values& values) {
+        for (auto v : values) (*this)(v);
+    }
+    template<class Packet> void packet(const Packet& p) {
+        for (const auto& row : p.payload) list(row);
+    }
+};
+inline Digest ddr, mem, mxm, vxm, system_edge;
+inline U side;
+struct Sink {
+    std::FILE *out=nullptr;
+    Sink() {
+        auto *name=std::getenv("SIMBENCH_EVENT_FILE");
+        if (!name || !(out=std::fopen(name,"wb"))) std::abort();
+    }
+    ~Sink() { if (std::fclose(out)) std::abort(); }
+};
+template<class Mem>
+inline void issue(U s, U b, U t, const Mem& op) {
+    mem(side,s,b,t,op.address,op.stream,op.opcode,op.map_stream,
+        op.preserve_stream,op.transport_generation,op.transport_launch,
+        op.diagonal_phase,op.routing_owner,op.routing_transfer,
+        op.expert_task_generation,op.expert_task_id,op.delay3);
+}
+template<class Units, class Vector, class Fabrics, class Switches>
+inline void observe(const Units& units, const Vector& vec, const Fabrics& sr, const Switches& sxm) {
+    for (auto& unit:units) {
+        const auto& o=unit.core().output();
+        mxm(o.fault);
+        mxm.list(o.enqueue_ready); mxm.list(o.launch_ready); mxm.list(o.launched);
+        for (const auto& c:o.weight_consume) {
+            // This is the per-stream lane mask, not just the instruction.
+            U i=0;
+            for (auto mask:c) {
+                if (mask) mxm(i,mask);
+                ++i;
+            }
+            mxm(~U{});
+        }
+        for (auto* bus: {&o.top,&o.returned}) {
+            for (const auto& batch:*bus) {
+                mxm(bool(batch));
+                if (batch) for (auto& v:*batch) mxm(v.bits,v.tag,v.alignment_lost);
+            }
+        }
+        for (const auto& r:o.result) {
+            mxm(r.bf16,r.fault,r.address,r.tag,bool(r.values));
+            if (r.values) mxm.list(*r.values);
+            for (const auto& ev:r.bank) mxm(ev.valid,ev.write,ev.row);
+        }
+    }
+    for (U i=0;i<Vector::kTileCount;++i) {
+        const auto& o=vec.tile_output(i);
+        vxm(o.issued_stages,o.arithmetic_stages,o.execute_ready,o.configure_ready,o.done,o.fault);
+        vxm.list(o.consume); vxm.list(o.valid);
+        for (U j=0;j<o.valid.size();++j) if (o.valid[j]) vxm.list(o.bytes[j]);
+    }
+    for (const auto& f:sr) {
+        const auto& a=f.last_cycle_activity();
+        system_edge(a.staged_writes,a.east_staged_writes,a.west_staged_writes,a.c2c_staged_writes);
+    }
+    for (const auto& s:sxm) system_edge(s.cycle(),s.idle());
+}
+template<class Dram> inline void edge(U cycle,bool frozen,bool enabled,bool held,const Dram& dram) {
+    static Sink sink;
+    system_edge(cycle,frozen,enabled,held);
+    for (auto& g:dram.grants())
+        ddr(7,g.request,g.address,g.issue,g.command,g.ready,g.service,g.port,g.channel,
+            g.bank,g.bytes,g.hit,g.distance,g.write,g.tail);
+    ddr.list(dram.refresh_counts());
+    const U row[] = {cycle,ddr.a,ddr.b,ddr.n,mem.a,mem.b,mem.n,
+        mxm.a,mxm.b,mxm.n,vxm.a,vxm.b,vxm.n,system_edge.a,system_edge.b,system_edge.n};
+    if (std::fwrite(row,sizeof(row),1,sink.out)!=1) std::abort();
+    ddr={};mem={};mxm={};vxm={};system_edge={};
+}
+}

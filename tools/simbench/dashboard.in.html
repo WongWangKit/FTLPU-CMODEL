@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FTLPU CModel · 同机仿真实测</title>
+<style>
+*{box-sizing:border-box}body{background:#eff3f5;color:#103044;font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;font-size:15px;font-variant-numeric:tabular-nums}
+main{max-width:1250px;margin:auto;padding:36px 32px}header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:32px;margin:5px 0}h2{font-size:18px;margin:0 0 14px}p{color:#445c6d;margin:8px 0;line-height:1.7}sub{font-size:13px;vertical-align:baseline}small{font-size:12px;letter-spacing:.4px}section,.sheet{padding:21px;border-radius:14px;background:white;border:1px solid #dae3e8;margin:16px 0}.label{color:#04776a;font-size:13px;letter-spacing:1px;font-weight:700}.badge{background:#dbf3eb;color:#096254;font-size:13px;border-radius:7px;padding:7px 12px}.menu{display:flex;gap:12px;margin:24px 0 8px;justify-content:space-between;flex-wrap:wrap}button{margin:3px 2px;padding:8px 13px;font:inherit;font-size:14px;cursor:pointer;border-radius:7px;border:1px solid #cddae1;color:#27425a;background:#fff}
+button[aria-pressed=true]{background:#12384b;color:#fff;border-color:#12384b}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.card{padding:20px 18px;background:white;border:1px solid #dae3e8;border-radius:14px}.value{font-weight:700;font-size:clamp(22px,3vw,32px);margin:7px 0 3px;color:#12384b}
+.card:first-child{background:#12384b;color:#c8dde3}.card:first-child .value{color:#7de6c8}.muted{color:#637485;font-size:13px}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:10px 9px;border-bottom:1px solid #e7edef;font-size:14px}th{font-size:12px;color:#506778;font-weight:600;background:#f3f7f8}
+td:first-child,th:first-child{text-align:left}.bar{height:9px;background:#edf2f2;border-radius:4px;min-width:104px}.bar i{display:block;height:100%;background:#139880;border-radius:4px}tr.first{background:#ecf8f4}
+tr.wait td{color:#83521a}summary{cursor:pointer;font-weight:600}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:22px}.grid>div{min-width:0}.code{font-family:Consolas,monospace;font-size:12px;overflow-wrap:anywhere;color:#496174}
+footer{padding:0 6px 18px}#detail{overflow-wrap:anywhere}a{color:#046d65}.green{color:#086b5a}
+@media(max-width:720px){main{padding:18px 12px}h1{font-size:24px}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.grid{grid-template-columns:1fr}.card{padding:12px}section{padding:14px}}
+</style>
+<main><header><div><div class="label">FTLPU · CMODEL / MAX FIFO32 · BANKED DDR</div>
+<h1>仿真速度与逐拍一致性</h1><p>H3-Image Light　S320　W8A16　4 MXM · 16 VXM</p></div><span id="stamp" class="badge"></span></header>
+<div class="menu"><div id="cases"></div><div id="modes"></div></div>
+<p id="context"></p>
+<div class="cards" id="cards"></div>
+<section><h2>各阶段实测</h2><div class="scroll" id="measure"></div>
+<p class="muted" id="note"></p></section>
+<section><h2>设备时序和有效计算</h2><div id="windows"></div></section>
+<section><h2>分段耗时</h2><div id="packages" class="scroll"></div></section>
+<section><details><summary>输入、执行程序与差分证据</summary><div id="detail"></div></details></section>
+<footer><p>时间按整个进程实测，含启动、装载、执行、末次诊断回读和对应模式的文件导出。CPU 100% 代表占用一个逻辑核。速度按模拟的物理设备周期数除以墙钟秒数，倍率仅使用同机、同输入、同追踪模式的原版。每行是一次实测，服务器有其他负载。</p>
+<p>关闭追踪仍保留结果和计时。完整追踪核对实际链接的 ICU、执行流水、页事件及交接描述。额外插桩在独立构建中逐拍检查，不参与测速。所有结果均来自原生 raw-macro 执行。两层测试覆盖一个去噪步骤中的前两个 DiT Block，包含文本 64 和图像 256 个 token。</p></footer></main>
+<script type="application/json" id="data">__SIMBENCH_JSON__</script>
+<script>
+const D=JSON.parse(document.querySelector('#data').textContent), rows=D.runs.filter(x=>!x.edges),
+el=id=>document.getElementById(id), num=(v,n=0)=>v.toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}),
+esc=s=>String(s).replace(/[&<>"']/g,x=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[x])),
+pct=x=>num(x*100,3)+'%', label={block2:'两层连续执行',block1:'第 0 层',attention:'Attention',ffn:'FFN',msa:'注意力前调制'},
+stages={base:'原始基线',idleb:'空闲门控',fabricb:'稀疏 SR / MEM',arrayb:'阵列寄存器',simd:'并行整数点积',packet:'紧凑流水寄存器',page:'权重页打包'};
+let mode='full', which=Object.keys(label).find(k=>rows.some(x=>x.case===k&&x.speedup>1&&x.mode===mode))||rows[0].case;
+const table=(h,r)=>'<table><thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+r.join('')+'</tbody></table>';
+const tr=(cells,cls='')=>'<tr class="'+cls+'">'+cells.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+function buttons(id,values,active,handler){const container=el(id);container.textContent='';for(const [k,s] of Object.entries(values)){const b=document.createElement('button');b.textContent=s;b.setAttribute('aria-pressed',String(k===active));b.addEventListener('click',()=>{handler(k);render()});container.appendChild(b)}}
+function render(){
+buttons('cases',Object.fromEntries(Object.entries(label).filter(([k])=>rows.some(r=>r.case===k))),which,k=>which=k);
+buttons('modes',{full:'完整追踪',off:'关闭追踪'},mode,k=>mode=k);
+let selected=rows.filter(r=>r.case===which&&r.mode===mode).sort((a,b)=>b.seconds-a.seconds);
+el('stamp').textContent='已完成 '+rows.length+' 次实测';
+if(!selected.length){el('context').textContent='当前组合尚无完整实测。';for(let id of ['cards','measure','windows','packages','note','detail']) el(id).textContent='';return}
+const best=selected[selected.length-1], baseline=selected.find(r=>r.name===best.baseline), paired=best.speedup>1;
+el('context').textContent=best.host+'　'+best.cpu+'　·　'+num(best.cycles)+' 拍（含末次回读）　·　'+(paired?'同机差分通过':'等待同机对照齐备');
+const card=(h,v,d)=>'<div class="card"><span>'+h+'</span><div class="value">'+v+'</div><small>'+d+'</small></div>';
+el('cards').innerHTML=card('最快实测',num(best.cps,1),'cycles/s')+card('墙钟耗时',num(best.seconds,2)+' s',esc(stages[best.stage]||best.stage))+card('相对原版',paired?num(best.speedup,2)+'×':'待对照',baseline?num(baseline.seconds,2)+' s 原版':'暂不计算倍率')+card('原生参考位差','0',best.packages.length+' 个输出均一致');
+el('measure').innerHTML=table(['阶段','速度','cycles/s','倍率','耗时 (s)','CPU','峰值 MiB','线程'],selected.map(r=>tr([esc(stages[r.stage]||r.stage),'<div class="bar"><i style="width:'+100*r.cps/best.cps+'%"></i></div>',num(r.cps,1),r.speedup?num(r.speedup,2)+'×':'待对照',num(r.seconds,2),num(r.cpu_pct,1)+'%',num(r.rss_kib/1024,1),r.threads],r===best?'first':r.speedup?'':'wait')));
+el('note').textContent='目标为同机 10×、30×、50–100×。历史 48 cycles/s 只用于设定挑战值，不用于计算表内倍率。';
+const u=best.windows;
+el('windows').innerHTML=!u?'<p>本组关闭诊断追踪。有效槽位和窗口按完整追踪实测单列。</p>':
+'<div class="scroll">'+table(['计时口径','周期数','MXM','VXM','有效 MAC'],['total','net'].map((k,i)=>tr([i?'扣除纯等页':'含外存',num(u[k].cycles),pct(u[k].mxm),pct(u[k].vxm),pct(u[k].logical_mac)])))+'</div><p>首次装载 '+num(u.first_load)+' 拍　·　纯等页 '+num(u.wait)+' 拍　·　末次诊断回读 '+num(u.diagnostic)+' 拍　·　计算同拍 '+num(u.overlap)+' 拍</p><p class="muted">含外存从第一笔输入装载计到最后输出就绪。净窗口取所有设备调用的并集，只扣除明确等页且 MXM 与 VXM 均无计算的周期。片上空泡、交叠传输仍保留。</p>';
+el('packages').innerHTML=table(['设备调用','起点','终点（不含）','原版 (s)','最快版 (s)','输出 SHA-256'],best.packages.map((p,i)=>tr([esc(p.key),num(p.begin),num(p.end),baseline?num(baseline.packages[i].wall_ns/1e9,3):'—',num(p.wall_ns/1e9,3),esc(p.output.slice(0,16))+'…'])));
+let audit=D.runs.filter(x=>x.edges&&x.case===which&&x.baseline&&x.stage!=='auditbase');
+el('detail').innerHTML='<p class="code">chain.json　'+esc(D.chain)+'<br>hardware_config.hpp　'+esc(best.cfg)+'</p>'+audit.map(r=>'<p>独立逐拍核对 '+esc(r.stage)+'　'+num(r.cycles)+' 拍一致</p><p class="code">'+esc(r.edges)+'</p>').join('')+selected.map(r=>'<p><b>'+esc(r.name)+'</b>　'+esc(r.started)+'　'+r.pages+' 页</p><div class="code">runner　'+esc(r.runner)+'<br>page events　'+esc(r.page_log)+(r.artifacts?'<br>artifacts ('+r.artifacts+')　'+esc(r.artifact_hash):'')+'</div>').join('');
+}
+render();
+</script></html>

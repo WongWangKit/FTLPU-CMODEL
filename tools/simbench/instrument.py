@@ -1,0 +1,50 @@
+"""Insert exact-match, observation-only probes in a scratch copy of CModel."""
+from pathlib import Path
+import sys
+
+
+def instrument(root):
+    base = Path(root).resolve()
+    if any((d / ".git").exists() for d in (base, *base.parents)):
+        raise ValueError("use an extracted archive, never the source tree")
+    target = base / "include/ftlpu"
+    (target / "simbench_log.hpp").write_bytes(Path(__file__).with_name("cycle_log.hpp").read_bytes())
+
+    def change(name, rules):
+        path = target / (name + ".hpp")
+        text = path.read_text()
+        for anchor, code, after in rules:
+            if text.count(anchor) != 1:
+                raise ValueError(f"expected one match: {name}: {anchor}")
+            text = text.replace(anchor, anchor + "\n" + code if after else code + "\n" + anchor)
+        path.write_text('#include "ftlpu/simbench_log.hpp"\n' + text)
+
+    change("system/c2c_dma_system", [
+        ("        ddr4_.tick();",
+         "        simbench::edge(cycle_,chip_.compute_frozen(),chip_.icu().compute_enabled(),chip_.icu().common_barrier_holding(),ddr4_);", True),
+    ])
+    change("system/tsp_slice_system", [
+        ("                auto& fabric = streams_[hemisphere];", "                simbench::side=hemisphere;", True),
+        ("        icu_.advance_barrier_events();", "        simbench::observe(mxms_,vxm_,streams_,sxms_);", True),
+    ])
+    change("mem/mem_array", [
+        ("                if (capture_trace_) executed_instructions_.push_back({s, b, tile, op});",
+         "                simbench::issue(s,b,tile,op);", False),
+    ])
+    change("c2c/ddr4", [
+        ("        accept_address(transport_lane, false);\n        const auto id = allocate_request_id();",
+         "        simbench::ddr(1,cycle_,id,address,transport_lane.value_or(~std::size_t{}));", True),
+        ("        accept_address(transport_lane, true);\n        const auto id = allocate_request_id();",
+         "        simbench::ddr(2,cycle_,id,address,transport_lane.value_or(~std::size_t{})); simbench::ddr.packet(vector);", True),
+        ("        read_completions_.erase(it);",
+         "        simbench::ddr(3,cycle_,id,completion.address); simbench::ddr.packet(completion.vector);", True),
+        ("        write_completions_.erase(it);", "        simbench::ddr(4,cycle_,id,completion.address);", True),
+        ("            if (a.write())\n                responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});",
+         "            simbench::ddr(5,cycle_,r.id,r.address,a.due,a.write());", False),
+        ("            write_completions_.push_back(b.reply);",
+         "            simbench::ddr(6,cycle_,b.reply.id,b.reply.address,b.due);", True),
+    ])
+
+
+if __name__ == "__main__":
+    instrument(sys.argv[1])
