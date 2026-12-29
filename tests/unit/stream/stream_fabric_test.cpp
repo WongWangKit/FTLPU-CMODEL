@@ -95,6 +95,28 @@ int main()
         assert(value.valid && value.last && value.transport);
         assert(value.vector_tag == 99 && value.data == word[i]);
     }
+    // Partial segments never cross the boundary. A full segment remains
+    // visible to observing ports even when one lane suppresses forwarding.
+    unsigned observed = 0;
+    fabric.for_each_valid_segment(0, ftlpu::StreamDirection::East,
+        [&](auto, auto, auto) { ++observed; });
+    assert(observed == 0);
+    fabric.begin_cycle();
+    const auto west = ftlpu::StreamId::West(ftlpu::hw::kStreamsPerDirection - 1);
+    fabric.stage_payload_segment(0, 0, west, word, 25, "MEM Read");
+    fabric.stage_payload_segment(0, 1, west, word, 26, "MEM Read");
+    fabric.commit_cycle();
+    fabric.begin_cycle();
+    fabric.consume(0, 1, 0, west);
+    fabric.for_each_valid_segment(0, ftlpu::StreamDirection::West,
+        [&](auto tile, auto index, bool consumed) {
+            assert(index == ftlpu::hw::kStreamsPerDirection - 1);
+            assert(consumed == (tile == 1));
+            assert(fabric.segment_available_for_forwarding(0, tile, west) == !consumed);
+            observed |= 1u << tile;
+        });
+    assert(observed == 3);
+    fabric.commit_cycle();
     // No stale cache may leak into a reused slot, including a compute
     // hold while a transport beat passes through an independent port.
     for (int i=0; i<100; ++i) {

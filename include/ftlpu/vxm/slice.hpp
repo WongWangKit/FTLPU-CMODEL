@@ -206,19 +206,26 @@ public:
   }
   void read_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
                     std::size_t column, StreamDirection direction) {
-    for (unsigned t = 0; t < kTileCount; ++t)
-      for (unsigned s = 0; s < 32; ++s) {
-        const auto& f = fabric[hemisphere_index(input_group_source(s / 2))];
-        const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
-        if (const auto* packed = f.packed_view(column, t, id)) {
-          for (unsigned l = 0; l < kLanes; ++l)
-            input_[t].stream[s][l] = packed->bytes[l];
-        } else if (f.segment_valid(column, t, id)) {
-          const auto& cells = f.segment_view(column, t, id);
-          for (unsigned l = 0; l < kLanes; ++l)
-            input_[t].stream[s][l] = cells[l].data;
-        }
-      }
+    std::array<std::uint32_t, hw::kHemispheres> inputs{};
+    for (unsigned g = 0; g < 16; ++g)
+      inputs[hemisphere_index(input_group_source(g))] |= std::uint32_t{3} << (g * 2);
+    for (std::size_t h = 0; h < fabric.size(); ++h) {
+      if (!inputs[h]) continue;
+      const auto& f = fabric[h];
+      f.for_each_valid_segment(column, direction,
+        [&](std::size_t t, std::size_t s, bool /* consumed */) {
+          if (s >= 32 || !(inputs[h] & (std::uint32_t{1} << s))) return;
+          const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+          if (const auto* packed = f.packed_view(column, t, id)) {
+            for (unsigned l = 0; l < kLanes; ++l)
+              input_[t].stream[s][l] = packed->bytes[l];
+          } else {
+            const auto& cells = f.segment_view(column, t, id);
+            for (unsigned l = 0; l < kLanes; ++l)
+              input_[t].stream[s][l] = cells[l].data;
+          }
+        });
+    }
   }
   void
   consume_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
@@ -271,7 +278,7 @@ public:
     for (unsigned t = 0; t < kTileCount; ++t) {
       auto in = std::move(input_[t]);
       input_[t] = {};
-      const auto pre = tile_output(t);
+      const auto &pre = tile_output(t);
       const bool load_ready = tile_idle(t);
       if (buffers_[t].ready()) {
         const auto &b = buffers_[t].bundle();

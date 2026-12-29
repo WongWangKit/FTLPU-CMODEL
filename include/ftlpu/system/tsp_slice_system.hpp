@@ -22,6 +22,7 @@
 #include <algorithm>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -1131,9 +1132,18 @@ private:
                 transfer.destination.column,
                 transfer.destination.direction,
                 transfer.name);
+            // Keep tile/stream ordering for arbitration, diagnostics and
+            // first-fault behaviour, independent of the order of SR writes.
+            static_assert(hw::kStreamsPerDirection <= 64);
+            std::array<std::uint64_t, hw::kTileRows> pending{};
+            source_fabric.for_each_valid_segment(
+                transfer.source.column, transfer.source.direction,
+                [&](std::size_t tile, std::size_t stream, bool consumed) {
+                    if (!consumed) pending[tile] |= std::uint64_t{1} << stream;
+                });
             for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-                for (std::size_t stream = 0;
-                     stream < hw::kStreamsPerDirection; ++stream) {
+                for (auto mask = pending[tile]; mask; mask &= mask - 1) {
+                    const std::size_t stream = std::countr_zero(mask);
                     // The VXM output and passive bypass share one boundary
                     // mux.  A result produced in this cycle owns its output
                     // byte; an unrelated value on the same numbered input
@@ -1163,9 +1173,6 @@ private:
                         && vxm_requires_stream_from(source, tile, stream)) {
                         continue;
                     }
-
-                    if (!source_fabric.segment_available_for_forwarding(
-                            transfer.source.column, tile, stream_id)) continue;
 
                     // A bridge forwards provenance, but is not a new
                     // transport ingress. Preserve per-lane metadata on

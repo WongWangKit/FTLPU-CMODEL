@@ -347,6 +347,24 @@ public:
         }
     }
 
+    // Enumerate only complete pre-edge segments. A tap can still observe a
+    // consumed value, but the passive bridge must suppress that segment.
+    // Visitors must not modify this fabric. Order is not arbitration order.
+    template<class Visitor>
+    void for_each_valid_segment(std::size_t column, StreamDirection direction,
+                                Visitor visit) const
+    {
+        check_column(column);
+        const bool west = direction == StreamDirection::West;
+        for (const auto k : current_.groups[2 * column + west]) {
+            const auto& src = current_.entries[k];
+            if (src.valid != full) continue;
+            const auto stream = (k % per_column) / hw::kTileRows;
+            visit(k % hw::kTileRows, stream - (west ? hw::kEastStreams : 0),
+                  src.consumed != 0);
+        }
+    }
+
     bool has_live_port(std::size_t column, StreamDirection direction) const {
         check_column(column);
         return !current_.groups[2 * column + (direction == StreamDirection::West)].empty();
