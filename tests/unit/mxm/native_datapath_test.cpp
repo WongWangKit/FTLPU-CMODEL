@@ -136,7 +136,53 @@ static void bank_conflict() {
   check(acc.memory(0) == ones && acc.memory(2) == ones, "conflicting write was committed");
 }
 
+static void accumulator_reuse() {
+  using Op = BackendOperation;
+  constexpr auto latency = Config::backend_latency;
+  Config cfg;
+  Accumulator acc(cfg);
+  const std::vector<std::uint32_t> ones(cfg.outputs, 0x3f800000u);
+  const auto active = [](unsigned t) { return t < 300 && t%11 != 2 && t%5 != 0; };
+  for (unsigned a=0; a<32; ++a) acc.initialize(a, ones);
+  for (unsigned t=0; t<300+latency; ++t) {
+    std::optional<Accumulator::Request> cmd;
+    std::optional<std::vector<Value>> partial;
+    if (active(t))
+      cmd = Accumulator::Request{{t%2 ? Op::AccOut : Op::DirectOut,
+        std::uint16_t(t%32), bool(t%3)}, t%7 ? std::optional(std::uint16_t(t)) : std::nullopt};
+    if (t>=3 && active(t-3))
+      partial.emplace(cfg.outputs,Value{0x40000000u,std::uint16_t(t-3)});
+    const auto o = acc.tick(cmd,partial);
+    check(!o.fault && bool(o.values)==(t>=latency && active(t-latency)), "sparse retirement");
+    if (o.values) {
+      const auto source=t-latency;
+      auto expected=std::uint32_t(source%2 ? 0x40400000 : 0x40000000);
+      if (source%3) expected=fp::mxm_bf16(expected);
+      check(o.tag==source && o.address==source%32 && o.bf16==bool(source%3), "retirement flags");
+      for (auto lane:*o.values) check(lane==expected, "stale accumulator value");
+    }
+  }
+  check(acc.idle(), "sparse retirement drain");
+  for (unsigned phase=0; phase<latency; ++phase) {
+    acc.tick(Accumulator::Request{{Op::AccStore,0,false}, 0});
+    for (unsigned j=0; j<phase; ++j) acc.tick();
+    acc.flush();
+    for (unsigned j=0; j<=latency; ++j) {
+      const auto o = acc.tick();
+      check(!o.fault && !o.values && acc.idle() && acc.memory(0)==ones, "flush retained stale request");
+    }
+  }
+  // Same-address reservation expires only after the writeback edge.
+  acc.tick(Accumulator::Request{{Op::Store,0,false},0});
+  const auto early=acc.tick(Accumulator::Request{{Op::Store,0,false},1});
+  check(!early.fault && acc.tick().fault, "in-flight store reservation lost");
+  acc.reset();
+  acc.tick(Accumulator::Request{{Op::AccOut,0,false},0});
+  check(acc.tick().fault,"reset retained accumulator initialization");
+}
+
 int main() try {
+  accumulator_reuse();
   ingress(WeightFormat::Int8, 1, 5);
   ingress(WeightFormat::Fp4E2M1, 0x22, 5);
   ingress(WeightFormat::Fp8E4M3Fn, 0x38, 5);

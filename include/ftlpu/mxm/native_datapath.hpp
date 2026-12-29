@@ -373,8 +373,8 @@ public:
     c_.validate();
   }
   void flush() {
-    pending_.clear();
-    cycle_ = 0;
+    for (auto& p : pending_) p.active = false;
+    used_ = cursor_ = 0;
     fault_ = false;
   }
   void reset() {
@@ -387,25 +387,32 @@ public:
     initialized_.at(a) = true;
   }
   const auto &memory(std::size_t a) const { return memory_.at(a); }
-  bool idle() const { return pending_.empty(); }
+  bool idle() const { return used_ == 0; }
   Output tick(std::optional<Request> launch = {},
               const std::optional<std::vector<Value>>& partial = {}) {
     Output o;
     o.fault = fault_;
+    // One request per edge, with fixed retirement latency. A bubble never
+    // changes the age of another request. Preserve each slot's batch storage.
+    constexpr std::size_t latency = Config::backend_latency;
     if (launch) {
       launch->instruction.encode(c_);
-      pending_.push_back({cycle_, *launch});
+      auto& slot = pending_[cursor_];
+      slot.request = *launch;
+      slot.active = true;
+      slot.valid = slot.ok = slot.reserved = false;
+      ++used_;
     }
-    Pending *first = nullptr, *writeback = nullptr, *capture = nullptr;
-    for (auto &p : pending_) {
-      const auto age = cycle_ - p.edge;
-      if (age == 1)
-        first = &p;
-      if (age == 3)
-        capture = &p;
-      if (age == Config::backend_latency && p.valid && writes(p.request.instruction.operation))
-        writeback = &p;
-    }
+    auto at_age = [&](std::size_t age) -> Pending* {
+      if (age > latency) return nullptr;
+      auto& slot = pending_[(cursor_ + pending_.size() - age) % pending_.size()];
+      return slot.active ? &slot : nullptr;
+    };
+    auto* first = at_age(1);
+    auto* capture = at_age(3);
+    auto* retire = at_age(latency);
+    auto* writeback = retire && retire->valid && writes(retire->request.instruction.operation)
+        ? retire : nullptr;
     const bool collision = first &&
                            accumulates(first->request.instruction.operation) &&
                            writeback &&
@@ -415,13 +422,12 @@ public:
     if (first && (accumulates(first->request.instruction.operation) ||
                   writes(first->request.instruction.operation)))
       for (const auto &p : pending_)
-        if (&p != first && p.reserved && cycle_ - p.edge <= Config::backend_latency &&
+        if (p.active && &p != first && p.reserved &&
             p.request.instruction.address == first->request.instruction.address)
           hazard = true;
     o.fault =
         o.fault || collision || hazard || (bool(capture) != bool(partial));
-    for (auto &p : pending_) {
-      const auto age = cycle_ - p.edge;
+    auto advance = [&](Pending& p, std::size_t age) {
       const auto cmd = p.request.instruction;
       const bool acc = accumulates(cmd.operation);
       if (age == 1) {
@@ -441,10 +447,10 @@ public:
       if (age == 3) {
         if (!partial || partial->size() != c_.outputs) {
           o.fault = true;
-          continue;
+          return;
         }
         if (!p.ok)
-          continue;
+          return;
         p.result.resize(c_.outputs);
         p.valid = true;
         if (!p.request.tag)
@@ -477,18 +483,25 @@ public:
               x = fp::mxm_bf16(x);
         }
       }
+    };
+    // Retire in the same (oldest first) order as the launch queue. Only
+    // three ages have an action, and a coincident stage is evaluated once.
+    if (retire) advance(*retire, latency);
+    if (capture && capture != retire) advance(*capture, 3);
+    if (first && first != retire) advance(*first, 1);
+    if (retire) {
+      retire->active = false;
+      --used_;
     }
-    while (!pending_.empty() && cycle_ - pending_.front().edge >= Config::backend_latency)
-      pending_.pop_front();
+    if (++cursor_ == pending_.size()) cursor_ = 0;
     fault_ = o.fault;
-    ++cycle_;
     return o;
   }
 
 private:
   struct Pending {
-    std::size_t edge;
-    Request request;
+    bool active = false;
+    Request request{};
     std::vector<std::uint32_t> b, result;
     bool valid = false, ok = false, reserved = false;
   };
@@ -514,8 +527,8 @@ private:
   Config c_;
   std::vector<std::vector<std::uint32_t>> memory_;
   std::vector<bool> initialized_;
-  std::deque<Pending> pending_;
-  std::size_t cycle_ = 0;
+  std::array<Pending, Config::backend_latency + 1> pending_{};
+  std::size_t cursor_ = 0, used_ = 0;
   bool fault_ = false;
 };
 } // namespace ftlpu::rtl
