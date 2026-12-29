@@ -1,5 +1,5 @@
 #pragma once
-#include "ftlpu/mxm/native_datapath.hpp"
+#include "ftlpu/mxm/packet_cell.hpp"
 namespace ftlpu::rtl {
 using Batch = std::vector<Value>;
 class ResultReturn {
@@ -110,8 +110,17 @@ public:
         backend_(c.columns, Config::result_hop), returns_(c),
         remaining_(c.rows), load_word_(c.rows) {
     c_.validate();
+#ifdef FTLPU_X86_DOT
+    if (c.terms == 16 && c.outputs == 16 && fp::narrow_available())
+      packets_.resize(c.rows*c.columns);
+    else
+#endif
+      cells_.reserve(c.rows*c.columns);
     for (std::size_t r = 0; r < c.rows; ++r) {
       dequantizers_.emplace_back(c);
+#ifdef FTLPU_X86_DOT
+      if (!packets_.empty()) continue;
+#endif
       for (std::size_t col = 0; col < c.columns; ++col)
         cells_.emplace_back(c, r == 0, col == c.columns - 1);
     }
@@ -135,6 +144,9 @@ public:
     dequant_.reset();
     backend_.reset();
     returns_.reset();
+#ifdef FTLPU_X86_DOT
+    for (auto& p : packets_) p.reset();
+#endif
     for (auto &c : cells_)
       c.reset();
     for (auto &d : dequantizers_) {
@@ -169,6 +181,9 @@ public:
         !parameter_.idle() || !dequant_.idle() || !backend_.idle() ||
         !returns_.idle()) return false;
     for (auto n : remaining_) if (n) return false;
+#ifdef FTLPU_X86_DOT
+    for (const auto& p : packets_) if (!p.idle()) return false;
+#endif
     for (const auto &c : cells_) if (!c.idle()) return false;
     for (const auto &d : dequantizers_) if (!d.idle()) return false;
     for (const auto &a : accumulators_) if (!a.idle()) return false;
@@ -254,6 +269,11 @@ public:
         if (compute_.row(r)) next.fault = true;
         ingress.reset();
       }
+#ifdef FTLPU_X86_DOT
+      if (!packets_.empty())
+        tick_packets(r, ingress, dequantizers_[r].output().weight);
+      else
+#endif
       for (std::size_t col = c_.columns; col--;) {
         const auto p = r * c_.columns + col;
         const auto& a = col ? cells_[p-1].output().activation : ingress;
@@ -364,6 +384,33 @@ private:
         run && !backend_queue_.empty()};
   }
   Config c_;
+#ifdef FTLPU_X86_DOT
+  std::vector<PacketCell> packets_;
+  void tick_packets(std::size_t r, const std::optional<Activation>& a,
+                    const std::optional<Weight>& w) {
+    PacketCell::ActivationPort input;
+    PacketCell::WeightPort load;
+    input.assign(a);
+    load.assign(w);
+    auto* row = &packets_[r*c_.columns];
+    for (std::size_t col = c_.columns; col--;) {
+      auto& cell = row[col];
+      cell.tick(col ? row[col-1].activation : input,
+                col ? row[col-1].weight : load,
+                r ? &(row-c_.columns)[col].partial() : nullptr,
+                col == c_.columns-1);
+      out_.fault |= cell.fault;
+      if (r == c_.rows-1) {
+        auto& top = out_.top[col];
+        const auto& reg = cell.partial();
+        if (reg.mask==0xffff) {
+          if (!top) top.emplace(16);
+          for (unsigned i=0;i<16;++i) (*top)[i] = Value{reg.bits[i],reg.tag,false};
+        } else top.reset();
+      }
+    }
+  }
+#endif
   std::vector<Supercell> cells_;
   std::vector<WeightDequantizer> dequantizers_;
   std::vector<Accumulator> accumulators_;

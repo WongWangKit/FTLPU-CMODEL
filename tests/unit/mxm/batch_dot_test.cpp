@@ -1,4 +1,4 @@
-#include "ftlpu/core/batch_dot.hpp"
+#include "ftlpu/mxm/packet_cell.hpp"
 
 #include <array>
 #include <cstdint>
@@ -63,10 +63,103 @@ void check_dot(BatchDot fn, const char* name) {
     std::cout << name << " width=" << N << " batches=32000 scalar_fallback=" << fallback << '\n';
 }
 
+#ifdef FTLPU_X86_DOT
+static void check_add_packet() {
+    if (!narrow_available()) return;
+    std::mt19937 rng(0x5861);
+    alignas(64) std::uint32_t x[16], y[16], z[16];
+    auto csr = _mm_getcsr();
+    for (unsigned n=0; n<80000; ++n) {
+        _mm_setcsr((csr & ~0xe040u) | (((n >> 8)&3)<<13) | ((n%19==0)?0x8040:0));
+        for (unsigned i=0; i<16; ++i) {
+            x[i] = rng();
+            y[i] = rng();
+            switch (i%8) {
+                case 0: x[i] &= 0x807fffffu; y[i] &= 0x80ffffffu; break;
+                case 1: y[i] = x[i] ^ 0x80000000u; break;
+                case 2: x[i] &= 0x80000000u; y[i] &= 0x80000000u; break;
+                case 3: x[i] |= 0x7f800000u; break;
+                case 4: y[i] = (x[i]^0x80000000u)+1; break;
+            }
+        }
+        add_packet(x,n%11?y:nullptr,z);
+        for (unsigned i=0; i<16; ++i)
+            if (z[i]!=add(x[i],n%11?y[i]:0)) throw std::logic_error("packet partial add");
+    }
+    _mm_setcsr(csr);
+}
+
+static void check_cells() {
+    using namespace ftlpu::rtl;
+    if (!narrow_available()) return;
+    Config c;
+    c.terms=c.outputs=16;
+    Supercell bottom(c,true,false), top(c,false,true);
+    PacketCell p,q;
+    std::mt19937 rng(421);
+    auto check = [](const Supercell& cell,const PacketCell& fast) {
+        auto& expected = cell.output();
+        if (expected.fault!=fast.fault || fast.idle()!=cell.idle() ||
+            bool(expected.activation)!=fast.activation.valid ||
+            bool(expected.weight)!=fast.weight.valid)
+            throw std::logic_error("cell edge");
+        if (expected.weight && (fast.weight.buffer!=expected.weight->buffer ||
+            !std::equal(expected.weight->values.begin(),expected.weight->values.end(),
+                        fast.weight.words.begin()))) throw std::logic_error("weight forwarding");
+        for (unsigned n=0;n<16;++n) {
+            auto match = [n](auto& opt, auto& reg) {
+                return bool(opt)==bool(reg.mask&(1u<<n)) &&
+                    (!opt || (opt->bits==reg.bits[n] && opt->tag==reg.tag &&
+                              opt->alignment_lost==bool(reg.lost&(1u<<n))));
+            };
+            if (!match(expected.dot[n],fast.dot()) || !match(expected.partial[n],fast.partial()))
+                throw std::logic_error("packet register");
+        }
+    };
+    unsigned applications=0;
+    for (unsigned epoch=0;epoch<200;++epoch) {
+        bottom.reset();top.reset();p.reset();q.reset();
+        for (unsigned t=0;t<320;++t) {
+            Supercell::Input in;
+            auto words=[&]() {
+                std::vector<std::uint16_t> a(16);
+                const unsigned lo=epoch%9==2?1:epoch%9==3?230:epoch%9==4?70:111;
+                for(auto& x:a) {
+                    const unsigned r=rng();
+                    x=epoch%9==0?r:(r%11==0?r&0x807f:
+                        (r&0x807f)|((lo+(r>>9)%(epoch%9==1?22:12))<<7));
+                }
+                return a;
+            };
+            if (t<260 && (t<48 || rng()%3))
+                in.weight=Weight{words(),bool((t/24)&1)};
+            if (t<280 && (t>=24 || epoch%4==0) && rng()%5)
+                in.activation=Activation{words(),bool(((t/24)&1)^1),std::uint16_t(t)};
+            if (t==190 && epoch%5==0 && in.weight && in.activation)
+                in.activation->buffer=in.weight->buffer;
+            PacketCell::ActivationPort a;
+            PacketCell::WeightPort w;
+            a.assign(in.activation);
+            w.assign(in.weight);
+            // The second row intentionally sees mistagged and missing operands.
+            top.tick_ports(in.activation,in.weight,bottom.output().partial);
+            q.tick(a,w,&p.partial(),true);
+            bottom.tick(in);
+            p.tick(a,w,nullptr,false);
+            check(bottom,p);check(top,q);
+            applications+=2;
+        }
+    }
+    std::cout<<"differential cell edges="<<applications<<"\n";
+}
+#endif
+
 int main() {
     if (batch_dot(8,16) || batch_dot(16,8) || batch_dot(5,5))
         throw std::logic_error("unsupported batch geometry");
 #ifdef FTLPU_X86_DOT
+    check_add_packet();
+    check_cells();
     if (__builtin_cpu_supports("avx2")) {
         check_dot<8>(dot_avx2<8>, "avx2");
         check_dot<16>(dot_avx2<16>, "avx2");

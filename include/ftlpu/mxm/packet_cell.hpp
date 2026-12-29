@@ -1,0 +1,135 @@
+#pragma once
+#include "ftlpu/core/narrow_dot.hpp"
+#include "ftlpu/mxm/native_datapath.hpp"
+
+namespace ftlpu::rtl {
+#ifdef FTLPU_X86_DOT
+// Private representation of a 16-output Supercell. The vertical register's
+// tag is necessarily uniform: every valid lane in a dot comes from one
+// activation, and a partial with a different tag must fault, never propagate.
+// Keep separate valid masks for partial loads and error/drain edges.
+class PacketCell {
+public:
+  struct ActivationPort {
+    std::array<std::uint16_t,16> words{};
+    fp::NarrowOperand packed{};
+    bool valid{}, buffer{};
+    std::uint16_t tag{};
+    void assign(const std::optional<Activation>& a) {
+      valid = bool(a);
+      if (!valid) return;
+      if (a->values.size()!=16) throw std::invalid_argument("activation shape");
+      std::copy_n(a->values.data(),16,words.data());
+      buffer = a->buffer;
+      tag = a->tag;
+      fp::prepare_operand(packed,words.data());
+    }
+  };
+  struct WeightPort {
+    std::array<std::uint16_t,16> words{};
+    bool valid{}, buffer{};
+    void assign(const std::optional<Weight>& w) {
+      valid = bool(w);
+      if (!valid) return;
+      if (w->values.size()!=16) throw std::invalid_argument("weight shape");
+      std::copy_n(w->values.data(),16,words.data());
+      buffer = w->buffer;
+    }
+  };
+  struct Register {
+    std::uint32_t bits[16]{};
+    std::uint16_t mask{}, tag{}, lost{};
+  };
+  const Register& partial() const { return adds_[add_]; }
+  const Register& dot() const { return dots_[dot_]; }
+  bool idle() const { return !activation.valid && !weight.valid && !live_; }
+  void reset() {
+    activation.valid = weight.valid = fault = false;
+    dot_ = add_ = live_ = 0;
+    for (auto& w:weights_) w.clear();
+    for (auto& d:dots_) d.mask = 0;
+    for (auto& p:adds_) p.mask = 0;
+  }
+  ActivationPort activation;
+  WeightPort weight;
+  bool fault{};
+
+  void tick(const ActivationPort& a, const WeightPort& w,
+            const Register* below, bool last) {
+    // Read the old last stage before it becomes this cycle's insertion
+    // slot. The next index is the post-edge output (also for depth one).
+    auto& d = dots_[dot_];
+    auto& p = adds_[add_];
+    p.tag = d.tag;
+    p.mask = d.mask;
+    if (below) {
+      const bool wrong = d.mask && below->mask && d.tag!=below->tag;
+      fault |= d.mask!=below->mask || wrong;
+      p.mask = wrong ? 0 : std::uint16_t(d.mask & below->mask);
+    }
+    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits);
+    if (live_) --live_;
+    if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
+
+    activation.valid = a.valid;
+    if (a.valid) {
+      activation = a;
+      auto& bank = weights_[a.buffer];
+      fault |= bank.count!=16;
+      bank.compute(a,d);
+      if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
+    } else {
+      d.mask = 0;
+    }
+    if (++dot_==dots_.size()) dot_ = 0;
+    if (++add_==adds_.size()) add_ = 0;
+
+    weight.valid = false;
+    if (!w.valid) return;
+    if (a.valid && w.buffer==a.buffer) {
+      fault = true;
+      return;
+    }
+    auto& bank = weights_[w.buffer];
+    bank.head = (bank.head+15)&15;
+    auto* row = bank.data.data()+bank.head*16;
+    if (bank.count==16) {
+      if (!last) {
+        weight.valid = true;
+        weight.buffer = w.buffer;
+        std::copy_n(row,16,weight.words.data());
+      }
+    } else ++bank.count;
+    std::copy_n(w.words.data(),16,row);
+    bank.decoded.prepared = false;
+  }
+
+private:
+  struct Bank {
+    std::array<std::uint16_t,256> data{};
+    unsigned head{}, count{};
+    fp::NarrowWeights decoded{};
+    void clear() { count = head = 0; decoded.prepared = false; }
+    void compute(const ActivationPort& a, Register& d) {
+      d.mask = std::uint16_t((1u << count) - 1);
+      d.tag = a.tag;
+      d.lost = 0;
+      if (count==16) {
+        if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head);
+        if (fp::narrow_dot(a.packed,decoded,d.bits)) return;
+      }
+      for (unsigned i=0; i<count; ++i) {
+        const auto* row = data.data() + 16*((head+i)&15);
+        const auto v = fp::dot(a.words,{row,16});
+        d.bits[i] = v.bits;
+        if (v.alignment_lost) d.lost |= std::uint16_t(1u<<i);
+      }
+    }
+  };
+  std::array<Bank,Config::weight_buffers> weights_{};
+  std::array<Register,Config::dot_stages> dots_{};
+  std::array<Register,Config::partial_add_stages> adds_{};
+  unsigned dot_{}, add_{}, live_{};
+};
+#endif
+} // namespace ftlpu::rtl
