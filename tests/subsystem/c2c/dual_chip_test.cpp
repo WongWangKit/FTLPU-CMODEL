@@ -53,6 +53,69 @@ public:
     std::vector<C2cVector> sent{};
 };
 
+void test_indexed_round_trip()
+{
+    struct Loopback : VectorTransport {
+        bool accept{true};
+        bool can_send() const noexcept { return accept; }
+        bool receive_ready(std::size_t stream) const {
+            return stream == 0 && !received.empty();
+        }
+        C2cVector pop_received(std::size_t) {
+            return VectorTransport::pop_received();
+        }
+    } wire;
+    auto fabric = StreamRegisterFabric(1);
+    auto rx = C2cRxSlice({0, StreamDirection::West}, "loop RX", true);
+    auto tx = C2cTxSlice({0, StreamDirection::West}, "loop TX", true);
+    constexpr std::size_t count = 2 * hw::kTileRows + 3;
+    for (int trial = 0; trial < 2; ++trial) {
+        fabric.reset();
+        rx.reset();
+        tx.reset();
+        wire.sent.clear();
+        wire.received.clear();
+        std::vector<std::size_t> received_at;
+        for (std::size_t v = 0; v < count; ++v)
+            wire.received.push_back(make_vector(static_cast<std::uint8_t>(v), 200+v));
+        rx.issue(C2cInstruction::Receive(0, Hemisphere::East, 1, 0, true, 3, count, 2, 3));
+        tx.issue(C2cInstruction::Send(0, count, 3));
+
+        const auto latency = hw::kTileRows + 1;
+        std::size_t last = 0;
+        for (std::size_t cycle = 0; cycle < 5 * count + latency; ++cycle) {
+            fabric.begin_cycle();
+            rx.evaluate_shared(fabric, wire, 1,
+                [&](const auto&) { return !trial || cycle % 3 != 1; },
+                [&](const C2cReceiveNotification& event) {
+                    require(event.consumer.base_row == 3 + 2*received_at.size()
+                         && event.vector_tag == 200 + received_at.size(),
+                        "indexed RX lost vector identity");
+                    received_at.push_back(cycle);
+                    last = cycle + latency;
+                });
+            wire.accept = received_at.size() != count || cycle < last || cycle >= last+2;
+            tx.evaluate(fabric, wire);
+            fabric.commit_cycle();
+            const auto ready = static_cast<std::size_t>(std::count_if(
+                received_at.begin(), received_at.end(),
+                [&](auto start) { return cycle >= start + latency; }));
+            require(wire.sent.size() == ready - static_cast<std::size_t>(!wire.accept),
+                "indexed TX emitted on wrong cycle");
+            if (received_at.size() == count) {
+                require(rx.idle() == (cycle >= last), "RX lost final tile");
+                require(tx.idle() == (cycle >= last+2), "TX backpressure not retained");
+                if (cycle >= last+2) break;
+            }
+        }
+        require(wire.sent.size() == count && rx.completed_instruction_count(0) == 1,
+            "indexed round trip did not drain");
+        for (std::size_t i = 0; i < count; ++i)
+            require(wire.sent[i].payload == make_vector(static_cast<std::uint8_t>(i), 0).payload
+                    && wire.sent[i].vector_tag == 200+i, "indexed vector changed");
+    }
+}
+
 void test_rx_diagonal_pipeline_accepts_one_vector_per_cycle()
 {
     constexpr auto kColumn = 0U;
@@ -377,6 +440,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
 
 int main()
 try {
+    test_indexed_round_trip();
     test_rx_diagonal_pipeline_accepts_one_vector_per_cycle();
     test_tx_diagonal_pipeline_emits_one_vector_per_cycle();
     test_link_credit_and_serialization();
