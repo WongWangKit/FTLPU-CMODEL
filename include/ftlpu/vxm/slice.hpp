@@ -165,6 +165,14 @@ public:
   const auto &required_streams_at(std::size_t t) const {
     return required_.at(t);
   }
+  // The post-tick trace also observes pre-tick input requirements.
+  // Idle alone is insufficient on the final consume or result edge.
+  bool tile_trace_quiet() const {
+    if (!settled_ || topk_was_active_) return false;
+    for (const auto &r : required_)
+      if (r) return false;
+    return true;
+  }
   std::size_t cycle() const { return cycle_; }
   std::array<bool, 32> tile_required(std::size_t t) const {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
