@@ -87,6 +87,45 @@ void check(std::size_t tiles)
     }
     if (tiles>1 && !rejected) throw std::logic_error("negative case not reached");
 }
+void page_boundaries()
+{
+    for (std::size_t tiles : {1, 3, 20, 63, 64}) {
+        Sram mem(tiles, 720);
+        const auto width = Sram::kBytesPerTileSegment;
+        StreamPayloadTileSegment zero{};
+        for (std::size_t i = 0; i < tiles * 720; ++i) {
+            const auto tile = i % tiles, row = i / tiles;
+            auto values = zero;
+            if (mem.read_segment(tile, row) != zero)
+                throw std::logic_error("unallocated SRAM content");
+            if (i % 3 == 0) mem.write_segment(tile, row, zero);
+            for (std::size_t lane = 0; lane < width; ++lane)
+                values[lane] = std::uint8_t(i * 13 + lane);
+            if (i % 2) mem.write_segment(tile, row, values);
+            else for (std::size_t lane = 0; lane < width; ++lane)
+                mem.set_byte(row, tile * width + lane, values[lane]);
+        }
+        for (std::size_t i = 0; i < tiles * 720; ++i) {
+            const auto tile = i % tiles, row = i / tiles;
+            auto values = mem.read_segment(tile, row);
+            for (std::size_t lane = 0; lane < width; ++lane) {
+                if (values[lane] != std::uint8_t(i * 13 + lane) ||
+                    values[lane] != mem.byte(row, tile * width + lane))
+                    throw std::logic_error("SRAM segment crossed row/page");
+            }
+        }
+        mem.set_active_rows(719);
+        bool bad_row = false, bad_tile = false;
+        try { mem.write_segment(0, 719, zero); }
+        catch (const std::out_of_range&) { bad_row = true; }
+        try { mem.read_segment(tiles, 0); }
+        catch (const std::out_of_range&) { bad_tile = true; }
+        if (!bad_row || !bad_tile) throw std::logic_error("SRAM range check");
+        mem.clear();
+        if (mem.read_segment(tiles - 1, 718) != zero) throw std::logic_error("SRAM clear");
+    }
+}
+
 void queues()
 {
     auto mem = std::make_unique<MemArrayModel>();
@@ -147,6 +186,7 @@ void queues()
 }
 int main()
 {
+    page_boundaries();
     queues();
     for (const auto tiles : {1,2,4,7,20,63,64}) check(tiles);
     try {

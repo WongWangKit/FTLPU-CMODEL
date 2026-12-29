@@ -152,6 +152,34 @@ public:
         return p.present ? &p.value : nullptr;
     }
 
+    // Byte-wide consumers need no expanded StreamCells. A missing word
+    // consumes no lanes. Multiple observers may see the same pre-edge word.
+    enum class PayloadSource { Missing, ComputeOrMixed, Transport };
+    PayloadSource sample_payload(std::size_t column, std::size_t tile, StreamId stream,
+                                 bool preserve, StreamPayloadTileSegment& bytes,
+                                 std::uint64_t& tag)
+    {
+        require_open_cycle();
+        check_column(column);
+        check_tile(tile);
+        auto& src = current_.entries[key(column, tile, stream)];
+        if (src.valid != full) return PayloadSource::Missing;
+        if (!preserve) {
+            src.consumed = full;
+            any_consumed_ = true;
+        }
+        if (const auto& packed = packed_[src.data]; packed.present) {
+            bytes = packed.value.bytes;
+            tag = packed.value.tag;
+        } else {
+            const auto& values = payload_[src.data];
+            tag = values.front().vector_tag;
+            for (std::size_t lane = 0; lane < bytes.size(); ++lane)
+                bytes[lane] = values[lane].data;
+        }
+        return src.transport == full ? PayloadSource::Transport : PayloadSource::ComputeOrMixed;
+    }
+
     bool staged_any(std::size_t column, std::size_t tile, StreamId stream) const
     {
         check_column(column);

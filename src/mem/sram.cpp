@@ -1,6 +1,7 @@
 #include "ftlpu/mem/sram.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace ftlpu {
 
@@ -55,8 +56,15 @@ StreamPayloadTileSegment Sram::read_segment(std::size_t tile, std::size_t row) c
     const auto byte_offset = tile_byte_offset(tile);
     check_row(row);
     StreamPayloadTileSegment result{};
-    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-        result[lane] = byte(row, byte_offset + lane);
+    const auto index = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    // Physical SR words are contiguous. Check the address once for each
+    // sampled tile, retaining sparse zero pages and odd segment widths.
+    if (index % kPageBytes + result.size() <= kPageBytes) {
+        if (const auto& page = pages_[index / kPageBytes])
+            std::memcpy(result.data(), page->data() + index % kPageBytes, result.size());
+    } else {
+        for (std::size_t lane = 0; lane < result.size(); ++lane)
+            result[lane] = byte(row, byte_offset + lane);
     }
     return result;
 }
@@ -68,8 +76,14 @@ void Sram::write_segment(
 {
     const auto byte_offset = tile_byte_offset(tile);
     check_row(row);
-    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-        set_byte(row, byte_offset + lane, values[lane]);
+    const auto index = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    if (index % kPageBytes + values.size() <= kPageBytes) {
+        const auto page = index / kPageBytes;
+        if (!pages_[page] && values == StreamPayloadTileSegment{}) return;
+        std::memcpy(ensure_page(page).data() + index % kPageBytes, values.data(), values.size());
+    } else {
+        for (std::size_t lane = 0; lane < values.size(); ++lane)
+            set_byte(row, byte_offset + lane, values[lane]);
     }
 }
 

@@ -114,5 +114,27 @@ int main()
         assert(!fabric.segment_valid(0, 0, stream));
     }
 
+    using Source = ftlpu::StreamRegisterFabric::PayloadSource;
+    ftlpu::StreamPayloadTileSegment bytes{};
+    std::uint64_t tag = 0;
+    fabric.begin_cycle();
+    const auto missing = fabric.sample_payload(0, 0, stream, false, bytes, tag);
+    assert(missing == Source::Missing && !tag);
+    const auto seen = fabric.sample_payload(1, 0, stream, true, bytes, tag);
+    assert(seen == Source::Transport && tag == 456 && bytes == word);
+    assert(fabric.segment_available_for_forwarding(1, 0, stream));
+    fabric.stage_linear_links();
+    fabric.commit_cycle();
+    assert(fabric.cell(1, 0, 0, stream).valid);
+    assert(!fabric.cell(1, 0, 1, stream).valid);
+    assert(fabric.cell(2, 0, 1, stream).valid);
+    fabric.initialize_cell(2, 0, 1, stream, ftlpu::StreamCell::Valid(98, false, 123));
+    fabric.begin_cycle();
+    const auto mixed = fabric.sample_payload(2, 0, stream, false, bytes, tag);
+    assert(mixed == Source::ComputeOrMixed && tag == 456 && bytes[1] == 98);
+    assert(!fabric.segment_available_for_forwarding(2, 0, stream));
+    const auto seen_again = fabric.sample_payload(2, 0, stream, true, bytes, tag);
+    assert(seen_again == mixed);
+    fabric.commit_cycle();
     return 0;
 }

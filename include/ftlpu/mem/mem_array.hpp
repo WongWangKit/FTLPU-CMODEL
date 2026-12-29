@@ -765,10 +765,8 @@ public:
         pending_compute_read_ = false;
         pending_transport_read_ = false;
         for (const auto& response : staged_read_responses_) {
-            StreamOutputPort output(fabric, response.sr_column,
-                response.stream.direction(), "MEM Read");
-            output.write_payload_segment(response.tile, response.stream.index(),
-                response.bytes, response.vector_tag);
+            fabric.stage_payload_segment(response.sr_column, response.tile, response.stream,
+                response.bytes, response.vector_tag, "MEM Read");
         }
         last_control_trace_.reset();
         dispatch_from_queues();
@@ -1045,31 +1043,13 @@ private:
         const auto stream = instruction.stream_id();
         const auto sr_column = ports_.input_column(mem_slice, stream.direction());
         StreamPayloadTileSegment bytes{};
-        StreamInputPort input(
-            fabric,
-            sr_column,
-            stream.direction(),
-            "MEM Write");
         std::uint64_t vector_tag = 0;
-
-        if (input.segment_valid(tile, stream.index())) {
-            if (!instruction.preserve_stream)
-                fabric.consume_segment(sr_column, tile, stream, "MEM Write");
-            if (const auto* packed = fabric.packed_view(sr_column, tile, stream)) {
-                bytes = packed->bytes;
-                vector_tag = packed->tag;
-                if (instruction.transport_generation && !packed->transport)
-                    throw std::logic_error("transport MEM write consumed computation SR data");
-            } else {
-                const auto& segment = fabric.segment_view(sr_column, tile, stream);
-                vector_tag = segment.front().vector_tag;
-                if (instruction.transport_generation
-                    && !std::all_of(segment.begin(), segment.end(),
-                        [](const auto& cell) { return cell.transport; }))
-                    throw std::logic_error("transport MEM write consumed computation SR data");
-                for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-                    bytes[lane] = segment[lane].data;
-            }
+        using Source = StreamRegisterFabric::PayloadSource;
+        const auto source = fabric.sample_payload(sr_column, tile, stream,
+            instruction.preserve_stream, bytes, vector_tag);
+        if (source != Source::Missing) {
+            if (instruction.transport_generation && source != Source::Transport)
+                throw std::logic_error("transport MEM write consumed computation SR data");
             if (!instruction.preserve_stream) {
                 consumed_mem_.push_back(MemTransfer {
                     MemTransfer::Kind::StoreStreamToSram,
@@ -1085,6 +1065,7 @@ private:
             // selected stream may update SRAM.
             return;
         } else if (missing_stream_policy_ == MissingStreamPolicy::Error) {
+            StreamInputPort input(fabric, sr_column, stream.direction(), "MEM Write");
             std::string valid_streams;
             for (std::size_t candidate = 0;
                  candidate < hw::kStreamsPerDirection; ++candidate) {
