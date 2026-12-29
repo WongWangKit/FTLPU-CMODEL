@@ -1,6 +1,7 @@
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/vxm/column_engine.hpp"
 #include <iostream>
+#include <random>
 using namespace ftlpu;
 static int rejected;
 template <class F> static void rejects(F fn) {
@@ -152,6 +153,54 @@ static void fixed_hops(unsigned ii) {
   rejects([&] { engine.tick(0,p,cmd.resident,true,false,VxmTile::Input{},tile); });
 }
 
+static void column_vector_math() {
+  using namespace ftlpu::rtl;
+  using O = VxmOperation;
+  using F = Format;
+  VxmTile::Vector a{}, b{}, out{};
+  // Cover both signs, signaling and quiet NaNs, cancellations and all BF16
+  // widening inputs. Scalar bit routines are independent of the host fenv.
+  constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000,
+      0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7f812345, 0xffabffff, 0xffc00001,
+      0x7f7fffff, 0xff7fffff, 0x007f8000, 0x807f8000, 0x3f808000, 0x3f818000, 0x80800001};
+  std::mt19937 rng(913);
+  const auto run = [&](unsigned trials) {
+    for (unsigned t=0; t<trials; ++t) {
+      for (unsigned i=0; i<a.size(); ++i) {
+        const auto n = t * a.size() + i;
+        a[i] = n < std::size(edge)*std::size(edge) ? edge[n % std::size(edge)] : rng();
+        b[i] = n < std::size(edge)*std::size(edge) ? edge[n / std::size(edge)] : rng();
+        if (t%47 == 5) b[i] = a[i] ^ 0x80000000u;
+      }
+      for (auto op : {O::Bypass, O::Negate, O::Add, O::Subtract, O::Multiply, O::Max}) {
+        vxmath::basic_lanes(out, op, a, b);
+        for (unsigned i=0; i<a.size(); ++i)
+          check(out[i] == vxmath::basic(op, F::Fp32, a[i], b[i]));
+      }
+      out = a;
+      vxmath::convert_lanes(out, F::Fp32, F::Bf16);
+      for (unsigned i=0; i<a.size(); ++i) {
+        check(out[i] == vxmath::convert(true, F::Fp32, F::Bf16, a[i]).bits);
+        a[i] = 0xa5000000u | std::uint32_t(t*a.size()+i);
+      }
+      out = a;
+      vxmath::convert_lanes(out, F::Bf16, F::Fp32);
+      for (unsigned i=0; i<a.size(); ++i)
+        check(out[i] == vxmath::convert(true, F::Bf16, F::Fp32, a[i]).bits);
+    }
+  };
+  run(8192);
+#ifdef FTLPU_X86_DOT
+  const auto before = _mm_getcsr();
+  for (const unsigned control : {0u, 0x2000u, 0x4000u, 0x6000u, 0x8000u, 0x0040u, 0x8040u}) {
+    _mm_setcsr((before & ~0xe040u) | control);
+    run(512);
+    check(_mm_getcsr() == ((before & ~0xe040u) | control));
+  }
+  _mm_setcsr(before);
+#endif
+}
+
 static void pipeline_arithmetic() {
   using namespace ftlpu::rtl;
   using O = VxmOperation;
@@ -235,6 +284,7 @@ int main() {
   column_lut_ports();
   column_function_codec();
   pipeline_arithmetic();
+  column_vector_math();
   fixed_hops(1);
   fixed_hops(3);
   {

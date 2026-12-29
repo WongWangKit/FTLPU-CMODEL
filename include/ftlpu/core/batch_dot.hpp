@@ -1,10 +1,7 @@
 #pragma once
 #include "ftlpu/core/float_bits.hpp"
 #include <array>
-#if !defined(FTLPU_SCALAR_DOT) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <immintrin.h>
-#define FTLPU_X86_DOT 1
-#endif
+#include "ftlpu/core/host_vector.hpp"
 
 namespace ftlpu::rtl::fp {
 

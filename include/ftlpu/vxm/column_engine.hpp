@@ -1,6 +1,7 @@
 #pragma once
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/column_program.hpp"
+#include "ftlpu/vxm/column_vector.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
 #include <bit>
 
@@ -224,8 +225,7 @@ class VxmColumnEngine {
       break;
     }
     if (arg.format != Format::Fp32)
-      for (auto &bits : v)
-        bits = vxmath::convert(true, arg.format, Format::Fp32, bits).bits;
+      vxmath::convert_lanes(v, arg.format, Format::Fp32);
     return v;
   }
 
@@ -290,8 +290,7 @@ public:
           [&](unsigned column, unsigned f, bool specified) {
             ColumnResult y{{}, std::uint16_t(row), false};
             if (c.op < VxmOperation::Special0) {
-              for (unsigned l = 0; l < lanes; ++l)
-                y.values[l] = vxmath::basic(c.op, Format::Fp32, a[l], b[l]);
+              vxmath::basic_lanes(y.values, c.op, a, b);
               return y;
             }
             for (unsigned l = 0; l < lanes; ++l) {
@@ -316,8 +315,7 @@ public:
         continue;
       result = retired->values;
       if (c.output != Format::Fp32)
-        for (auto& bits : result)
-          bits = vxmath::convert(true, Format::Fp32, c.output, bits).bits;
+        vxmath::convert_lanes(result, Format::Fp32, c.output);
       if (!pending_[s])
         throw std::logic_error("VXM column retirement without issue");
       --pending_[s];

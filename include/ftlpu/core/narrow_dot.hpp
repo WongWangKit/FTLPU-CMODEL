@@ -195,10 +195,6 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   return true;
 }
 
-inline bool gradual_underflow() {
-  return !(_mm_getcsr() & ((1u << 15) | (1u << 6)));
-}
-
 __attribute__((target("avx512f")))
 inline void add_packet(const std::uint32_t* a,const std::uint32_t* b,std::uint32_t* out,
                        bool host_gradual = gradual_underflow()) {
