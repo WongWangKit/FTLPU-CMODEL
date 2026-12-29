@@ -9,7 +9,7 @@ namespace ftlpu::rtl {
 // tag is necessarily uniform: every valid lane in a dot comes from one
 // activation, and a partial with a different tag must fault, never propagate.
 // Keep separate valid masks for partial loads and error/drain edges.
-class PacketCell {
+class PacketPipe {
 public:
   struct ActivationPort {
     std::array<std::uint16_t,16> words{};
@@ -65,74 +65,12 @@ public:
     std::uint32_t bits[16]{};
     std::uint16_t mask{}, tag{}, lost{};
   };
-  const Register& partial() const { return adds_[add_]; }
-  const Register& dot() const { return dots_[dot_]; }
-  bool idle() const { return !activation_valid && !weight.valid && !live_; }
-  void reset() {
-    activation_valid = weight.valid = fault = false;
-    dot_ = add_ = live_ = 0;
-    for (auto& w:weights_) w.clear();
-    for (auto& d:dots_) d.mask = 0;
-    for (auto& p:adds_) p.mask = 0;
-  }
-  bool activation_valid{};
-  WeightPort weight;
-  bool fault{};
-
-  void tick(const ActivationPort& a, const WeightPort& w,
-            const Register* below, bool last) {
-    // Read the old last stage before it becomes this cycle's insertion
-    // slot. The next index is the post-edge output (also for depth one).
-    auto& d = dots_[dot_];
-    auto& p = adds_[add_];
-    p.tag = d.tag;
-    p.mask = d.mask;
-    if (below) {
-      const bool wrong = d.mask && below->mask && d.tag!=below->tag;
-      fault |= d.mask!=below->mask || wrong;
-      p.mask = wrong ? 0 : std::uint16_t(d.mask & below->mask);
-    }
-    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits);
-    if (live_) --live_;
-    if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
-
-    activation_valid = a.valid;
-    if (a.valid) {
-      auto& bank = weights_[a.buffer];
-      fault |= bank.count!=16;
-      bank.compute(a,d);
-      if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
-    } else {
-      d.mask = 0;
-    }
-    if (++dot_==dots_.size()) dot_ = 0;
-    if (++add_==adds_.size()) add_ = 0;
-
-    weight.valid = false;
-    if (!w.valid) return;
-    if (a.valid && w.buffer==a.buffer) {
-      fault = true;
-      return;
-    }
-    auto& bank = weights_[w.buffer];
-    bank.head = (bank.head+15)&15;
-    auto* row = bank.data.data()+bank.head*16;
-    if (bank.count==16) {
-      if (!last) {
-        weight.valid = true;
-        weight.buffer = w.buffer;
-        std::memcpy(weight.words.data(), row, sizeof(std::uint16_t) * 16);
-      }
-    } else ++bank.count;
-    std::memcpy(row, w.words.data(), sizeof(std::uint16_t) * 16);
-    bank.decoded.prepared = false;
-  }
-
-private:
-  struct Bank {
+  struct alignas(64) Bank {
+    // Keep the hot coefficient tile on cache-line boundaries. No decoded
+    // operand is visible across a load into the selected weight bank.
+    fp::NarrowWeights decoded{};
     std::array<std::uint16_t,256> data{};
     unsigned head{}, count{};
-    fp::NarrowWeights decoded{};
     void clear() { count = head = 0; decoded.prepared = false; }
     void compute(const ActivationPort& a, Register& d) {
       d.mask = std::uint16_t((1u << count) - 1);
@@ -150,10 +88,89 @@ private:
       }
     }
   };
-  std::array<Bank,Config::weight_buffers> weights_{};
+  using Banks = std::array<Bank,Config::weight_buffers>;
+  const Register& partial() const { return adds_[add_]; }
+  const Register& dot() const { return dots_[dot_]; }
+  bool idle() const { return !activation_valid && !weight.valid && !live_; }
+  void reset(Banks& banks) {
+    activation_valid = weight.valid = fault = false;
+    dot_ = add_ = live_ = 0;
+    for (auto& w:banks) w.clear();
+    for (auto& d:dots_) d.mask = 0;
+    for (auto& p:adds_) p.mask = 0;
+  }
+  bool activation_valid{};
+  WeightPort weight;
+  bool fault{};
+
+  void tick(Banks& banks, const ActivationPort& a, const WeightPort& w,
+            const Register* below, bool last) {
+    // The ring phase of an all-invalid pipeline is unobservable. Still
+    // sample the vertical port, since an unmatched partial is a fault.
+    if (!a.valid && !w.valid && idle() && !(below && below->mask)) return;
+    // Read the old last stage before it becomes this cycle's insertion
+    // slot. The next index is the post-edge output (also for depth one).
+    auto& d = dots_[dot_];
+    auto& p = adds_[add_];
+    p.tag = d.tag;
+    p.mask = d.mask;
+    if (below) {
+      const bool wrong = d.mask && below->mask && d.tag!=below->tag;
+      fault |= d.mask!=below->mask || wrong;
+      p.mask = wrong ? 0 : std::uint16_t(d.mask & below->mask);
+    }
+    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits);
+    if (live_) --live_;
+    if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
+
+    activation_valid = a.valid;
+    if (a.valid) {
+      auto& bank = banks[a.buffer];
+      fault |= bank.count!=16;
+      bank.compute(a,d);
+      if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
+    } else {
+      d.mask = 0;
+    }
+    if (++dot_==dots_.size()) dot_ = 0;
+    if (++add_==adds_.size()) add_ = 0;
+
+    weight.valid = false;
+    if (!w.valid) return;
+    if (a.valid && w.buffer==a.buffer) {
+      fault = true;
+      return;
+    }
+    auto& bank = banks[w.buffer];
+    bank.head = (bank.head+15)&15;
+    auto* row = bank.data.data()+bank.head*16;
+    if (bank.count==16) {
+      if (!last) {
+        weight.valid = true;
+        weight.buffer = w.buffer;
+        std::memcpy(weight.words.data(), row, sizeof(std::uint16_t) * 16);
+      }
+    } else ++bank.count;
+    std::memcpy(row, w.words.data(), sizeof(std::uint16_t) * 16);
+    bank.decoded.prepared = false;
+  }
+
+private:
   std::array<Register,Config::dot_stages> dots_{};
   std::array<Register,Config::partial_add_stages> adds_{};
   unsigned dot_{}, add_{}, live_{};
+};
+
+// A single-cell owner for differential testing. The core lays out vertical
+// pipes contiguously and stores both banks in a separate backing array.
+class PacketCell : public PacketPipe {
+  Banks weights_{};
+public:
+  void reset() { PacketPipe::reset(weights_); }
+  void tick(const ActivationPort& a, const WeightPort& w,
+            const Register* below, bool last) {
+    PacketPipe::tick(weights_, a, w, below, last);
+  }
 };
 #endif
 } // namespace ftlpu::rtl
