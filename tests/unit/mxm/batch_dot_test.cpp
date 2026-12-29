@@ -1,4 +1,4 @@
-#include "ftlpu/mxm/packet_cell.hpp"
+#include "ftlpu/mxm/native_core.hpp"
 
 #include <array>
 #include <cstdint>
@@ -154,7 +154,69 @@ static void check_cells() {
 }
 #endif
 
+// Reconstruct all physical down/left links independently. Observe one
+// fabric from the first edge and one only after multiple wraps.
+static void check_return_links() {
+    using namespace ftlpu::rtl;
+    std::mt19937 rng(253);
+    using Link = std::optional<Batch>;
+    auto equal = [](const Link& a, const Link& b) {
+        if (bool(a) != bool(b)) return false;
+        if (!a) return true;
+        if (a->size() != b->size()) return false;
+        for (std::size_t i=0; i<a->size(); ++i) {
+            const auto& x = (*a)[i];
+            const auto& y = (*b)[i];
+            if (x.bits != y.bits || x.tag != y.tag || x.alignment_lost != y.alignment_lost)
+                return false;
+        }
+        return true;
+    };
+    for (unsigned n : {1u, 4u, 7u, 20u}) {
+        Config cfg;
+        cfg.rows = cfg.columns = n;
+        ResultReturn a(cfg), b(cfg);
+        std::vector<Link> down(n*n), left(n*n), input(n);
+        auto& observed = a.left_links();
+        for (unsigned t=0; t<200+n; ++t) {
+            for (auto& x : input) {
+                x.reset();
+                if (t < 200 && (rng() % 3)) {
+                    x.emplace(cfg.outputs);
+                    for (auto& v : *x)
+                        v = {std::uint32_t(rng()),std::uint16_t(rng()),bool(rng()&1)};
+                }
+            }
+            for (unsigned r=0; r<n; ++r)
+                for (unsigned c=0; c<=r; ++c) {
+                    const auto i = r*n+c;
+                    auto& arrived = r+1==n ? input[c] : down[i+n];
+                    if (r>c) down[i] = arrived;
+                    left[i] = r==c ? arrived : left[i+1];
+                }
+            a.tick(input);
+            b.tick(input);
+            if (t == 94) {
+                a.reset();
+                b.reset();
+                down.assign(n*n, {});
+                left.assign(n*n, {});
+            }
+            auto out = b.output();
+            for (unsigned r=0; r<n; ++r)
+                if (!equal(a.row(r),left[r*n]) || !equal(out[r],left[r*n]))
+                    throw std::logic_error("return edge mismatch");
+            for (unsigned i=0; i<n*n; ++i)
+                if (!equal(a.down_links()[i],down[i]) || !equal(observed[i],left[i]) ||
+                    (t>=88 && (!equal(b.down_links()[i],down[i]) || !equal(b.left_links()[i],left[i]))))
+                    throw std::logic_error("return link mismatch");
+        }
+        if (!a.idle() || !b.idle()) throw std::logic_error("invalid return drain");
+    }
+}
+
 int main() {
+    check_return_links();
     if (batch_dot(8,16) || batch_dot(16,8) || batch_dot(5,5))
         throw std::logic_error("unsupported batch geometry");
 #ifdef FTLPU_X86_DOT

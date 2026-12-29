@@ -389,7 +389,7 @@ public:
   const auto &memory(std::size_t a) const { return memory_.at(a); }
   bool idle() const { return pending_.empty(); }
   Output tick(std::optional<Request> launch = {},
-              std::optional<std::vector<Value>> partial = {}) {
+              const std::optional<std::vector<Value>>& partial = {}) {
     Output o;
     o.fault = fault_;
     if (launch) {

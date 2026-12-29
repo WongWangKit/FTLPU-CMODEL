@@ -4,47 +4,58 @@ namespace ftlpu::rtl {
 using Batch = std::vector<Value>;
 class ResultReturn {
 public:
-  explicit ResultReturn(Config c = {})
-      : c_(c), down_(c.rows * c.columns), left_(c.rows * c.columns) {
-    c_.validate();
+  explicit ResultReturn(Config c = {}) : c_(c), history_(c.rows * c.columns) {
+    c_.validate(); // Square array. Each input column has exactly c_.rows links.
   }
   void reset() {
-    for (auto *a : {&down_, &left_})
-      for (auto &x : *a)
-        x.reset();
+    next_ = 0;
+    for (auto& x : history_) x.reset();
+    if (!left_.empty()) observe_links();
   }
   std::vector<std::optional<Batch>> output() const {
-    std::vector<std::optional<Batch>> out(c_.rows);
-    for (std::size_t r = 0; r < c_.rows; ++r)
-      out[r] = left_[r * c_.columns];
-    return out;
+    const auto first = history_.begin() + next_ * c_.columns;
+    return {first, first + c_.columns};
   }
   void tick(const std::vector<std::optional<Batch>> &top) {
-    // Sources are always in the next row or next column. Ascending
-    // traversal reads each link once before its destination is reused.
-    for (std::size_t r = 0; r < c_.rows; ++r)
-      for (std::size_t c = 0; c < c_.columns; ++c) {
-        const auto p = r * c_.columns + c;
-        if (r > c)
-          down_[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
-        if (r == c)
-          left_[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
-        else if (r > c)
-          left_[p] = left_[p + 1];
-      }
+    // A packet from column j travels down to (j,j), then left to (j,0).
+    // The hop count is independent of j. Rotate *all* links, including
+    // bubbles, by replacing the oldest row of packets with this edge.
+    auto* incoming = history_.data() + next_ * c_.columns;
+    for (std::size_t j = 0; j < c_.columns; ++j) incoming[j] = top.at(j);
+    if (++next_ == c_.rows) next_ = 0;
+    if (!left_.empty()) observe_links();
   }
-  const auto &row(std::size_t r) const { return left_[r * c_.columns]; }
-  const auto &down_links() const { return down_; }
-  const auto &left_links() const { return left_; }
+  const auto &arrival(std::size_t r) const { return history_[next_ * c_.columns + r]; }
+  const auto &row(std::size_t r) const { enable_links(); return left_[r * c_.columns]; }
+  const auto &down_links() const { enable_links(); return down_; }
+  const auto &left_links() const { enable_links(); return left_; }
   bool idle() const {
-    for (const auto *a : {&down_, &left_})
-      for (const auto &x : *a) if (x) return false;
+    for (const auto &x : history_) if (x) return false;
     return true;
   }
 
 private:
+  // The diagnostic API exposes stable references. Once requested, keep
+  // both views current on each edge, including reset and invalid lanes.
+  void enable_links() const {
+    if (!left_.empty()) return;
+    down_.resize(history_.size());
+    left_.resize(history_.size());
+    observe_links();
+  }
+  void observe_links() const {
+    for (std::size_t step = 0; step < c_.rows; ++step) {
+      const auto* saved = history_.data() + ((next_ + step) % c_.rows) * c_.columns;
+      for (std::size_t col = 0; col < step; ++col)
+        down_[step*c_.columns + col] = saved[col];
+      for (std::size_t row = step; row < c_.rows; ++row)
+        left_[row*c_.columns + step] = saved[row];
+    }
+  }
   Config c_;
-  std::vector<std::optional<Batch>> down_, left_;
+  std::size_t next_ = 0;
+  std::vector<std::optional<Batch>> history_;
+  mutable std::vector<std::optional<Batch>> down_, left_;
 };
 template <class T> class CommandWave {
 public:
@@ -313,8 +324,8 @@ public:
       std::optional<Accumulator::Request> request;
       if (backend_.row(col))
         request = Accumulator::Request{*backend_.row(col), {}};
-      next.result[col] = accumulators_[col].tick(request, std::move(next.returned[col]));
-      next.returned[col] = returns_.row(col);
+      next.result[col] = accumulators_[col].tick(request, next.returned[col]);
+      next.returned[col] = returns_.arrival(col);
       next.fault = next.fault || next.result[col].fault;
     }
     for (std::size_t r = 0; r < c_.rows; ++r) {

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "ftlpu/core/narrow_dot.hpp"
 #include "ftlpu/mxm/native_datapath.hpp"
 
@@ -97,10 +98,10 @@ public:
       if (!last) {
         weight.valid = true;
         weight.buffer = w.buffer;
-        std::copy_n(row,16,weight.words.data());
+        std::memcpy(weight.words.data(), row, sizeof(std::uint16_t) * 16);
       }
     } else ++bank.count;
-    std::copy_n(w.words.data(),16,row);
+    std::memcpy(row, w.words.data(), sizeof(std::uint16_t) * 16);
     bank.decoded.prepared = false;
   }
 

@@ -2,6 +2,7 @@
 #include "ftlpu/sxm/transpose_shift_array.hpp"
 #include <algorithm>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -26,6 +27,46 @@ struct Job { std::size_t start, id; SxmInstruction op; bool transpose; };
 StreamCell value(std::size_t id, std::size_t sl, std::size_t row, std::size_t lane, std::size_t plane) {
     return StreamCell::Valid(static_cast<std::uint8_t>(id*71 + sl*37 + row*13 + lane*5 + plane*113),
         lane == K-1, (id+1)*100000 + sl*1000 + row);
+}
+
+// Compare the entire departing edge with a physical cell-by-cell shift,
+// including invalid bytes, tags, and C2C provenance on mixed-direction runs.
+void check_mixed_edges() {
+    using Array = SxmTransposeShiftArray;
+    using Planes = Array::Planes;
+    Array array;
+    std::array<Planes, K> old{};
+    std::mt19937 rng(345);
+    for (unsigned tick = 0; tick < 1500; ++tick) {
+        Planes input{}, expected{};
+        for (auto& plane : input)
+            for (auto& v : plane)
+                v = StreamCell{std::uint8_t(rng()), bool(rng()&1), bool(rng()&1),
+                               (std::uint64_t(tick)<<32) | rng(), bool(rng()&1)};
+        const bool up = rng() & 1;
+        if (up) {
+            expected = old[0];
+            std::shift_left(old.begin(), old.end(), 1);
+            old.back() = input;
+        } else {
+            for (std::size_t r=0; r<K; ++r)
+                for (std::size_t p=0; p<input.size(); ++p) {
+                    auto& lane = old[r][p];
+                    expected[p][r] = lane.front();
+                    std::shift_left(lane.begin(), lane.end(), 1);
+                    lane.back() = input[p][r];
+                }
+        }
+        auto result = array.clock(up ? Array::Direction::Up : Array::Direction::Left, input);
+        for (std::size_t r=0; r<K; ++r)
+            for (std::size_t p=0; p<input.size(); ++p) {
+                auto& a = result[p][r];
+                auto& b = expected[p][r];
+                check(a.data == b.data && a.valid == b.valid && a.last == b.last &&
+                      a.vector_tag == b.vector_tag && a.transport == b.transport,
+                      "mixed transpose edge");
+            }
+    }
 }
 
 // Switch direction after a partial fill to observe the physical positions of
@@ -164,6 +205,7 @@ void invalid_and_reset() {
 }
 }
 int main() try {
+    check_mixed_edges();
     check_shift_edges();
     SxmSlice slice(SxmStreamPortMap::SameDirection(0,1));
     StreamRegisterFabric fabric(2);
