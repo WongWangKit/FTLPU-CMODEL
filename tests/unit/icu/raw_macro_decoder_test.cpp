@@ -173,10 +173,62 @@ void packed_fields()
         }
 }
 
+// Pin the left decoder's counter reference before dispatch. The right
+// one may batch accounting, but its public trace must still update even
+// across HOLD, idle tail, asynchronous notices and frontend resets.
+void compare_idle_spans()
+{
+    using namespace ftlpu;
+    using Queue = DistributedIcuQueue<MemInstruction, 96, 16, 4, 1, 2>;
+    Queue left, right;
+    for (unsigned probe : {10, 123, 330, 720}) {
+        left.reset();
+        right.reset();
+        auto image = kMemImage;
+        image[1].lanes[1] += 251u << 7;
+        for (auto* queue : {&left, &right}) {
+            queue->load_raw_macro(IcuMacroQueueKind::Mem, image);
+            prime(*queue);
+        }
+        const auto& reference = left.macro_decoder_statistics();
+        const auto& trace = right.last_trace();
+        const IcuMacroDecoderStatistics* retained = nullptr;
+        for (unsigned edge = 0; edge < 700; ++edge) {
+            if (edge == 435) {
+                left.notify(4);
+                right.notify(4);
+            }
+            if (edge % 17 == 1 || edge % 19 == 0) {
+                left.hold_compute_cycle();
+                right.hold_compute_cycle();
+            } else {
+                const auto a = left.dispatch_next();
+                const auto b = right.dispatch_next();
+                require(bool(a) == bool(b) && (!a || (a->address == b->address &&
+                        a->stream == b->stream)), "stalled queue changed issue");
+            }
+            if (edge == probe) retained = &right.macro_decoder_statistics();
+            if (retained) require(reference == *retained, "pinned counters stale");
+            const auto& expected = left.last_trace();
+            require(trace.cycle == expected.cycle && trace.action == expected.action &&
+                    trace.issue_pc == expected.issue_pc &&
+                    trace.iq_before == expected.iq_before && trace.iq_after == expected.iq_after &&
+                    trace.fetch_started_pc == expected.fetch_started_pc &&
+                    trace.fetch_completed_pc == expected.fetch_completed_pc &&
+                    left.queue_control_physical_cycles() == right.queue_control_physical_cycles() &&
+                    left.cycle() == right.cycle() && left.done() == right.done(),
+                    "stalled queue trace drift");
+        }
+        require(right.done() && right.issued_count() == 2 &&
+                reference == right.macro_decoder_statistics(), "stalled queue end counters");
+    }
+}
+
 } // namespace
 
 int main()
 try {
+    compare_idle_spans();
     compare_waits<1>();
     compare_waits<8>();
     packed_fields<std::uint32_t>();

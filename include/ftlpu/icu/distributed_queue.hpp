@@ -428,6 +428,8 @@ public:
 
     void reset_execution()
     {
+        inactive_until_ = wait_samples_ = 0;
+        statistics_visible_ = false;
         iq_.clear();
         iq_pcs_.clear();
         pending_fetches_.clear();
@@ -622,6 +624,7 @@ public:
     {
         if (!raw_macro_mode_ || cycle_ != 0 || queue_control_physical_cycles_ != 0)
             throw StaticScheduleError("queue controls require a pre-launch Raw Macro queue");
+        inactive_until_ = 0;
         queue_controls_.configure(std::move(controls),capacity,cache_depth,read_latency);
         queue_control_end_cycle_=end_cycle;
     }
@@ -630,6 +633,7 @@ public:
     {
         if (!raw_macro_mode_ || cycle_ || queue_control_physical_cycles_)
             throw StaticScheduleError("shared controls require a pre-launch Raw Macro queue");
+        inactive_until_ = 0;
         queue_controls_.configure_shared(pool,std::move(controls),limit);
         queue_control_end_cycle_=end_cycle;
     }
@@ -678,6 +682,8 @@ public:
         if (!raw_macro_mode_ || !static_cast<bool>(macro_decoder_))
             throw StaticScheduleError(
                 "ICU queue is not configured for a raw Macro image");
+        flush_waits();
+        inactive_until_ = 0;
         // The issue clock is stopped during priming. Finish the initial
         // cycle-zero admission without pre-allocating far-future contexts.
         accept_decoded_macro(macro_decoder_->tick(
@@ -688,6 +694,9 @@ public:
 
     const IcuMacroDecoderStatistics& macro_decoder_statistics() const noexcept
     {
+        // A retained reference must also observe subsequent quiet edges.
+        flush_waits();
+        statistics_visible_ = true;
         static const IcuMacroDecoderStatistics empty{};
         return static_cast<bool>(macro_decoder_)
             ? macro_decoder_->statistics() : empty;
@@ -1135,6 +1144,20 @@ public:
 
     std::optional<FuncInstruction> tick()
     {
+        // A fixed point has no IQ traffic, control boundaries, notifications
+        // or outstanding decoder requests. Keep both clocks and the public
+        // edge trace live, even when there is no issue or admission to test.
+        if (cycle_ < inactive_until_ && configured_ && !statistics_visible_) {
+            if (last_trace_.action != IcuQueueAction::MacroWait) {
+                last_trace_ = IcuQueueCycleTrace{};
+                last_trace_.action = IcuQueueAction::MacroWait;
+            }
+            notify_emitted_ = false;
+            last_trace_.cycle = cycle_++;
+            ++wait_samples_;
+            ++queue_control_physical_cycles_;
+            return std::nullopt;
+        }
         ensure_configured();
         if (raw_macro_mode_) return tick_raw_macro();
         notify_emitted_ = false;
@@ -1200,6 +1223,7 @@ public:
 
     void notify(std::size_t synchronization_tag)
     {
+        inactive_until_ = 0;
         synchronized_notifications_.push_back(
             TaggedNotification {synchronization_tag, 0});
     }
@@ -2039,8 +2063,17 @@ private:
             decoded->record_index, decoded->admission_cycle);
     }
 
+    void flush_waits() const noexcept
+    {
+        if (!wait_samples_) return;
+        macro_decoder_->account_stalled(active_macro_count_, wait_samples_);
+        wait_samples_ = 0;
+    }
+
     std::optional<FuncInstruction> tick_raw_macro()
     {
+        flush_waits();
+        inactive_until_ = 0;
         notify_emitted_ = false;
         begin_trace(IcuQueueAction::MacroWait);
         queue_controls_.begin_cycle();
@@ -2090,6 +2123,12 @@ private:
         age_synchronized_notifications();
         ++queue_control_physical_cycles_;
         ++cycle_;
+        // The entire RUN interval is bounded by the earlier of the next
+        // context issue and decoder admission. HOLD never advances cycle_.
+        if (cycle_ < next_macro_issue_ && cycle_ < macro_decoder_->stalled_until() &&
+            queue_controls_.done() && synchronized_notifications_.empty() &&
+            !statistics_visible_ && !task_owned_ && iq_.empty())
+            inactive_until_ = std::min(next_macro_issue_, macro_decoder_->stalled_until());
         return result;
     }
 
@@ -3059,7 +3098,6 @@ private:
     std::uint32_t queue_control_end_cycle_{0};
     std::function<QueueTransportResult(std::uint32_t)> queue_transport_executor_{};
     std::size_t queue_control_wait_cycles_{0};
-    std::size_t queue_control_physical_cycles_{0};
     std::size_t raw_macro_word_count_{0};
     std::optional<FuncInstruction> host_last_native_{};
     std::vector<MemMacro> pending_mem_macros_{};
@@ -3110,20 +3148,22 @@ private:
     std::size_t repeat_2d_cooldown_{0};
     std::size_t notification_tokens_{0};
     std::deque<TaggedNotification> synchronized_notifications_{};
-    bool notify_emitted_{false};
     std::size_t fetch_pc_{0};
     std::size_t program_end_pc_{0};
     std::size_t fetched_count_{0};
     std::size_t issued_count_{0};
     std::size_t synchronized_issued_count_{0};
     std::size_t synchronized_completed_count_{0};
-    std::size_t cycle_{0};
     // Host-side cursor for expanding absolute starts to queue-local NOPs.
     std::size_t schedule_cursor_{0};
     bool schedule_cursor_known_{true};
-    bool configured_{false};
     bool launched_{false};
     bool underflowed_{false};
+    // Keep hot dispatch state adjacent, away from raw images and deques.
+    std::size_t cycle_{0}, inactive_until_{0}, queue_control_physical_cycles_{0};
+    mutable std::size_t wait_samples_{0};
+    mutable bool statistics_visible_{false};
+    bool configured_{false}, notify_emitted_{false};
     IcuQueueCycleTrace last_trace_{};
     bool task_owned_{},task_running_{},task_preparing_{},task_output_queue_{};
     MacroTaskParameters task_parameters_{};

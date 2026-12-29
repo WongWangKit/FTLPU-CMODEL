@@ -209,13 +209,24 @@ public:
         std::size_t capacity) noexcept
     {
         if (!capacity || occupancy > capacity || cycle >= stalled_until_) return false;
-        ++statistics_.cycles;
+        account_stalled(occupancy, 1);
+        return true;
+    }
+
+    // Strict upper bound on stalls. A queue may have an earlier issue,
+    // notification or control event. This bound is only for the decoder.
+    std::size_t stalled_until() const noexcept { return stalled_until_; }
+
+    // The queue only coalesces accounting across RUN edges with identical
+    // DDB, reservoir and Active Context occupancy. No request is in flight.
+    void account_stalled(std::size_t occupancy, std::size_t count) noexcept
+    {
+        statistics_.cycles += count;
         waiting_for_bits_ = false;
         decoder_active_this_cycle_ = false;
-        statistics_.timing_window_block_cycles += ddb_size_ != 0;
-        statistics_.decoder_ddb_stall_cycles += state_ != State::Done;
-        sample_occupancy(occupancy);
-        return true;
+        if (ddb_size_) statistics_.timing_window_block_cycles += count;
+        if (state_ != State::Done) statistics_.decoder_ddb_stall_cycles += count;
+        sample_occupancy(occupancy, count);
     }
 
     bool done() const noexcept
@@ -884,19 +895,18 @@ private:
             || run_remaining_ == 1;
     }
 
-    void sample_occupancy(std::size_t visible_occupancy) noexcept
+    void sample_occupancy(std::size_t visible_occupancy, std::size_t count = 1) noexcept
     {
         if (reservoir_.available_bits() == 0)
-            ++statistics_.reservoir_empty_cycles;
-        statistics_.reservoir_occupancy_bit_samples +=
-            reservoir_.available_bits();
+            statistics_.reservoir_empty_cycles += count;
+        statistics_.reservoir_occupancy_bit_samples += count * reservoir_.available_bits();
         if (!reservoir_.can_refill(pending_payload_fetch_count()))
-            ++statistics_.reservoir_full_cycles;
-        if (ddb_size_ == DdbDepth) ++statistics_.ddb_full_cycles;
-        statistics_.ddb_occupancy_samples += ddb_size_;
+            statistics_.reservoir_full_cycles += count;
+        if (ddb_size_ == DdbDepth) statistics_.ddb_full_cycles += count;
+        statistics_.ddb_occupancy_samples += count * ddb_size_;
         statistics_.peak_ddb_occupancy = std::max(
             statistics_.peak_ddb_occupancy, ddb_size_);
-        statistics_.active_occupancy_samples += visible_occupancy;
+        statistics_.active_occupancy_samples += count * visible_occupancy;
         statistics_.peak_active_occupancy = std::max(
             statistics_.peak_active_occupancy, visible_occupancy);
     }
