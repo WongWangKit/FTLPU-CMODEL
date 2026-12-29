@@ -206,12 +206,17 @@ inline bool fits_split_dot(const NarrowOperand& a, const NarrowWeights& b) {
 #ifdef FTLPU_X86_DOT
 __attribute__((target("avx512f,avx512vnni")))
 inline __m512i dot_pairs(const NarrowOperand& a, const NarrowWeights& b) {
-  auto lo = _mm512_setzero_si512(), hi = lo;
-  for (unsigned i=0; i<8; i+=2) {
-    lo = _mm512_dpwssd_epi32(lo,_mm512_set1_epi32(a.pairs[i]),_mm512_loadu_si512(b.coeff[i]));
-    hi = _mm512_dpwssd_epi32(hi,_mm512_set1_epi32(a.pairs[i+1]),_mm512_loadu_si512(b.coeff[i+1]));
+  // Four independent chains expose all eight pairs without changing
+  // a rounding point. fits_signed_dot bounds every partial sum by the
+  // same absolute product sum, including both integer reductions.
+  auto p0 = _mm512_setzero_si512(), p1 = p0, p2 = p0, p3 = p0;
+  for (unsigned i=0; i<8; i+=4) {
+    p0 = _mm512_dpwssd_epi32(p0,_mm512_set1_epi32(a.pairs[i]),_mm512_loadu_si512(b.coeff[i]));
+    p1 = _mm512_dpwssd_epi32(p1,_mm512_set1_epi32(a.pairs[i+1]),_mm512_loadu_si512(b.coeff[i+1]));
+    p2 = _mm512_dpwssd_epi32(p2,_mm512_set1_epi32(a.pairs[i+2]),_mm512_loadu_si512(b.coeff[i+2]));
+    p3 = _mm512_dpwssd_epi32(p3,_mm512_set1_epi32(a.pairs[i+3]),_mm512_loadu_si512(b.coeff[i+3]));
   }
-  return _mm512_add_epi32(lo,hi);
+  return _mm512_add_epi32(_mm512_add_epi32(p0,p1),_mm512_add_epi32(p2,p3));
 }
 
 __attribute__((target("avx512f,avx512dq,avx512vnni")))
@@ -259,6 +264,25 @@ inline __m512i dot_wide(const NarrowOperand& a, const NarrowWeights& b) {
       _mm512_castps_si512(_mm512_insertf32x8(_mm512_castps256_ps512(low),high,1)));
 }
 
+__attribute__((target("avx512f")))
+inline void store_normal_dot(__m512i interleaved, int scale, std::uint32_t* dst) {
+  const auto valid = _mm512_cmpneq_epi32_mask(interleaved,_mm512_setzero_si512());
+  _mm512_storeu_si512(dst,_mm512_maskz_add_epi32(valid,interleaved,
+      _mm512_set1_epi32(int(std::uint32_t(scale)<<23))));
+}
+
+// Only VNNI-capable hosts prepare compact weights. Keep all packed
+// multiply/round/store operations in the same ISA domain as the row loop.
+__attribute__((target("avx512f,avx512dq,avx512vnni")))
+inline void dot_compact(const NarrowOperand& a, const NarrowWeights& b,
+                        int scale, std::uint32_t* dst) {
+  constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  const auto result = fits_signed_dot(a,b)
+      ? _mm512_castps_si512(_mm512_cvt_roundepi32_ps(dot_pairs(a,b),rn))
+      : fits_split_dot(a,b) ? dot_split(a,b) : dot_wide<true>(a,b);
+  store_normal_dot(result,scale,dst);
+}
+
 __attribute__((target("avx512f,avx512dq")))
 inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint32_t* dst) {
   const int scale = a.base + b.base - 254 - 14;
@@ -267,14 +291,8 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   if (!a.base || !b.base || scale < -126 || scale > 65) return false;
   // Same single RNE rounding as pack(). Apply the exact power of two
   // after rounding, preserving +0. SAE ignores the host rounding mode.
-  constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-  const auto interleaved = fits_signed_dot(a,b)
-      ? _mm512_castps_si512(_mm512_cvt_roundepi32_ps(dot_pairs(a,b),rn))
-      : fits_split_dot(a,b) ? dot_split(a,b)
-      : b.compact ? dot_wide<true>(a,b) : dot_wide<false>(a,b);
-  const auto valid = _mm512_cmpneq_epi32_mask(interleaved,_mm512_setzero_si512());
-  _mm512_storeu_si512(dst,_mm512_maskz_add_epi32(valid,interleaved,
-      _mm512_set1_epi32(int(std::uint32_t(scale)<<23))));
+  if (b.compact) dot_compact(a,b,scale,dst);
+  else store_normal_dot(dot_wide<false>(a,b),scale,dst);
   return true;
 }
 
