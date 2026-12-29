@@ -13,6 +13,7 @@
 #include "ftlpu/core/stream_port.hpp"
 #include "ftlpu/mem/mem_array.hpp"
 #include "ftlpu/mxm/mxm.hpp"
+#include "ftlpu/system/mxm_dispatch.hpp"
 #include "ftlpu/sxm/slice.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 #include "ftlpu/system/icu.hpp"
@@ -914,6 +915,15 @@ private:
 
     void tick_mxm_datapaths(LogSinks sinks)
     {
+        if (mxm_dispatch_.enabled()) {
+            mxm_dispatch_.tick(mxms_, [&](std::size_t i) -> auto& {
+                return streams_[hemisphere_index(mxm_hemisphere(i))];
+            }, [&](std::size_t i) {
+                if (sinks.mxm) *sinks.mxm << "native MXM" << i << " cycle " << cycle_ << '\n';
+            }, stream_layout_.mxm_activation_input.column, stream_layout_.mxm_weight_input.column,
+               stream_layout_.mxm_weight_input.direction, stream_layout_.mxm_result_output.column, cycle_);
+            return;
+        }
         for (std::size_t mxm = 0; mxm < kMxmCount; ++mxm) {
             const auto h = hemisphere_index(mxm_hemisphere(mxm));
             try {
@@ -1314,6 +1324,7 @@ private:
     std::array<rtl::ActivationQuantizer, hw::kHemispheres> quantizers_;
     std::array<SxmSlice, hw::kHemispheres> sxms_;
     std::array<Mxm, kMxmCount> mxms_{};
+    MxmDispatch mxm_dispatch_;
     InstructionControlUnit icu_{};
     bool compute_hold_enabled_{false};
     bool compute_frozen_{false};

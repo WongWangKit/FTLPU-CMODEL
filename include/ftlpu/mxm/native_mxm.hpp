@@ -34,13 +34,42 @@ public:
   void tick(StreamRegisterFabric &fabric, std::size_t activation_column,
             std::size_t weight_column, StreamDirection weight_direction,
             std::size_t result_column) {
-    if (!pending_ && core_.quiet()) return;
-    auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
+    if (!needs_edge()) return;
+    Edge edge;
+    sample(fabric, activation_column, weight_column, weight_direction, edge);
+    evaluate(edge);
+    publish(fabric, weight_column, weight_direction, result_column);
+  }
+private:
+  friend class MxmDispatch;
+  struct Edge {
+    rtl::MxmCore::Input input;
+    bool reuse_activation{}, reuse_weight{};
+  };
+
+  bool needs_edge() {
+    if (!core_.quiet()) return true;
+    if (!pending_) return false;
+    const auto& p = *pending_;
+    // A program queue may keep issuing empty words during a gap. These
+    // still occupy the issue edge (duplicate issue is checked in issue()).
+    if (!p.run || p.compute_enqueue || p.load_enqueue || p.parameter_enqueue ||
+        p.dequant_enqueue || p.backend_enqueue || p.compute_launch || p.load_launch ||
+        p.parameter_launch || p.dequant_launch || p.backend_launch)
+      return true;
     pending_.reset();
-    const bool reuse_a = in.activation.empty();
-    if (reuse_a) in.activation.swap(activation_ports_);
+    return false;
+  }
+
+  void sample(StreamRegisterFabric &fabric, std::size_t activation_column,
+              std::size_t weight_column, StreamDirection weight_direction, Edge& edge) {
+    auto& in = edge.input;
+    if (pending_) in = std::move(*pending_);
+    pending_.reset();
+    edge.reuse_activation = in.activation.empty();
+    if (edge.reuse_activation) in.activation.swap(activation_ports_);
     in.activation.resize(config_.rows);
-    const bool reuse = in.weight.empty();
+    const bool reuse = edge.reuse_weight = in.weight.empty();
     if (reuse) in.weight.swap(weight_ports_);
     in.weight.resize(config_.rows);
     if (weight_column >= fabric.column_count())
@@ -102,9 +131,19 @@ public:
         }
       }
     }
-    const auto &out = core_.tick(in);
-    if (reuse) in.weight.swap(weight_ports_);
-    if (reuse_a) in.activation.swap(activation_ports_);
+  }
+
+  // This phase touches only this core, its private ports and this edge.
+  // SR reads, consumption masks, staged writes and observers stay serial.
+  void evaluate(Edge& edge) {
+    core_.tick(edge.input);
+    if (edge.reuse_weight) edge.input.weight.swap(weight_ports_);
+    if (edge.reuse_activation) edge.input.activation.swap(activation_ports_);
+  }
+
+  void publish(StreamRegisterFabric &fabric, std::size_t weight_column,
+               StreamDirection weight_direction, std::size_t result_column) {
+    const auto& out = core_.output();
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
       for (std::size_t s = 0; s < rtl::Config::streams; ++s)
@@ -148,7 +187,6 @@ public:
             StreamCell::Valid(std::uint8_t(r.values->at(lane) >> (8 * byte)), true, r.tag));
     }
   }
-private:
   static void read_cells(StreamRegisterFabric& fabric, std::size_t column, std::size_t r,
                          StreamId stream, std::vector<std::uint16_t>& values) {
     StreamInputPort activation(fabric, column, stream.direction(), "native MXM activation");

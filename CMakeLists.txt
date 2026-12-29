@@ -21,6 +21,8 @@ add_library(ftlpu_cmodel STATIC
     src/mem/sram.cpp
     src/system/stream_topology_builder.cpp
 )
+find_package(Threads REQUIRED)
+target_link_libraries(ftlpu_cmodel PUBLIC Threads::Threads)
 target_include_directories(ftlpu_cmodel PUBLIC
     "${FTLPU_GENERATED_INCLUDE_DIR}"
     include)

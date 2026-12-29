@@ -1,0 +1,163 @@
+#pragma once
+
+#include "ftlpu/mxm/native_mxm.hpp"
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <string_view>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
+namespace ftlpu {
+
+// Only the private register transitions are distributed. All SR samples
+// precede publication, and errors, SR writes and logs retire in unit order.
+// Jobs never outlive the device edge, including its exceptional exits.
+class MxmDispatch {
+    static constexpr std::size_t units = hw::kMxmCount;
+    static_assert(units > 0);
+
+    struct alignas(64) Job {
+        Mxm* mxm{};
+        Mxm::Edge edge;
+        std::exception_ptr error;
+        void compute() noexcept {
+            if (error) return;
+            try {
+                mxm->evaluate(edge);
+            } catch (...) {
+                error = std::current_exception();
+            }
+        }
+    };
+    struct Batch {
+        std::array<Job*, units> jobs;
+        unsigned count{};
+        void run() const noexcept {
+            for (unsigned i = 0; i < count; ++i) jobs[i]->compute();
+        }
+    };
+    static void relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    // One writer per mailbox. A worker parks after a short gap so idle
+    // accelerator blocks do not permanently occupy CPU cores.
+    class alignas(64) Worker {
+        enum State : unsigned { Idle, Parked, Ready, Stop };
+        std::atomic<unsigned> state_{Idle};
+        const Batch* batch_{};
+        std::thread worker_;
+        void send(State s) {
+            if (state_.exchange(s, std::memory_order_acq_rel) == Parked)
+                state_.notify_one();
+        }
+        void loop() {
+            for (;;) {
+                for (unsigned i = 0; i < 4096 &&
+                     state_.load(std::memory_order_acquire) == Idle; ++i)
+                    relax();
+                unsigned expected = Idle;
+                if (state_.compare_exchange_strong(expected, Parked))
+                    state_.wait(Parked, std::memory_order_acquire);
+                if (state_.load(std::memory_order_acquire) == Stop) return;
+                batch_->run();
+                state_.store(Idle, std::memory_order_release);
+            }
+        }
+    public:
+        Worker() : worker_([this] { loop(); }) {}
+        ~Worker() { send(Stop); worker_.join(); }
+        void submit(const Batch& batch) {
+            batch_ = &batch;
+            send(Ready);
+        }
+        void finish() const {
+            for (unsigned spins = 0; state_.load(std::memory_order_acquire) == Ready; ++spins) {
+                if ((spins & 4095u) == 4095u) std::this_thread::yield();
+                else relax();
+            }
+        }
+    };
+
+    static unsigned parallelism() {
+        auto env = std::getenv("FTLPU_SIM_MXM_THREADS");
+        if (!env || !*env) return 1;
+        std::string_view value(env);
+        unsigned n = 0;
+        auto end = value.data() + value.size();
+        auto parsed = std::from_chars(value.data(), end, n);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !n || n > units)
+            throw std::invalid_argument("FTLPU_SIM_MXM_THREADS must be in [1, number of MXMs]");
+        return n;
+    }
+
+    unsigned threads_{parallelism()};
+    std::array<std::unique_ptr<Worker>, units - 1> workers_{};
+
+public:
+    MxmDispatch() = default;
+    MxmDispatch(const MxmDispatch& d) : threads_(d.threads_) {}
+    MxmDispatch& operator=(const MxmDispatch& d) {
+        if (this != &d) { workers_ = {}; threads_ = d.threads_; }
+        return *this;
+    }
+    MxmDispatch(MxmDispatch&&) noexcept = default;
+    MxmDispatch& operator=(MxmDispatch&&) noexcept = default;
+    bool enabled() const { return threads_ > 1; }
+
+    template<class FabricFor, class Report>
+    void tick(std::array<Mxm, units>& mxms, FabricFor fabric, Report report,
+              std::size_t activation_col, std::size_t weight_col,
+              StreamDirection weight_dir, std::size_t result_col, std::size_t cycle) {
+        std::array<Job, units> tasks;
+        std::array<Batch, units> batches;
+        unsigned count = 0;
+        for (std::size_t m = 0; m < units; ++m) {
+            if (!mxms[m].needs_edge()) continue;
+            auto& task = tasks[m];
+            task.mxm = &mxms[m];
+            try {
+                task.mxm->sample(fabric(m), activation_col, weight_col, weight_dir, task.edge);
+            } catch (...) {
+                task.error = std::current_exception();
+                break;
+            }
+            auto& batch = batches[count++ % threads_];
+            batch.jobs[batch.count++] = &task;
+        }
+
+        const unsigned used = std::min(threads_, count);
+        // Complete all potentially throwing allocations before dispatch.
+        for (unsigned i = 1; i < used; ++i)
+            if (!workers_[i-1]) workers_[i-1] = std::make_unique<Worker>();
+        for (unsigned i = 1; i < used; ++i)
+            workers_[i-1]->submit(batches[i]);
+        batches[0].run();
+        for (unsigned i = 1; i < used; ++i)
+            workers_[i-1]->finish();
+
+        for (std::size_t m = 0; m < units; ++m) {
+            auto& task = tasks[m];
+            try {
+                if (task.error) std::rethrow_exception(task.error);
+                if (task.mxm) task.mxm->publish(fabric(m), weight_col, weight_dir, result_col);
+            } catch (const std::exception& e) {
+                throw std::logic_error("MXM" + std::to_string(m) + " at cycle " +
+                    std::to_string(cycle) + ": " + e.what());
+            }
+            report(m);
+        }
+    }
+};
+
+} // namespace ftlpu
