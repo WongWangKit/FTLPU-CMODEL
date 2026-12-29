@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -41,184 +42,129 @@ public:
         bool enabled{true};
     };
 
-    explicit StreamRegisterFabric(std::size_t column_count)
-        : current_(column_count)
-        , next_(column_count)
-        , next_producers_(column_count)
-        , consumed_(column_count)
-        , last_staged_cycle_(column_count * hw::kTileRows
-              * hw::kLanesPerTile * hw::kStreams,
-              std::numeric_limits<std::size_t>::max())
+    explicit StreamRegisterFabric(std::size_t columns)
+        : columns_(columns), current_(columns), next_(columns),
+          consumed_(slots(columns)), producers_(slots(columns)),
+          last_(slots(columns)), payload_(2 * slots(columns) + 1),
+          references_(payload_.size())
     {
-        if (column_count == 0) {
+        if (!columns)
             throw std::invalid_argument("stream-register fabric must contain at least one column");
-        }
+        free_.reserve(payload_.size());
+        reset();
     }
 
     void reset()
     {
-        clear_columns(current_);
-        clear_columns(next_);
-        clear_producers();
-        clear_consumed();
-        current_cells_.clear();
-        next_cells_.clear();
-        consumed_cells_.clear();
-        std::fill(last_staged_cycle_.begin(), last_staged_cycle_.end(),
-            std::numeric_limits<std::size_t>::max());
+        clear(current_);
+        clear(next_);
+        std::fill(consumed_.begin(), consumed_.end(), 0);
+        std::fill(last_.begin(), last_.end(), History{});
+        free_.clear();
+        for (std::size_t i = payload_.size(); --i;) free_.push_back(i);
+        std::fill(references_.begin(), references_.end(), 0);
         cycle_ = 0;
         cycle_open_ = false;
         current_activity_ = {};
         last_activity_ = {};
     }
 
-    std::size_t column_count() const noexcept
-    {
-        return current_.size();
-    }
+    std::size_t column_count() const noexcept { return columns_; }
+    std::size_t cycle() const noexcept { return cycle_; }
+    bool cycle_open() const noexcept { return cycle_open_; }
+    bool empty() const noexcept { return compute_empty() && transport_empty(); }
+    bool compute_empty() const noexcept { return !current_.compute && !next_.compute; }
+    bool transport_empty() const noexcept { return !current_.transport && !next_.transport; }
 
-    std::size_t cycle() const noexcept
-    {
-        return cycle_;
-    }
-
-    bool cycle_open() const noexcept
-    {
-        return cycle_open_;
-    }
-
-    bool empty() const noexcept
-    {
-        return current_cells_.empty() && next_cells_.empty();
-    }
-
-    bool compute_empty() const noexcept
-    {
-        for (const auto encoded : current_cells_) {
-            const auto p = decode_cell(encoded);
-            if (!select(current_[p.column].lanes[p.tile][p.lane], p.stream).transport)
-                return false;
-        }
-        for (const auto encoded : next_cells_) {
-            const auto p = decode_cell(encoded);
-            if (!select(next_[p.column].lanes[p.tile][p.lane], p.stream).transport)
-                return false;
-        }
-        return true;
-    }
-
-    bool transport_empty() const noexcept
-    {
-        for (const auto encoded : current_cells_) {
-            const auto p = decode_cell(encoded);
-            if (select(current_[p.column].lanes[p.tile][p.lane], p.stream).transport)
-                return false;
-        }
-        for (const auto encoded : next_cells_) {
-            const auto p = decode_cell(encoded);
-            if (select(next_[p.column].lanes[p.tile][p.lane], p.stream).transport)
-                return false;
-        }
-        return true;
-    }
-
-    const CycleActivity& last_cycle_activity() const noexcept
-    {
-        return last_activity_;
-    }
+    const CycleActivity& last_cycle_activity() const noexcept { return last_activity_; }
 
     void begin_cycle()
     {
-        if (cycle_open_) {
+        if (cycle_open_)
             throw std::logic_error("stream-register cycle is already open");
-        }
-        // commit_cycle() leaves the staging state clean. Do not rescan the
-        // complete fabric a second time at the start of every cycle.
         current_activity_ = {};
         cycle_open_ = true;
     }
 
-    // HOLD is a register enable, not a new SR producer. Preserve each
-    // computation cell in its own slot across the double-buffer swap. Reuse
-    // the passive-link mask so only the transport wavefront is forwarded.
-    // Reserve these slots before RX, MEM or links can drive the next state.
     void hold_compute_cells()
     {
         require_open_cycle();
-        if (!next_cells_.empty() || !consumed_cells_.empty())
+        if (!empty_staging() || any_consumed_)
             throw std::logic_error("SR HOLD must precede producers and consumers");
-        for (const auto encoded : current_cells_) {
-            const auto p = decode_cell(encoded);
-            const auto& src = select(current_[p.column].lanes[p.tile][p.lane], p.stream);
-            if (src.transport) continue;
-            select(next_[p.column].lanes[p.tile][p.lane], p.stream) = src;
-            next_cells_.push_back(encoded);
-            select(consumed_[p.column].lanes[p.tile][p.lane], p.stream) = true;
-            consumed_cells_.push_back(encoded);
+        for (const auto& group : current_.groups) {
+            for (const auto k : group) {
+                const auto& src = current_.entries[k];
+                const Mask kept = src.valid & ~src.transport;
+                if (!kept) continue;
+                auto& dst = next_.entries[k];
+                if (kept == full) {
+                    share(k, src);
+                } else {
+                    allocate(next_, k);
+                    auto& bytes = payload_[dst.data];
+                    bytes = {};
+                    for_each_lane(kept, [&](auto l) { bytes[l] = payload_[src.data][l]; });
+                    dst.valid = kept;
+                    ++next_.compute;
+                }
+                producers_[k].fill(ProducerKind::None);
+                consumed_[k] = kept;
+                any_consumed_ = true;
+            }
         }
     }
 
-    const StreamCell& cell(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream) const
+    const StreamCell& cell(std::size_t column, std::size_t tile, std::size_t lane,
+                           StreamId stream) const
     {
         check_location(column, tile, lane, stream);
-        return select(current_[column].lanes[tile][lane], stream);
+        return payload_[current_.entries[key(column, tile, stream)].data][lane];
     }
 
     StreamTileSegment segment(std::size_t column, std::size_t tile, StreamId stream) const
     {
+        return segment_view(column, tile, stream);
+    }
+
+    // View of the pre-edge value. Valid only until commit_cycle().
+    const StreamTileSegment& segment_view(std::size_t column, std::size_t tile,
+                                          StreamId stream) const
+    {
         check_column(column);
         check_tile(tile);
-        StreamTileSegment result{};
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            result[lane] = cell(column, tile, lane, stream);
-        }
-        return result;
+        return payload_[current_.entries[key(column, tile, stream)].data];
     }
 
     StreamSliceVector vector(std::size_t column, StreamId stream) const
     {
         check_column(column);
         StreamSliceVector result{};
-        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-            result[tile] = segment(column, tile, stream);
-        }
+        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile)
+            result[tile] = segment_view(column, tile, stream);
         return result;
     }
 
     bool segment_valid(std::size_t column, std::size_t tile, StreamId stream) const
     {
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            if (!cell(column, tile, lane, stream).valid) {
-                return false;
-            }
-        }
-        return true;
+        check_column(column);
+        check_tile(tile);
+        return current_.entries[key(column, tile, stream)].valid == full;
     }
 
     bool segment_available_for_forwarding(
         std::size_t column, std::size_t tile, StreamId stream) const
     {
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-            if (!cell(column, tile, lane, stream).valid ||
-                is_consumed(column, tile, lane, stream))
-                return false;
-        return true;
+        check_column(column);
+        check_tile(tile);
+        const auto k = key(column, tile, stream);
+        return current_.entries[k].valid == full && !consumed_[k];
     }
 
-    bool staged_segment_valid(
-        std::size_t column, std::size_t tile, StreamId stream) const
+    bool staged_segment_valid(std::size_t column, std::size_t tile, StreamId stream) const
     {
         check_column(column);
         check_tile(tile);
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            if (!select(next_[column].lanes[tile][lane], stream).valid)
-                return false;
-        }
-        return true;
+        return next_.entries[key(column, tile, stream)].valid == full;
     }
 
     std::string last_segment_cycles(
@@ -226,261 +172,317 @@ public:
     {
         check_column(column);
         check_tile(tile);
+        const auto& h = last_[key(column, tile, stream)];
         std::string result;
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             if (!result.empty()) result += ",";
-            const auto value = last_staged_cycle_[
-                encode_cell(column, tile, lane, stream)];
+            const auto value = h.uniform ? h.time[0] : h.time[lane];
             result += value == std::numeric_limits<std::size_t>::max()
                 ? "none" : std::to_string(value);
         }
         return result;
     }
 
-    void stage_write(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream,
-        StreamCell value,
-        const char* producer = "functional slice",
-        bool transport_ingress = false)
+    void stage_write(std::size_t column, std::size_t tile, std::size_t lane,
+                     StreamId stream, StreamCell value,
+                     const char* producer = "functional slice", bool transport_ingress = false)
     {
         require_open_cycle();
         check_location(column, tile, lane, stream);
-        if (!value.valid) {
+        if (!value.valid) return;
+        const auto k = key(column, tile, stream);
+        auto& dst = next_.entries[k];
+        const Mask bit = Mask{1} << lane;
+        if (dst.valid & bit) collision(k, lane, producer);
+        if (!dst.data) {
+            allocate(next_, k);
+            payload_[dst.data] = {};
+        }
+        value.transport |= transport_ingress;
+        if (value.transport) {
+            if (!dst.transport) ++next_.transport;
+            dst.transport |= bit;
+        } else if (dst.valid == dst.transport) {
+            ++next_.compute;
+        }
+        dst.valid |= bit;
+        payload_[dst.data][lane] = value;
+        producers_[k][lane] = classify_producer(producer);
+        auto& h = last_[k];
+        if (h.uniform) {
+            h.time.fill(h.time[0]);
+            h.uniform = false;
+        }
+        h.time[lane] = cycle_ + 1;
+        account(stream.direction(), 1, transport_ingress);
+    }
+
+    void stage_segment(std::size_t column, std::size_t tile, StreamId stream,
+                       const StreamTileSegment& values,
+                       const char* producer = "functional slice", bool transport_ingress = false)
+    {
+        require_open_cycle();
+        check_column(column);
+        check_tile(tile);
+        const auto k = key(column, tile, stream);
+        Mask transport = 0;
+        for (std::size_t l = 0; l < hw::kLanesPerTile; ++l) {
+            if (!values[l].valid || next_.entries[k].valid) {
+                for (std::size_t i = 0; i < hw::kLanesPerTile; ++i)
+                    stage_write(column, tile, i, stream, values[i], producer, transport_ingress);
+                return;
+            }
+            transport |= Mask(values[l].transport) << l;
+        }
+        auto& bytes = begin_segment(k, stream, transport_ingress ? full : transport,
+                                    producer, transport_ingress);
+        bytes = values;
+        if (transport_ingress)
+            for (auto& v : bytes) v.transport = true;
+    }
+
+    void stage_payload_segment(std::size_t column, std::size_t tile, StreamId stream,
+                               const StreamPayloadTileSegment& values,
+                               std::uint64_t vector_tag = 0,
+                               const char* producer = "functional slice",
+                               bool transport_ingress = false)
+    {
+        require_open_cycle();
+        check_column(column);
+        check_tile(tile);
+        const auto k = key(column, tile, stream);
+        if (next_.entries[k].valid) {
+            for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
+                stage_write(column, tile, l, stream, StreamCell::Valid(
+                    values[l], l+1 == hw::kLanesPerTile, vector_tag), producer, transport_ingress);
             return;
         }
-
-        auto& destination = select(next_[column].lanes[tile][lane], stream);
-        if (destination.valid) {
-            const auto existing = select(
-                next_producers_[column].lanes[tile][lane], stream);
-            throw std::logic_error(
-                std::string("stream-register write collision at column ")
-                + std::to_string(column) + ", tile " + std::to_string(tile)
-                + ", lane " + std::to_string(lane) + ", stream "
-                + direction_name(stream.direction()) + std::to_string(stream.index())
-                + " while staging " + producer + "; existing producer="
-                + producer_name(existing));
-        }
-        if (transport_ingress) {
-            value.transport = true;
-            ++current_activity_.c2c_staged_writes;
-        }
-        destination = value;
-        select(next_producers_[column].lanes[tile][lane], stream) =
-            classify_producer(producer);
-        next_cells_.push_back(encode_cell(column, tile, lane, stream));
-        last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
-        ++current_activity_.staged_writes;
-        if (stream.direction() == StreamDirection::East)
-            ++current_activity_.east_staged_writes;
-        else
-            ++current_activity_.west_staged_writes;
+        auto& bytes = begin_segment(k, stream, transport_ingress ? full : 0,
+                                    producer, transport_ingress);
+        for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
+            bytes[l] = {values[l], true, l + 1 == hw::kLanesPerTile, vector_tag, transport_ingress};
     }
 
-    void stage_segment(
-        std::size_t column,
-        std::size_t tile,
-        StreamId stream,
-        const StreamTileSegment& values,
-        const char* producer = "functional slice",
-        bool transport_ingress = false)
-    {
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            stage_write(column, tile, lane, stream, values[lane], producer, transport_ingress);
-        }
-    }
-
-    void stage_payload_segment(
-        std::size_t column,
-        std::size_t tile,
-        StreamId stream,
-        const StreamPayloadTileSegment& values,
-        std::uint64_t vector_tag = 0,
-        const char* producer = "functional slice",
-        bool transport_ingress = false)
-    {
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            stage_write(
-                column,
-                tile,
-                lane,
-                stream,
-                StreamCell::Valid(values[lane], lane + 1 == hw::kLanesPerTile, vector_tag),
-                producer, transport_ingress);
-        }
-    }
-
-    void consume(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream,
-        const char* consumer = "functional slice")
+    void consume(std::size_t column, std::size_t tile, std::size_t lane,
+                 StreamId stream, const char* consumer = "functional slice")
     {
         require_open_cycle();
         check_location(column, tile, lane, stream);
-        const auto& source = cell(column, tile, lane, stream);
-        if (!source.valid) {
+        const auto k = key(column, tile, stream);
+        const Mask bit = Mask{1} << lane;
+        if (!(current_.entries[k].valid & bit))
             throw std::logic_error(
                 std::string("read of invalid stream cell by ") + consumer
                 + " at column " + std::to_string(column) + ", tile "
                 + std::to_string(tile) + ", lane " + std::to_string(lane));
-        }
-
-        // Consumption is a broadcast read. Multiple functional units may
-        // observe the same current-cycle cell; the shared flag only suppresses
-        // passive forwarding after at least one consumer has read it.
-        auto& consumed = select(consumed_[column].lanes[tile][lane], stream);
-        if (!consumed)
-            consumed_cells_.push_back(
-                encode_cell(column, tile, lane, stream));
-        consumed = true;
+        // A segment can have multiple observing consumers. Only passive
+        // forwarding is suppressed, and only for the selected lanes.
+        consumed_[k] |= bit;
+        any_consumed_ = true;
     }
 
-    void consume_segment(
-        std::size_t column,
-        std::size_t tile,
-        StreamId stream,
-        const char* consumer = "functional slice")
+    void consume_segment(std::size_t column, std::size_t tile, StreamId stream,
+                         const char* consumer = "functional slice")
     {
-        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-            consume(column, tile, lane, stream, consumer);
+        require_open_cycle();
+        if (segment_valid(column, tile, stream)) {
+            consumed_[key(column, tile, stream)] = full;
+            any_consumed_ = true;
+        } else {
+            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                consume(column, tile, lane, stream, consumer);
         }
     }
 
-    // Passive SR-to-SR transfer.  Functional slices should first mark any
-    // consumed cells and stage their outputs; then the system stages enabled
-    // links. Multiple consumers may read a cell, but a value consumed by any
-    // functional unit does not continue downstream.
+    // One physical hop per call. The read set never includes next_.
     void stage_link(const Link& link)
     {
         require_open_cycle();
-        if (!link.enabled) {
-            return;
-        }
+        if (!link.enabled) return;
         check_column(link.source_column);
         check_column(link.destination_column);
-
-        for (const std::size_t encoded : current_cells_) {
-            const auto location = decode_cell(encoded);
-            if (location.column != link.source_column
-                || location.stream.direction() != link.direction
-                || is_consumed(location.column, location.tile,
-                    location.lane, location.stream))
-                continue;
-            stage_write(link.destination_column, location.tile,
-                location.lane, location.stream,
-                cell(location.column, location.tile,
-                    location.lane, location.stream),
-                "passive SR link");
+        const auto group = link.source_column * 2 + (link.direction == StreamDirection::West);
+        const auto dst = link.destination_column * per_column;
+        for (const auto k : current_.groups[group]) {
+            const auto& src = current_.entries[k];
+            const Mask forwarded = src.valid & ~consumed_[k];
+            if (!forwarded) continue;
+            const auto to = dst + k % per_column;
+            if (forwarded == full && !next_.entries[to].valid) {
+                share(to, src);
+                producers_[to].fill(ProducerKind::Other);
+                mark_full(to, link.direction, false);
+            } else {
+                const auto stream = StreamId::from_packed(k % hw::kStreams);
+                const auto tile = (k % per_column) / hw::kStreams;
+                for_each_lane(forwarded, [&](auto lane) {
+                    stage_write(link.destination_column, tile, lane, stream,
+                                payload_[src.data][lane], "passive SR link");
+                });
+            }
         }
     }
 
     void stage_links(const std::vector<Link>& links)
     {
-        for (const auto& link : links) {
-            stage_link(link);
-        }
+        for (const auto& link : links) stage_link(link);
     }
 
-    // Stage the default adjacent-column links across the complete fabric.
     void stage_linear_links()
     {
         require_open_cycle();
-        for (const std::size_t encoded : current_cells_) {
-            const auto location = decode_cell(encoded);
-            if (is_consumed(location.column, location.tile,
-                    location.lane, location.stream))
-                continue;
-            const bool east = location.stream.direction()
-                == StreamDirection::East;
-            if ((east && location.column + 1 >= column_count())
-                || (!east && location.column == 0))
-                continue;
-            const std::size_t destination = east
-                ? location.column + 1 : location.column - 1;
-            stage_write(destination, location.tile, location.lane,
-                location.stream,
-                cell(location.column, location.tile,
-                    location.lane, location.stream),
-                "passive SR link");
+        for (std::size_t col = 1; col < columns_; ++col) {
+            stage_link({col-1, col, StreamDirection::East});
+            stage_link({col, col-1, StreamDirection::West});
         }
     }
 
     void commit_cycle()
     {
         require_open_cycle();
-        current_.swap(next_);
+        clear(current_);
+        std::swap(current_, next_);
         last_activity_ = current_activity_;
-        for (const std::size_t encoded : current_cells_) {
-            const auto location = decode_cell(encoded);
-            select(next_[location.column].lanes[location.tile][location.lane],
-                location.stream) = StreamCell::Invalid();
-        }
-        current_cells_.swap(next_cells_);
-        next_cells_.clear();
-        for (const std::size_t encoded : current_cells_) {
-            const auto location = decode_cell(encoded);
-            select(next_producers_[location.column]
-                       .lanes[location.tile][location.lane],
-                location.stream) = ProducerKind::None;
-        }
-        for (const std::size_t encoded : consumed_cells_) {
-            const auto location = decode_cell(encoded);
-            select(consumed_[location.column]
-                       .lanes[location.tile][location.lane],
-                location.stream) = false;
-        }
-        consumed_cells_.clear();
+        any_consumed_ = false;
         cycle_open_ = false;
         ++cycle_;
     }
 
-    // Initialization hook for tests/host staging before cycle 0.  Runtime
-    // producers should use begin_cycle + stage_write + commit_cycle instead.
-    void initialize_cell(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream,
-        StreamCell value)
+    void initialize_cell(std::size_t column, std::size_t tile, std::size_t lane,
+                         StreamId stream, StreamCell value)
     {
-        if (cycle_open_) {
+        if (cycle_open_)
             throw std::logic_error("cannot initialize stream fabric during an open cycle");
-        }
         check_location(column, tile, lane, stream);
-        auto& destination = select(
-            current_[column].lanes[tile][lane], stream);
-        if (!destination.valid && value.valid)
-            current_cells_.push_back(
-                encode_cell(column, tile, lane, stream));
-        else if (destination.valid && !value.valid) {
-            const std::size_t encoded =
-                encode_cell(column, tile, lane, stream);
-            std::erase(current_cells_, encoded);
+        const auto k = key(column, tile, stream);
+        auto& dst = current_.entries[k];
+        if (!dst.data) {
+            allocate(current_, k);
+            payload_[dst.data] = {};
+        } else if (references_[dst.data] != 1) {
+            // A multicast can share an immutable payload. Host writes to a
+            // single physical register must detach it from the other links.
+            --references_[dst.data];
+            const auto old = dst.data;
+            dst.data = acquire();
+            payload_[dst.data] = payload_[old];
         }
-        destination = value;
+        if (dst.transport) --current_.transport;
+        if (dst.valid != dst.transport) --current_.compute;
+        payload_[dst.data][lane] = value;
+        const Mask bit = Mask{1} << lane;
+        dst.valid = (dst.valid & ~bit) | (value.valid ? bit : 0);
+        dst.transport = (dst.transport & ~bit) | (value.valid && value.transport ? bit : 0);
+        if (dst.transport) ++current_.transport;
+        if (dst.valid != dst.transport) ++current_.compute;
     }
 
 private:
-    struct CellLocation {
-        std::size_t column{0};
-        std::size_t tile{0};
-        std::size_t lane{0};
-        StreamId stream{StreamId::East(0)};
-    };
+    // Only immutable, full-width payloads can be shared by passive links.
+    // Per-slot validity, transport, consumers, producers and timestamps stay
+    // independent. Each column/direction walks its own sparse active list.
+    using Mask = std::uint32_t;
+    static_assert(hw::kLanesPerTile <= 32);
+    static constexpr Mask full = Mask((std::uint64_t{1} << hw::kLanesPerTile) - 1);
+    static constexpr std::size_t per_column = hw::kTileRows * hw::kStreams;
+    static constexpr std::size_t slots(std::size_t n) { return n * per_column; }
 
-    struct LaneConsumeMask {
-        std::array<bool, hw::kEastStreams> east{};
-        std::array<bool, hw::kWestStreams> west{};
+    struct Entry {
+        std::size_t data{};
+        Mask valid{}, transport{};
     };
+    struct State {
+        explicit State(std::size_t n) : entries(slots(n)), groups(n * 2) {}
+        std::vector<Entry> entries;
+        std::vector<std::vector<std::size_t>> groups;
+        std::size_t compute{}, transport{};
+    };
+    struct History {
+        bool uniform{true};
+        std::array<std::size_t, hw::kLanesPerTile> time{std::numeric_limits<std::size_t>::max()};
+    };
+    static std::size_t key(std::size_t col, std::size_t tile, StreamId stream) {
+        return col * per_column + tile * hw::kStreams + stream.packed();
+    }
+    template<class F>
+    static void for_each_lane(Mask mask, F fn) {
+        while (mask) {
+            fn(std::countr_zero(mask));
+            mask &= mask - 1;
+        }
+    }
+    bool empty_staging() const noexcept { return !next_.compute && !next_.transport; }
 
-    struct ColumnConsumeMask {
-        std::array<std::array<LaneConsumeMask, hw::kLanesPerTile>, hw::kTileRows> lanes{};
-    };
+    void clear(State& state) {
+        for (auto& group : state.groups) {
+            for (const auto k : group) {
+                auto& e = state.entries[k];
+                if (!--references_[e.data]) free_.push_back(e.data);
+                e = {};
+                consumed_[k] = 0;
+            }
+            group.clear();
+        }
+        state.compute = state.transport = 0;
+        any_consumed_ = false;
+    }
+
+    // At most one live buffer per physical slot in either register bank.
+    // Index zero is the permanent all-invalid segment.
+    std::size_t acquire() {
+        const auto id = free_.back();
+        free_.pop_back();
+        references_[id] = 1;
+        return id;
+    }
+    static std::size_t group_for(std::size_t k) {
+        return (k / per_column) * 2 + (k % hw::kStreams >= hw::kEastStreams);
+    }
+    void allocate(State& state, std::size_t k) {
+        state.groups[group_for(k)].push_back(k);
+        state.entries[k].data = acquire();
+    }
+    void share(std::size_t k, const Entry& src) {
+        next_.groups[group_for(k)].push_back(k);
+        next_.entries[k] = src;
+        ++references_[src.data];
+        if (src.transport) ++next_.transport;
+        if (src.valid != src.transport) ++next_.compute;
+    }
+    void account(StreamDirection dir, std::size_t n, bool ingress) {
+        current_activity_.staged_writes += n;
+        if (ingress) current_activity_.c2c_staged_writes += n;
+        if (dir == StreamDirection::East) current_activity_.east_staged_writes += n;
+        else current_activity_.west_staged_writes += n;
+    }
+    void mark_full(std::size_t k, StreamDirection dir, bool ingress) {
+        last_[k].uniform = true;
+        last_[k].time[0] = cycle_ + 1;
+        account(dir, hw::kLanesPerTile, ingress);
+    }
+    StreamTileSegment& begin_segment(std::size_t k, StreamId stream, Mask transport,
+                                     const char* producer, bool ingress) {
+        allocate(next_, k);
+        auto& dst = next_.entries[k];
+        dst.valid = full;
+        dst.transport = transport;
+        if (transport) ++next_.transport;
+        if (transport != full) ++next_.compute;
+        producers_[k].fill(classify_producer(producer));
+        mark_full(k, stream.direction(), ingress);
+        return payload_[dst.data];
+    }
+    [[noreturn]] void collision(std::size_t k, std::size_t lane, const char* producer) const {
+        const auto stream = StreamId::from_packed(k % hw::kStreams);
+        throw std::logic_error(
+            std::string("stream-register write collision at column ")
+            + std::to_string(k / per_column) + ", tile "
+            + std::to_string((k % per_column) / hw::kStreams)
+            + ", lane " + std::to_string(lane) + ", stream "
+            + direction_name(stream.direction()) + std::to_string(stream.index())
+            + " while staging " + producer + "; existing producer="
+            + producer_name(producers_[k][lane]));
+    }
 
     enum class ProducerKind : std::uint8_t {
         None,
@@ -490,52 +492,6 @@ private:
         C2c,
         Other,
     };
-
-    struct LaneProducerMap {
-        std::array<ProducerKind, hw::kEastStreams> east{};
-        std::array<ProducerKind, hw::kWestStreams> west{};
-    };
-
-    struct ColumnProducerMap {
-        std::array<std::array<LaneProducerMap, hw::kLanesPerTile>, hw::kTileRows>
-            lanes{};
-    };
-
-    static StreamCell& select(StreamLaneRegisterFile& lane, StreamId stream)
-    {
-        return stream.direction() == StreamDirection::East
-            ? lane.east[stream.index()]
-            : lane.west[stream.index()];
-    }
-
-    static const StreamCell& select(const StreamLaneRegisterFile& lane, StreamId stream)
-    {
-        return stream.direction() == StreamDirection::East
-            ? lane.east[stream.index()]
-            : lane.west[stream.index()];
-    }
-
-    static bool& select(LaneConsumeMask& lane, StreamId stream)
-    {
-        return stream.direction() == StreamDirection::East
-            ? lane.east[stream.index()]
-            : lane.west[stream.index()];
-    }
-
-    static const bool& select(const LaneConsumeMask& lane, StreamId stream)
-    {
-        return stream.direction() == StreamDirection::East
-            ? lane.east[stream.index()]
-            : lane.west[stream.index()];
-    }
-
-    static ProducerKind& select(LaneProducerMap& lane, StreamId stream)
-    {
-        return stream.direction() == StreamDirection::East
-            ? lane.east[stream.index()]
-            : lane.west[stream.index()];
-    }
-
     static ProducerKind classify_producer(const char* producer)
     {
         const std::string_view name = producer != nullptr
@@ -560,54 +516,6 @@ private:
         case ProducerKind::Other: return "other functional producer";
         }
         return "unknown";
-    }
-
-    static std::size_t encode_cell(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream)
-    {
-        return (((column * hw::kTileRows + tile)
-                    * hw::kLanesPerTile + lane)
-                   * hw::kStreams)
-            + stream.packed();
-    }
-
-    static CellLocation decode_cell(std::size_t encoded)
-    {
-        const auto stream = StreamId::from_packed(encoded % hw::kStreams);
-        encoded /= hw::kStreams;
-        const std::size_t lane = encoded % hw::kLanesPerTile;
-        encoded /= hw::kLanesPerTile;
-        const std::size_t tile = encoded % hw::kTileRows;
-        return CellLocation {
-            encoded / hw::kTileRows, tile, lane, stream};
-    }
-
-    static void clear_columns(std::vector<StreamRegisterColumn>& columns)
-    {
-        std::fill(columns.begin(), columns.end(), StreamRegisterColumn {});
-    }
-
-    void clear_consumed()
-    {
-        std::fill(consumed_.begin(), consumed_.end(), ColumnConsumeMask {});
-    }
-
-    void clear_producers()
-    {
-        std::fill(next_producers_.begin(), next_producers_.end(),
-            ColumnProducerMap {});
-    }
-
-    bool is_consumed(
-        std::size_t column,
-        std::size_t tile,
-        std::size_t lane,
-        StreamId stream) const
-    {
-        return select(consumed_[column].lanes[tile][lane], stream);
     }
 
     void require_open_cycle() const
@@ -657,14 +565,14 @@ private:
         return direction == StreamDirection::East ? "E" : "W";
     }
 
-    std::vector<StreamRegisterColumn> current_{};
-    std::vector<StreamRegisterColumn> next_{};
-    std::vector<ColumnProducerMap> next_producers_{};
-    std::vector<ColumnConsumeMask> consumed_{};
-    std::vector<std::size_t> current_cells_{};
-    std::vector<std::size_t> next_cells_{};
-    std::vector<std::size_t> consumed_cells_{};
-    std::vector<std::size_t> last_staged_cycle_{};
+    std::size_t columns_;
+    State current_, next_;
+    std::vector<Mask> consumed_;
+    std::vector<std::array<ProducerKind, hw::kLanesPerTile>> producers_;
+    std::vector<History> last_;
+    std::vector<StreamTileSegment> payload_;
+    std::vector<std::size_t> references_, free_;
+    bool any_consumed_{false};
     std::size_t cycle_{0};
     bool cycle_open_{false};
     CycleActivity current_activity_{};

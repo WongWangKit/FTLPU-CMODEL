@@ -117,6 +117,7 @@ public:
         void reset_execution_state()
         {
             for (auto& stage : stages_) stage = {};
+            in_flight_ = 0;
             addresses_.clear();
         }
 
@@ -128,6 +129,7 @@ public:
         template<class Predicate>
         bool busy(Predicate match) const
         {
+            if (!in_flight_) return false;
             for (const auto& stage : stages_)
                 if ((stage.execute && match(*stage.execute)) ||
                     (stage.d1 && match(*stage.d1)) || (stage.d2 && match(*stage.d2)))
@@ -135,7 +137,7 @@ public:
             return false;
         }
 
-        bool busy() const { return busy([](const auto&) { return true; }); }
+        bool busy() const { return in_flight_ != 0; }
         bool has_addresses() const { return !addresses_.empty(); }
 
         bool push_gather_address(std::size_t row, std::uint64_t owner, std::uint64_t tag)
@@ -166,6 +168,7 @@ public:
                 addresses_.pop_front();
             }
             root = instruction;
+            ++in_flight_;
             return true;
         }
 
@@ -174,6 +177,7 @@ public:
         template<class Trace, class Read, class Write>
         void execute(Trace trace, Read read, Write write)
         {
+            if (!in_flight_) return;
             for (std::size_t index = 0; index < stages_.size(); ++index) {
                 const auto& slot = stages_[index].execute;
                 if (!slot) continue;
@@ -200,7 +204,12 @@ public:
 
         void advance()
         {
+            if (!in_flight_) return;
+            // An issued op occupies exactly one of execute/d1/d2 until it
+            // exits the last tile. Gather addresses are separate state.
+            std::size_t retired = 0;
             for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
+                retired += stages_[base + tiles_ - 1].execute.has_value();
                 for (std::size_t t = tiles_ - 1; t > 0; --t) {
                     auto& stage = stages_[base + t];
                     auto incoming = stages_[base + t - 1].execute;
@@ -225,6 +234,7 @@ public:
                 }
                 stages_[base].execute.reset();
             }
+            in_flight_ -= retired;
         }
 
         Sram sram;
@@ -232,6 +242,7 @@ public:
     private:
         std::size_t tiles_;
         std::vector<Stage> stages_;
+        std::size_t in_flight_{};
         std::deque<Address> addresses_;
     };
 
