@@ -322,6 +322,15 @@ def collect(root, path, tags, verify_sources=False, repeat_controls=()):
         else:
             r["speedup"]=round(before["seconds"]/r["seconds"],4)
         r["baseline"]=before["name"]
+    # Disabling diagnostics may only affect host work and exported files.
+    # Keep independent timing denominators while cross-checking the run itself.
+    by_work = {}
+    for r in records:
+        key = (r['case'], r['cfg'])
+        signature = (r['cycles'], r['page_log'],
+                     [(p['key'],p['begin'],p['end'],p['output']) for p in r['packages']])
+        require(by_work.setdefault(key, signature) == signature,
+                f"cross-run issue timing or output changed in {r['name']}")
     data=dict(chain=file_hash(manifest),runs=records)
     if evidence: data["evidence"]=evidence
     tmp=path.with_suffix(".partial")
