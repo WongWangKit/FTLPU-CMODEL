@@ -2288,7 +2288,25 @@ private:
                 return dispatch_c2c_dma_packet();
             FuncInstruction result{};
             try {
-                result = decode_native_word(iq_.front());
+                if constexpr (is_sxm_queue_role(QueueRole)) {
+                    if (iq_.front().lanes[0] & isa::kSxmLoop) {
+                        auto [op, d] = isa::decode_sxm_loop(iq_.front());
+                        if (!accepts_sxm(op)) throw std::invalid_argument("wrong SXM loop queue");
+                        result = op;
+                        repeat_2d_ = {};
+                        repeat_2d_.inner_count = d.inner;
+                        repeat_2d_.outer_count = d.outer;
+                        repeat_2d_.inner_interval = d.ii;
+                        repeat_2d_.outer_interval = d.period;
+                        repeat_2d_.inner_stride = d.step;
+                        repeat_2d_.outer_stride = d.modulus;
+                        repeat_2d_instruction_ = result;
+                        repeat_2d_outer_ = 0;
+                        repeat_2d_inner_ = 1;
+                        repeat_2d_cooldown_ = d.ii-1;
+                        repeat_2d_active_ = true;
+                    } else result = decode_native_word(iq_.front());
+                } else result = decode_native_word(iq_.front());
             } catch (const std::exception& error) {
                 std::ostringstream os;
                 os << "failed to decode FU native word at PC "
@@ -2691,8 +2709,18 @@ private:
                 * repeat_2d_.inner_stride
             + static_cast<std::int64_t>(repeat_2d_outer_)
                 * repeat_2d_.outer_stride;
-        auto result = detail::apply_icu_repeat_2d_stride(
-            *repeat_2d_instruction_, repeat_2d_.induction_target, delta);
+        auto result = *repeat_2d_instruction_;
+        if constexpr (is_sxm_queue_role(QueueRole)) {
+            if (repeat_2d_.outer_stride && repeat_2d_inner_) {
+                // One modulo add per issue. No multiplier or extra IQ read.
+                auto shift = last_dispatched_->shift_distance + repeat_2d_.inner_stride;
+                const auto modulus = static_cast<std::size_t>(repeat_2d_.outer_stride);
+                result.shift_distance = shift < modulus ? shift : shift - modulus;
+            }
+        } else {
+            result = detail::apply_icu_repeat_2d_stride(
+                *repeat_2d_instruction_, repeat_2d_.induction_target, delta);
+        }
         last_trace_.issue_pc = last_dispatched_pc_;
         last_trace_.action = IcuQueueAction::Repeat2DIssue;
         last_dispatched_ = result;

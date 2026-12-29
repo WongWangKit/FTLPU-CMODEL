@@ -321,6 +321,7 @@ private:
         std::uint64_t native{0};
         Shape shape{Shape::Single};
         std::uint8_t target{0};
+        bool mem_special{false};
         bool mem_write{false};
         std::uint8_t mem_stream{0};
         bool mem_preserve{false};
@@ -1130,10 +1131,20 @@ private:
         std::size_t header_bits = 0;
 
         if constexpr (std::is_same_v<FuncInstruction, MemInstruction>) {
-            header_bits = plan.extended ? 1 + 32 : 1 + 2 + 1 + 6 + 1;
+            if (plan.extended) {
+                const auto prefix = peek_bits(4);
+                if (!prefix) return;
+                plan.mem_special = (*prefix >> 1) == isa::kMemCompactEscape;
+                plan.extended = !plan.mem_special;
+            }
+            header_bits = plan.mem_special ? 16 : plan.extended ? 1 + 32 : 1 + 2 + 1 + 6 + 1;
             const auto header = peek_bits(header_bits);
             if (!header.has_value()) return;
-            if (plan.extended) {
+            if (plan.mem_special) {
+                plan.native = *header;
+                plan.shape = static_cast<Shape>(bit_field(*header, 4, 2));
+                plan.payload_bits = compact_schedule_bits(plan.shape);
+            } else if (plan.extended) {
                 plan.native = bit_field(*header, 1, 32);
                 plan.payload_bits = kExtendedTemplatePayloadBits;
             } else {
@@ -1205,7 +1216,9 @@ private:
                     isa::decode_mem_instruction(template_plan_.native);
                 decoded = read_extended_schedule(cursor, result.schedule);
             } else {
-                result.instruction = template_plan_.mem_write
+                result.instruction = template_plan_.mem_special
+                    ? isa::decode_mem_compact_header(static_cast<std::uint32_t>(template_plan_.native))
+                    : template_plan_.mem_write
                     ? (template_plan_.mem_preserve
                         ? MemInstruction::WriteTap(
                             0, template_plan_.mem_stream)

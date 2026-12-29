@@ -26,7 +26,40 @@ struct MxmCommandRun {
   std::uint32_t start{1}, count{1}, interval{1}, word{};
   std::int32_t address_step{};
   bool per_token{}, task_weight_buffer{};
+  // Outer strides are measured between the first issues of adjacent tiles.
+  // The task binding, when present, applies before the per-tile XOR.
+  std::uint32_t outer_count{1}, outer_interval{};
+  std::int32_t outer_address_step{};
+  bool outer_buffer_toggle{};
 };
+inline std::uint64_t mxm_inner_count(const MxmCommandRun &r, unsigned rows) {
+  return std::uint64_t(r.count) * (r.per_token ? rows : 1);
+}
+inline std::uint64_t mxm_issue_count(const MxmCommandRun &r, unsigned rows) {
+  return mxm_inner_count(r, rows) * r.outer_count;
+}
+// The following helpers take validated runs. Index is the flattened issue
+// ordinal, not the elapsed cycle (outer rows can have gaps).
+inline std::uint64_t mxm_issue_edge(const MxmCommandRun &r, std::uint32_t i,
+                                    unsigned rows) {
+  const auto n = mxm_inner_count(r, rows);
+  return r.start + (i / n) * r.outer_interval + (i % n) * r.interval;
+}
+inline std::uint64_t mxm_run_end(const MxmCommandRun &r, unsigned rows) {
+  return mxm_issue_edge(r, static_cast<std::uint32_t>(mxm_issue_count(r, rows)-1), rows);
+}
+inline bool mxm_issue_index(const MxmCommandRun &r, std::uint64_t edge,
+                            unsigned rows, std::uint32_t &index) {
+  if (edge < r.start) return false;
+  const auto delta = edge - r.start;
+  const auto outer = r.outer_interval ? delta / r.outer_interval : 0;
+  const auto offset = delta - outer * r.outer_interval;
+  const auto n = mxm_inner_count(r, rows);
+  if (outer >= r.outer_count || offset % r.interval || offset / r.interval >= n)
+    return false;
+  index = static_cast<std::uint32_t>(outer * n + offset / r.interval);
+  return true;
+}
 inline constexpr std::uint32_t kMxmProgramMaxRuns = 4096;
 struct MxmProgram {
   std::uint32_t unit{}, result_stream{48}; // W16; packed E/W byte stream
@@ -44,19 +77,21 @@ inline rtl::Config mxm_program_config(const MxmProgram &p) {
   return c;
 }
 inline std::uint32_t mxm_run_word(const MxmCommandRun &r, std::uint32_t i,
-                                  bool buffer, const rtl::Config &c) {
+                                  bool buffer, const rtl::Config &c, unsigned rows = 1) {
   auto word = r.word;
+  const auto outer = r.outer_count > 1 ? i / mxm_inner_count(r, rows) : 0;
   if (r.stream == MxmStream::Backend) {
     auto b = rtl::BackendInstruction::decode(word, c);
     const auto address =
-        std::int64_t(b.address) + std::int64_t(i) * r.address_step;
+        std::int64_t(b.address) + std::int64_t(i - outer * mxm_inner_count(r, rows)) * r.address_step
+        + std::int64_t(outer) * r.outer_address_step;
     if (address < 0 || address >= std::int64_t(c.accumulator_depth))
       throw std::invalid_argument(
           "native MXM backend address induction overflow");
     b.address = static_cast<std::uint16_t>(address);
     return b.encode(c);
   }
-  if (r.address_step || word > 255)
+  if (r.address_step || r.outer_address_step || word > 255)
     throw std::invalid_argument("native MXM word/address induction");
   if (r.task_weight_buffer) {
     if (r.stream != MxmStream::Compute && r.stream != MxmStream::Load)
@@ -65,6 +100,8 @@ inline std::uint32_t mxm_run_word(const MxmCommandRun &r, std::uint32_t i,
     const unsigned bit = r.stream == MxmStream::Load ? 1 : 0;
     word = (word & ~(1u << bit)) | (unsigned(buffer) << bit);
   }
+  if (r.outer_buffer_toggle && (outer & 1))
+    word ^= r.stream == MxmStream::Load ? 2u : 1u;
   switch (r.stream) {
   case MxmStream::Compute: {
     const auto cmd = rtl::ComputeInstruction::decode(word);
@@ -100,24 +137,36 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
       p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > kMxmProgramMaxRuns ||
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
-  // Reject two commands on the same queue/edge at installation, not after
-  // modifying the hardware. Runs may interleave, so compare progressions.
+  // Preserve legacy 1-D admission. A 2-D run owns its entire queue window,
+  // including unused cycles between tiles.
   for (std::size_t n = 0; n < p.runs.size(); ++n) {
     const auto &r = p.runs[n];
-    const std::uint64_t count =
-        std::uint64_t(r.count) * (r.per_token ? rows : 1);
-    if (!r.start || !count || count > 1048576 || !r.interval ||
-        std::uint64_t(r.start) + (count - 1) * r.interval > UINT32_MAX ||
+    const auto inner = mxm_inner_count(r, rows);
+    if (!r.start || !inner || !r.outer_count || inner > 1048576 / r.outer_count ||
+        !r.interval || (r.outer_count == 1 && (r.outer_interval || r.outer_address_step ||
+                                              r.outer_buffer_toggle)) ||
+        (r.outer_count > 1 && r.outer_interval <= (inner - 1) * r.interval) ||
+        (r.outer_buffer_toggle && r.stream != MxmStream::Load && r.stream != MxmStream::Compute) ||
         (r.task_weight_buffer && r.stream == MxmStream::Backend))
       throw std::invalid_argument("native MXM run range");
+    const auto count = static_cast<std::uint32_t>(mxm_issue_count(r, rows));
+    const auto end = mxm_run_end(r, rows);
+    if (end > UINT32_MAX) throw std::invalid_argument("native MXM run edge overflow");
+    // Check all four extrema, including opposite-signed address steps.
     mxm_run_word(r, 0, buffer, c);
-    mxm_run_word(r, static_cast<std::uint32_t>(count - 1), buffer, c);
+    mxm_run_word(r, count - 1, buffer, c, rows);
+    if (r.outer_count > 1) {
+      mxm_run_word(r, static_cast<std::uint32_t>(inner - 1), buffer, c, rows);
+      mxm_run_word(r, static_cast<std::uint32_t>(count - inner), buffer, c, rows);
+    }
     for (std::size_t j = 0; j < n; ++j) {
       const auto &q = p.runs[j];
       if (q.stream != r.stream)
         continue;
-      const auto qcount = std::uint64_t(q.count) * (q.per_token ? rows : 1);
-      const auto qend = std::uint64_t(q.start) + (qcount - 1) * q.interval;
+      const auto qend = mxm_run_end(q, rows);
+      if (r.start > qend || q.start > end) continue;
+      if (r.outer_count > 1 || q.outer_count > 1)
+        throw std::invalid_argument("interleaved native MXM 2D run");
       for (std::uint64_t i = 0; i < count; ++i) {
         const auto t = std::uint64_t(r.start) + i * r.interval;
         if (t >= q.start && t <= qend && (t - q.start) % q.interval == 0)
@@ -128,13 +177,16 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
 }
 // A macro stores its first launch edge and one native template. Optional
 // fields encode repetition, issue interval and signed backend address
-// induction.
+// induction. Bit 31 was reserved in every valid native word. When set,
+// append outer count (bit 31 toggle, bit 30 signed step present), start-to-
+// start interval, then the optional signed outer step. Old bytes stay intact.
 inline void append_mxm_macro(std::vector<std::uint32_t> &w,
                              const MxmCommandRun &r) {
   w.push_back(unsigned(r.stream) | (unsigned(r.per_token) << 3) |
               (unsigned(r.task_weight_buffer) << 4) |
               (unsigned(r.count != 1) << 5) | (unsigned(r.interval != 1) << 6) |
-              (unsigned(r.address_step != 0) << 7) | (r.word << 8));
+              (unsigned(r.address_step != 0) << 7) | (r.word << 8) |
+              (std::uint32_t(r.outer_count > 1) << 31));
   w.push_back(r.start);
   if (r.count != 1)
     w.push_back(r.count);
@@ -142,18 +194,25 @@ inline void append_mxm_macro(std::vector<std::uint32_t> &w,
     w.push_back(r.interval);
   if (r.address_step)
     w.push_back(static_cast<std::uint32_t>(r.address_step));
+  if (r.outer_count > 1) {
+    w.push_back(r.outer_count | (std::uint32_t(r.outer_buffer_toggle) << 31) |
+                (std::uint32_t(r.outer_address_step != 0) << 30));
+    w.push_back(r.outer_interval);
+    if (r.outer_address_step)
+      w.push_back(static_cast<std::uint32_t>(r.outer_address_step));
+  }
 }
 inline MxmCommandRun read_mxm_macro(const std::vector<std::uint32_t> &words,
                                     std::size_t &pc) {
   auto get = [&] {
-    if (pc == words.size())
+    if (pc >= words.size())
       throw std::invalid_argument("truncated MXM macro");
     return words[pc++];
   };
   MxmCommandRun r;
   const auto header = get();
   r.stream = static_cast<MxmStream>(header & 7);
-  r.word = header >> 8;
+  r.word = (header & 0x7fffffffu) >> 8;
   r.start = get();
   r.per_token = header & 8;
   r.task_weight_buffer = header & 16;
@@ -163,6 +222,16 @@ inline MxmCommandRun read_mxm_macro(const std::vector<std::uint32_t> &words,
     r.interval = get();
   if (header & 128)
     r.address_step = static_cast<std::int32_t>(get());
+  if (header >> 31) {
+    const auto ext = get();
+    r.outer_count = ext & 0x3fffffffu;
+    r.outer_buffer_toggle = (ext >> 31) != 0;
+    r.outer_interval = get();
+    if (ext & 0x40000000u)
+      r.outer_address_step = static_cast<std::int32_t>(get());
+    if (r.outer_count < 2 || ((ext & 0x40000000u) && !r.outer_address_step))
+      throw std::invalid_argument("invalid native MXM outer descriptor");
+  }
   return r;
 }
 class MxmProgramQueue {
@@ -185,9 +254,7 @@ public:
       std::erase_if(live, [&](auto until) { return until < r.start; });
       if (live.size() >= hw::kIcuMxmMacroContextDepth)
         throw std::invalid_argument("MXM macro active context capacity");
-      live.push_back(r.start +
-                     (std::uint64_t(r.count) * (r.per_token ? rows : 1) - 1) *
-                         r.interval);
+      live.push_back(mxm_run_end(r, rows));
     }
     std::vector<std::uint32_t> ram;
     for (auto index : order)
@@ -229,7 +296,7 @@ public:
                              [](const Context &c) { return !c.remaining; });
       if (it == slots.end())
         throw std::logic_error("MXM active context overflow");
-      *it = {run, edge, 0, run.count * (run.per_token ? rows_ : 1)};
+      *it = {run, edge, 0, static_cast<std::uint32_t>(mxm_issue_count(run, rows_))};
     }
     const auto c = mxm_program_config(program_);
     bool live = false;
@@ -239,7 +306,7 @@ public:
           continue;
         if (ctx.next == edge) {
           const auto &r = ctx.macro;
-          const auto word = mxm_run_word(r, ctx.iteration++, buffer_, c);
+          const auto word = mxm_run_word(r, ctx.iteration++, buffer_, c, rows_);
           launch_[static_cast<unsigned>(r.stream)] = true;
           switch (r.stream) {
           case MxmStream::Compute:
@@ -259,7 +326,8 @@ public:
             break;
           }
           --ctx.remaining;
-          ctx.next += r.interval;
+          if (ctx.remaining)
+            ctx.next = mxm_issue_edge(r, ctx.iteration, rows_);
         }
         live |= ctx.remaining != 0;
       }

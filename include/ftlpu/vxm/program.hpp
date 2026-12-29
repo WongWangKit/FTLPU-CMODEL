@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <map>
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
 
@@ -102,6 +104,17 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
       throw std::invalid_argument("native VXM command starts must increase");
   }
 }
+// Bit 31 of the logical count selects a local template table. A call owns
+// its entire repeat window. An outer iteration re-enters the controller,
+// including the original first/last and reduction boundaries.
+inline constexpr std::uint32_t kVxmDictionary = 1u << 31;
+struct VxmCall {
+  std::uint32_t start, id, count, period;
+};
+struct VxmDictionary {
+  VxmProgram templates;
+  std::vector<VxmCall> calls;
+};
 class VxmProgramQueue {
 public:
   void reset() { *this = {}; }
@@ -115,22 +128,38 @@ public:
     if (active_)
       throw std::logic_error("native VXM program busy");
     validate_vxm_program(p, rows);
+    dictionary_ = {};
     program_ = std::move(p);
     rows_ = rows;
     prepared_ = true;
   }
+  void install_image(const std::vector<std::uint32_t>& words);
   void launch() {
     if (!prepared_ || active_)
       throw std::logic_error("native VXM program not prepared");
     prepared_ = false;
     active_ = true;
-    cycle_ = index_ = 0;
+    cycle_ = index_ = outer_ = 0;
   }
   std::optional<VxmCommand> tick(bool ready) {
     if (!active_)
       return {};
     std::optional<VxmCommand> command;
-    if (cycle_ == program_.runs[index_].start) {
+    if (!dictionary_.calls.empty()) {
+      const auto& call = dictionary_.calls[index_];
+      if (cycle_ == std::uint64_t(call.start) + std::uint64_t(outer_) * call.period) {
+        if (!ready) throw std::logic_error("VXM template call before previous command drained");
+        // The call index is held until the last acceptance. Select one
+        // resident configuration on the same edge as a plain NVX1 command.
+        const auto& t = dictionary_.templates.runs[call.id];
+        command = t.command;
+        if (t.per_token) command->resident.count *= rows_;
+        if (++outer_ == call.count) {
+          outer_ = 0;
+          if (++index_ == dictionary_.calls.size()) active_ = false;
+        }
+      }
+    } else if (cycle_ == program_.runs[index_].start) {
       if (!ready)
         throw std::logic_error(
             "native VXM scheduled command before previous command drained");
@@ -151,6 +180,8 @@ private:
     if constexpr (requires { cmd.columns; }) return cmd.columns.has_value();
     return false;
   }
+  VxmDictionary dictionary_;
+  std::uint32_t outer_{};
   VxmProgram program_;
   std::uint64_t cycle_{};
   std::size_t index_{};
@@ -158,7 +189,7 @@ private:
   bool active_{}, prepared_{};
 };
 inline std::vector<std::uint32_t>
-encode_vxm_program_image(const VxmProgram &p, std::uint32_t rows = 1) {
+encode_plain_vxm_image(const VxmProgram &p, std::uint32_t rows = 1) {
   validate_vxm_program(p, rows);
   std::vector<std::uint32_t> w{0x3158564eu, rows, std::uint32_t(p.runs.size())};
   for (const auto &run : p.runs) {
@@ -195,7 +226,7 @@ encode_vxm_program_image(const VxmProgram &p, std::uint32_t rows = 1) {
   return w;
 }
 inline std::pair<VxmProgram, std::uint32_t>
-decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
+decode_plain_vxm_image(const std::vector<std::uint32_t> &w) {
   std::size_t at = 0;
   auto get = [&](std::uint32_t max = UINT32_MAX) {
     if (at == w.size() || w[at] > max)
@@ -270,5 +301,104 @@ decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
     throw std::invalid_argument("native VXM image trailing words");
   validate_vxm_program(p, rows);
   return {p, rows};
+}
+
+inline std::vector<std::uint32_t>
+encode_vxm_program_image(const VxmProgram& p, std::uint32_t rows = 1) {
+  auto plain = encode_plain_vxm_image(p, rows);
+  if (plain.front() != 0x3158564eu || p.runs.size() < 2) return plain;
+  using Payload = std::array<std::uint32_t, 24>;
+  std::map<Payload, std::uint32_t> ids;
+  std::vector<std::uint32_t> image{plain[0], rows, plain[2] | kVxmDictionary, 0};
+  std::vector<std::uint32_t> seq;
+  for (std::size_t pos = 3; pos < plain.size(); pos += 25) {
+    Payload key{};
+    std::copy_n(plain.begin() + pos + 1, key.size(), key.begin());
+    auto [it, inserted] = ids.emplace(key, static_cast<std::uint32_t>(ids.size()));
+    if (inserted) image.insert(image.end(), key.begin(), key.end());
+    seq.push_back(it->second);
+  }
+  image[3] = static_cast<std::uint32_t>(ids.size());
+  for (std::size_t i = 0; i < seq.size();) {
+    const auto start = p.runs[i].start;
+    std::size_t end = i + 1;
+    std::uint32_t step = 0;
+    if (end < seq.size() && seq[end] == seq[i]) {
+      step = p.runs[end].start - start;
+      while (end < seq.size() && seq[end] == seq[i] &&
+             p.runs[end].start - p.runs[end-1].start == step) ++end;
+    }
+    image.push_back(start);
+    image.push_back(seq[i] | (static_cast<std::uint32_t>(end-i-1) << 12));
+    if (end > i+1) image.push_back(step);
+    i = end;
+  }
+  return image.size() < plain.size() ? image : plain;
+}
+
+inline VxmDictionary decode_vxm_dictionary(const std::vector<std::uint32_t>& w) {
+  if (w.size() < 4 || w[0] != 0x3158564eu || !(w[2] & kVxmDictionary))
+    throw std::invalid_argument("invalid VXM dictionary header");
+  const auto n = w[2] & ~kVxmDictionary;
+  const auto k = w[3];
+  if (!k || k > n || n > kVxmProgramMaxRuns || w.size() < 4 + 24*k ||
+      w.size() > 3 + 25*kVxmProgramMaxRuns)
+    throw std::invalid_argument("invalid VXM dictionary geometry");
+  // Reuse the native payload validator once per distinct template.
+  std::vector<std::uint32_t> table{w[0], w[1], k};
+  std::size_t at = 4;
+  for (unsigned i = 0; i < k; ++i, at += 24) {
+    table.push_back(i);
+    table.insert(table.end(), w.begin()+at, w.begin()+at+24);
+  }
+  VxmDictionary dict;
+  dict.templates = decode_plain_vxm_image(table).first;
+  std::uint64_t last = 0;
+  for (unsigned seen = 0; seen < n;) {
+    if (at + 2 > w.size()) throw std::invalid_argument("truncated VXM call");
+    const auto start = w[at++], tag = w[at++];
+    const auto id = tag & 4095u, count = 1u + (tag >> 12);
+    if (id >= k || count > n-seen || (seen && start <= last) ||
+        (count > 1 && (at == w.size() || !w[at])))
+      throw std::invalid_argument("invalid VXM template call");
+    const auto period = count > 1 ? w[at++] : 0;
+    const auto& t = dict.templates.runs[id];
+    const auto& r = t.command.resident;
+    const auto span = (r.count * (t.per_token ? w[1] : 1u) - 1u) * r.interval;
+    last = start + std::uint64_t(period)*(count-1) + span;
+    if ((count > 1 && period <= span) || last > UINT32_MAX)
+      throw std::invalid_argument("overlapping or overflowing VXM template call");
+    dict.calls.push_back({start,id,count,period});
+    seen += count;
+  }
+  if (at != w.size()) throw std::invalid_argument("trailing VXM template data");
+  return dict;
+}
+
+inline std::pair<VxmProgram, std::uint32_t>
+decode_vxm_program_image(const std::vector<std::uint32_t>& w) {
+  if (w.size() < 3 || !(w[2] & kVxmDictionary)) return decode_plain_vxm_image(w);
+  const auto dict = decode_vxm_dictionary(w);
+  VxmProgram p;
+  for (const auto& call : dict.calls)
+    for (unsigned i = 0; i < call.count; ++i) {
+      auto run = dict.templates.runs[call.id];
+      run.start = call.start + i * call.period;
+      p.runs.push_back(std::move(run));
+    }
+  return {std::move(p),w[1]};
+}
+
+inline void VxmProgramQueue::install_image(const std::vector<std::uint32_t>& words) {
+  if (active_) throw std::logic_error("native VXM program busy");
+  if (words.size() >= 3 && (words[2] & kVxmDictionary)) {
+    dictionary_ = decode_vxm_dictionary(words);
+    program_ = {};
+    rows_ = words[1];
+    prepared_ = true;
+  } else {
+    auto [p,rows] = decode_plain_vxm_image(words);
+    install(std::move(p),rows);
+  }
 }
 } // namespace ftlpu

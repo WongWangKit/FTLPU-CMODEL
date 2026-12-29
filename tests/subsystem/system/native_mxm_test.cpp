@@ -29,6 +29,57 @@ MxmProgram identity_program() {
   };
   return p;
 }
+void test_outer_runs() {
+  MxmProgram p;
+  const auto acc = rtl::BackendInstruction{rtl::BackendOperation::AccStore,9,false}.encode({});
+  p.runs = {
+    {MxmStream::Load,1,1,1,0,0,false,true,3,8,0,true},
+    {MxmStream::Compute,2,1,2,16,0,true,true,3,8,0,true},
+    {MxmStream::Backend,2,3,2,acc,1,false,false,3,8,-3}
+  };
+  auto wire = encode_mxm_program_image({p,3,true});
+  const auto image = decode_mxm_program_image(wire);
+  check(encode_mxm_program_image(image)==wire, "outer image roundtrip");
+  check(wire.at(12)==0x80000011u && wire.at(14)==0x80000003u && wire.at(15)==8 &&
+        wire.back()==0xfffffffdu, "outer wire fields");
+  MxmProgramQueue queue;
+  queue.install(image.program,image.rows,image.weight_buffer);
+  queue.launch();
+  for (unsigned t=0;t<=22;++t) {
+    auto in=queue.tick();
+    const auto col=t%8, row=t/8;
+    const bool issuing=col==1 || col==3 || col==5;
+    check(bool(in.load_enqueue)==(col==0) && bool(in.compute_enqueue)==issuing &&
+          bool(in.backend_enqueue)==issuing,"outer cadence");
+    if (in.load_enqueue) check(in.load_enqueue->weight_buffer==(row%2==0),"outer Load bank");
+    if (issuing) {
+      check(in.compute_enqueue->weight_buffer==(row%2==0) &&
+            in.compute_enqueue->activation_stream==8,"outer Compute bank");
+      check(in.backend_enqueue->address==9-3*row+col/2,"outer acc induction");
+    }
+    check(in.load_launch==(col==1) && in.compute_launch==(col==2 || col==4 || col==6) &&
+          in.backend_launch==in.compute_launch,"outer launch phase");
+  }
+  check(queue.done() && queue.decoded_macros()==3,"outer descriptor decoded more than once");
+  auto bad = wire;
+  bad.pop_back();
+  rejects([&]{decode_mxm_program_image(bad);},"truncated outer step");
+  bad=wire; bad[14]=1;
+  rejects([&]{decode_mxm_program_image(bad);},"empty extension");
+  auto invalid = [&](auto change) {
+    auto q=p;
+    change(q.runs);
+    rejects([&]{encode_mxm_program_image({q,3,true});},"invalid outer program");
+  };
+  invalid([](auto& r){r[0].outer_count=0;});
+  invalid([](auto& r){r[1].outer_interval=4;});
+  invalid([](auto& r){r[2].outer_buffer_toggle=true;});
+  invalid([](auto& r){r[0].outer_address_step=1;});
+  invalid([](auto& r){r[2].outer_address_step=-5;}); // first and last valid, third tile starts at -1
+  invalid([](auto& r){r[1].outer_count=400000;});
+  invalid([](auto& r){r[2].outer_interval=UINT32_MAX;});
+  invalid([](auto& r){r.push_back({MxmStream::Load,5,1,1,0});});
+}
 void matrix(unsigned tokens, bool buffer, bool activation_delay3=true, bool direct=false) {
   auto sys = std::make_unique<TspSliceSystem>();
   auto &icu = sys->icu();
@@ -253,6 +304,7 @@ int main() try {
   matrix(1,false,true,true); matrix(3,true,true,true); matrix(32,false,true,true);
   rejects([]{matrix(1,false,false);},"one-hop activation was accepted by native MXM");
   expert_tasks();
+  test_outer_runs();
   auto p=identity_program();
   auto explicit_zero = p;
   explicit_zero.runs.front().word = rtl::ParamLoadInstruction{

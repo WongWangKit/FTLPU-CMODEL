@@ -420,8 +420,8 @@ public:
         if(image.storage==ProgramStorage::NativeVxm) {
             std::vector<std::uint32_t> words;
             for(std::size_t p=0;p<bytes.size();p+=4)words.push_back(u32(p));
-            auto [program,rows]=decode_vxm_program_image(words);
-            install_vxm_program(std::move(program),rows);launch_vxm_program();return;
+            native_vxm_queue_.install_image(words);
+            launch_vxm_program();return;
         }
         if(image.storage==ProgramStorage::NativeMxm) {
             std::vector<std::uint32_t> words;

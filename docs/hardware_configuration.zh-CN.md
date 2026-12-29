@@ -128,7 +128,7 @@ ICU 参数也由同一 JSON 生成，CModel 的实际队列模板与 SOFTWARE �
 
 修改物理配置后，两工程须使用同一文件重新配置和构建（CMake 参数 `-DFTLPU_HARDWARE_CONFIG=<JSON绝对路径>`），再以该文件作为 SOFTWARE 的 `--target-config` 重新编译程序。配置文件变化会触发 CMake 重新生成头文件；不必再修改 `hardware_params.hpp` 或队列模板。
 
-MXM 的 `mxm_instruction_bits` 指 NMX2 镜像的 32 位存储字。每个描述符占 2 到 5 个字。五条硬件指令流各有独立的指令位宽和 context 容量，详见 [指令前端说明](fu_instruction_frontends.zh-CN.md)。MEM 的 packed-v1 Context 固定为 256 位。
+MXM 的 `mxm_instruction_bits` 指 NMX2 镜像的 32 位存储字。一维描述符占 2 到 5 个字，二维描述符占 4 到 8 个字。五条硬件指令流各有独立的指令位宽和 context 容量，详见 [指令前端说明](fu_instruction_frontends.zh-CN.md)。MEM 的 packed-v1 Context 固定为 256 位。
 
 修改硬件配置后应同步重建模型和编译器，重新生成程序镜像。整机使用 `NMX2`，含 MXM 的专家模板使用内嵌 `NMX2` 的 `RCU6`。
 
@@ -167,7 +167,7 @@ MEM 边界数量为 `slices_per_hemisphere / slices_per_group + 1`。
 SXM 的 `LocalTranspose`、`FifoTranspose` 和 `VectorRotate` 各占一个 96-bit native i-MEM 字。
 旋转距离取值为 0 到 SL 数减一。
 MXM 以 `NMX2` 的 32 位字存储镜像。`MxmProgram` 的每条描述符有两个必需字，
-按需增加 count、interval 和地址步长，每条共 2 到 5 个字。
+按需增加 count、interval 和地址步长。启用二维扩展时再增加外层次数及标志、外层周期和可选的外层地址步长。
 Backend 用 `ceil(log2(accumulator_depth))` 位表示地址，默认深度 1024 时地址为 10 位。
 程序加载须使用 `ProgramStorage::NativeMxm`、`IcuMacroQueueKind::Mxm` 和 `IcuQueueMode::Macro`。
 详见 [指令前端](fu_instruction_frontends.zh-CN.md)。

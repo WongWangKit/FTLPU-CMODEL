@@ -193,6 +193,20 @@ inline void require_zero_float(float value, const char* field)
 // T/P queue identity supplies the operation. The same compact operand bits
 // are used in native Macro v1 templates and the standalone FU representation.
 inline constexpr unsigned kSxmStreamOperandBits = 13 + hw::kSxmGroupStrideBits;
+// Extended MEM opcode 2 is reserved in the native ISA. Inside a Macro
+// template it introduces a 16-bit compact header (including the prefix).
+inline constexpr unsigned kMemCompactEscape = 2;
+inline MemInstruction decode_mem_compact_header(std::uint32_t header) {
+    const auto opcode = (header >> 6) & 3u;
+    const auto native = (opcode < 2 ? opcode : opcode + 3) |
+        (((header >> 8) & 63u) << 3) | ((header >> 14) << 30);
+    if ((header & 15u) != (1u | kMemCompactEscape << 1) ||
+        (opcode < 2 && !(header & 0x4000u)) ||
+        (opcode != 1 && (header & 0x8000u)))
+        throw std::invalid_argument("invalid compact MEM template flags");
+    return decode_mem_instruction(native);
+}
+
 inline std::uint32_t encode_sxm_stream_operand(const SxmInstruction& instruction)
 {
     instruction.validate_stream_operation();
