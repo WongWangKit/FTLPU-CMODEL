@@ -59,7 +59,7 @@ public:
     if (active_ || topk_.active() || !weights_.idle())
       return false;
     for (unsigned t = 0; t < kTileCount; ++t)
-      if (!tile_idle(t) || !buffers_[t].empty())
+      if ((!settled_ && !tile_idle(t)) || !buffers_[t].empty())
         return false;
     return true;
   }
@@ -276,8 +276,13 @@ public:
     if (!weights_.idle())
       weights_.tick(tiles_[0].lane_luts(0));
     for (unsigned t = 0; t < kTileCount; ++t) {
-      auto in = std::move(input_[t]);
-      input_[t] = {};
+      // A tile owns these sampled pins. Use them in place through
+      // publication and drop every byte on all exits, including a fault.
+      auto& in = input_[t];
+      struct ClearPins {
+        rtl::VxmTile::Input& pins;
+        ~ClearPins() { pins = {}; }
+      } clear{in};
       const auto &pre = tile_output(t);
       const bool load_ready = tile_idle(t);
       if (buffers_[t].ready()) {
@@ -322,7 +327,10 @@ public:
     if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
         std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
       active_ = false;
-    settled_ = clearing_edge;
+    // Tile state can change only in tick or on another command (which
+    // clears this proof). A caller may still hold an input buffer or a
+    // TopK handle, so idle() must keep checking those independently.
+    settled_ = clearing_edge && idle();
     ++cycle_;
   }
 

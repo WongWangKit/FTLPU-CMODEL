@@ -109,11 +109,22 @@ class VxmColumnEngine {
   using Register = std::optional<Token>;
   struct Path {
     std::vector<Register> hops;
+    std::size_t head{};
+    void reset(unsigned length) {
+      hops.assign(length, std::nullopt);
+      head = 0;
+    }
+    // Logical hop zero is the most recent edge, including a bubble.
+    // The exact validated depth and the final drain check are unchanged.
+    const Register &at(unsigned index) const {
+      if (index >= hops.size()) return hops.at(index);
+      const auto k = head + index;
+      return hops[k < hops.size() ? k : k - hops.size()];
+    }
     void advance(const Register &result) {
       if (hops.empty()) return;
-      for (auto i = hops.size() - 1; i > 0; --i)
-        hops[i] = hops[i - 1];
-      hops[0] = result;
+      head = head ? head - 1 : hops.size() - 1;
+      hops[head] = result;
     }
   };
   std::array<Path, 16> links_{};
@@ -127,17 +138,21 @@ class VxmColumnEngine {
   bool configured_{};
 
   bool due(unsigned edge, unsigned start) const {
-    return edge >= start && (edge - start) % interval_ == 0 &&
-           (edge - start) / interval_ < count_;
+    if (edge < start) return false;
+    const auto delta = edge - start;
+    return interval_ == 1 ? delta < count_
+                          : delta % interval_ == 0 && delta / interval_ < count_;
   }
   void configure(const VxmColumnProgram &p, const VxmController::Command &cmd) {
     if (configured_)
       throw std::logic_error("VXM column reload before drain");
     validate_vxm_columns(p, cmd.count, cmd.interval);
-    if (alu_.empty())
+    if (alu_.empty()) {
+      alu_.reserve(16 * lanes);
       for (unsigned s = 0; s < 16; ++s)
         for (unsigned l = 0; l < lanes; ++l)
           alu_.emplace_back(s);
+    }
     count_ = cmd.count;
     interval_ = cmd.interval;
     expected_ = launches_ = 0;
@@ -160,7 +175,7 @@ class VxmColumnEngine {
       }
     }
     for (unsigned k = 0; k < links_.size(); ++k)
-      links_[k].hops.assign(lengths[k], std::nullopt);
+      links_[k].reset(lengths[k]);
     configured_ = true;
   }
 
@@ -182,7 +197,7 @@ class VxmColumnEngine {
       v = read_register(inputs_[arg.index], row);
       break;
     case VxmColumnSource::Column:
-      v = read_register(links_[arg.index].hops.at(
+      v = read_register(links_[arg.index].at(
               vxm_column_distance(arg.index, consumer) - 1), row);
       break;
     }
