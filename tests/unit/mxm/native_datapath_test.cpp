@@ -136,6 +136,100 @@ static void bank_conflict() {
   check(acc.memory(0) == ones && acc.memory(2) == ones, "conflicting write was committed");
 }
 
+static void repeated_dequant() {
+  Config cfg;
+  WeightDequantizer dq(cfg);
+  using W = WeightDequantizer;
+  W::Streams sr;
+  const auto& ids = cfg.weight_parameter_streams;
+  std::array<std::uint16_t,2> scale{};
+  for (unsigned f=0; f<2; ++f) {
+    scale[f] = 0x3f80u + f*128u;
+    sr[ids[0]].assign(cfg.terms, std::uint8_t(scale[f]));
+    sr[ids[1]].assign(cfg.terms, scale[f]>>8);
+    W::Input setup;
+    setup.load = ParamLoadInstruction{WeightScaleMode::Bf16, WeightZeroMode::Implicit, bool(f)};
+    check(dq.tick(setup, sr).parameter_accepted, "parameter initialization");
+  }
+  // Snapshot the scale at issue, including parameter reloads during flight.
+  constexpr auto delay = Config::dequant_stages - 2;
+  constexpr auto count = 777u;
+  std::array<std::optional<Weight>,count+delay> expected{};
+  for (unsigned i=0; i<count+delay; ++i) {
+    W::Input in;
+    const unsigned buffer = i%2;
+    if (i < count && i%41 != 0) {
+      in.weight_buffer = bool((i/13)%2);
+      in.dequant = DequantInstruction{WeightFormat::Int8,bool(buffer)};
+      auto& batch = expected[i+delay].emplace();
+      batch.buffer = in.weight_buffer;
+      sr[cfg.weight_q_stream].resize(cfg.terms);
+      for (unsigned j=0; j<cfg.terms; ++j) {
+        const auto code = std::uint8_t(i*13u+j*7u);
+        sr[cfg.weight_q_stream][j]=code;
+        batch.values.push_back(fp::dequant(code,0,scale[buffer]));
+      }
+      if (i%29 == 0) {
+        const auto other=1-buffer;
+        scale[other]=std::uint16_t((i*973u)^(i<<8));
+        sr[ids[0]].assign(cfg.terms, std::uint8_t(scale[other]));
+        sr[ids[1]].assign(cfg.terms, scale[other]>>8);
+        in.load = ParamLoadInstruction{WeightScaleMode::Bf16, WeightZeroMode::Implicit, bool(other)};
+      }
+    }
+    const auto& out=dq.tick(in,sr);
+    check(!out.fault && bool(out.weight)==bool(expected[i]), "weight retirement timing");
+    if (out.weight) check(out.weight->buffer==expected[i]->buffer &&
+                          out.weight->values==expected[i]->values, "cached weight mismatch");
+  }
+  // A failed parameter load must not invalidate or partially change the
+  // previous mapping. Also cover the mixed-scale path after a cached batch.
+  dq.flush();
+  sr[ids[0]].assign(cfg.terms,0);
+  sr[ids[1]].assign(cfg.terms,0x3f);
+  sr[ids[0]].back() = 0x80;
+  W::Input set;
+  set.load = ParamLoadInstruction{WeightScaleMode::Bf16, WeightZeroMode::Implicit, false};
+  check(dq.tick(set,sr).parameter_accepted, "nonuniform parameter load");
+  sr[ids[0]].assign(cfg.terms,0x81);
+  sr[ids[1]].back().reset();
+  check(!dq.tick(set,sr).parameter_accepted && dq.output().fault, "partial parameter load");
+  dq.flush();
+  sr[cfg.weight_q_stream].assign(cfg.terms,0xf9);
+  for (unsigned t=0;t<=delay;++t) {
+    W::Input in;
+    if (t==0) in.dequant = DequantInstruction{WeightFormat::Int8,false};
+    const auto& out=dq.tick(in,sr);
+    check(!out.fault && bool(out.weight)==(t==delay), "nonuniform retirement");
+    if (out.weight)
+      for (unsigned i=0;i<cfg.terms;++i)
+        check(out.weight->values[i] == fp::dequant(0xf9,0,i+1==cfg.terms?0x3f80:0x3f00),
+              "partial load corrupted nonuniform scales");
+  }
+  // A direct word arriving on the same edge as a quantized one is lost
+  // together with its peer. Check that the next flush restores both slots.
+  dq.flush();
+  sr[Config::raw_weight_lo].assign(cfg.terms,0);
+  sr[Config::raw_weight_hi].assign(cfg.terms,0x40);
+  for (unsigned t=0;t<=delay;++t) {
+    W::Input in;
+    if (t==0) in.dequant = DequantInstruction{WeightFormat::Int8,false};
+    if (t==Config::dequant_stages-Config::bf16_direct_stages)
+      in.dequant = DequantInstruction{WeightFormat::Bf16Direct,false};
+    const auto& out=dq.tick(in,sr);
+    check(out.fault==(t==delay) && !out.weight, "direct and dequant collision");
+  }
+  dq.flush();
+  check(dq.idle() && dq.parameter_ready(true) && !dq.output().fault, "dequant flush");
+  for (unsigned t=0; t<53; ++t) {
+    W::Input in;
+    in.dequant = DequantInstruction{WeightFormat::Bf16Direct,false};
+    const auto& out = dq.tick(in,sr);
+    check(!out.fault && bool(out.weight)==(t>=Config::bf16_direct_stages-2), "direct wrap");
+    if (out.weight) for (auto v : out.weight->values) check(v==0x4000, "direct slot recycling");
+  }
+}
+
 static void accumulator_reuse() {
   using Op = BackendOperation;
   constexpr auto latency = Config::backend_latency;
@@ -183,6 +277,7 @@ static void accumulator_reuse() {
 
 int main() try {
   accumulator_reuse();
+  repeated_dequant();
   ingress(WeightFormat::Int8, 1, 5);
   ingress(WeightFormat::Fp4E2M1, 0x22, 5);
   ingress(WeightFormat::Fp8E4M3Fn, 0x38, 5);

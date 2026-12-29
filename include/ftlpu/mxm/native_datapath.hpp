@@ -181,12 +181,15 @@ public:
   explicit WeightDequantizer(Config c = {})
       : c_(c), pipe_(Config::dequant_stages - 1) {
     c_.validate();
+    for (auto& w : data_) w.values.resize(c_.terms);
   }
   void reset() {
     parameters_ = {};
     flush();
   }
   void flush() {
+    recycle_output();
+    cursor_ = 0;
     pipe_.reset();
     direct_pipe_.reset();
     out_ = {};
@@ -214,7 +217,8 @@ public:
         collision |= sr == Config::raw_weight_lo || sr == Config::raw_weight_hi;
       }
     }
-    std::optional<Weight> w, raw;
+    std::optional<std::size_t> w, raw;
+    auto& x = data_[cursor_];
     if (direct) {
       const auto &lo = streams[Config::raw_weight_lo];
       const auto &hi = streams[Config::raw_weight_hi];
@@ -222,14 +226,14 @@ public:
                    available(lo, c_.terms) && available(hi, c_.terms);
       if (o.accepted) {
         o.consume[Config::raw_weight_lo] = o.consume[Config::raw_weight_hi] = lane_mask(c_.terms);
-        raw.emplace();
-        raw->buffer = in.weight_buffer;
+        raw = cursor_;
+        x.buffer = in.weight_buffer;
         for (unsigned l = 0; l < c_.terms; ++l)
-          raw->values.push_back(std::uint16_t((*hi[l] << 8) | *lo[l]));
+          x.values[l] = std::uint16_t((*hi[l] << 8) | *lo[l]);
       }
     } else if (in.dequant) {
       const auto format = in.dequant->format;
-      const auto &p = parameters_[in.dequant->parameter_buffer];
+      auto &p = parameters_[in.dequant->parameter_buffer];
       const bool packed = format == WeightFormat::Fp4E2M1;
       const auto required = packed ? (c_.terms + 1) / 2 : c_.terms;
       const auto &q = streams[c_.weight_q_stream];
@@ -237,31 +241,37 @@ public:
                    available(q, required);
       if (o.accepted) {
         o.consume[c_.weight_q_stream] = lane_mask(required);
-        Weight x;
+        w = cursor_;
         x.buffer = in.weight_buffer;
-        x.values.reserve(c_.terms);
-        for (std::size_t lane = 0; lane < c_.terms; ++lane) {
-          const auto raw = packed ? (*q[lane / 2] >> ((lane % 2) * 4)) & 15
-                                  : *q[lane];
-          const auto &entry = p->lanes[lane];
-          x.values.push_back(fp::dequant(format, raw, entry.zero, p->scale_mode,
-                                         entry.scale, entry.block_scale));
+        if (format == WeightFormat::Int8 && p->uniform) {
+          for (std::size_t lane = 0; lane < c_.terms; ++lane)
+            x.values[lane] = p->decode_int8(*q[lane]);
+        } else {
+          for (std::size_t lane = 0; lane < c_.terms; ++lane) {
+            const auto bits = packed ? (*q[lane / 2] >> ((lane % 2) * 4)) & 15
+                                     : *q[lane];
+            const auto &entry = p->lanes[lane];
+            x.values[lane] = fp::dequant(format, bits, entry.zero, p->scale_mode,
+                                         entry.scale, entry.block_scale);
+          }
         }
-        w = std::move(x);
       }
     }
     if (in.load && !collision)
       o.parameter_accepted = load(*in.load, streams, o.consume);
     o.fault |= (in.dequant && !o.accepted) || (in.load && !o.parameter_accepted);
-    o.weight = pipe_.tick(std::move(w));
-    if (const auto &direct_out = direct_pipe_.tick(std::move(raw))) {
-      if (o.weight) {
-        o.weight.reset();
-        o.fault = true;
-      } else {
-        o.weight = direct_out;
-      }
+    // The previous edge's output has now been sampled. Delay only slot
+    // indices. Quantized and direct beats still compete at the same edge.
+    recycle_output();
+    const auto a = pipe_.tick(w);
+    const auto b = direct_pipe_.tick(raw);
+    if (a && b) {
+      o.fault = true;
+    } else if (a || b) {
+      output_slot_ = a ? *a : *b;
+      o.weight = std::move(data_[output_slot_]);
     }
+    if (++cursor_ == data_.size()) cursor_ = 0;
     out_ = std::move(o);
     return out_;
   }
@@ -270,11 +280,29 @@ private:
   struct LaneParameters {
     std::uint32_t scale = 0;
     std::uint8_t block_scale = 0, zero = 0;
+    bool operator==(const LaneParameters&) const = default;
   };
   struct Parameters {
     WeightScaleMode scale_mode;
     bool has_zero;
-    std::vector<LaneParameters> lanes;
+    std::array<LaneParameters,32> lanes{};
+    bool uniform = true;
+    // Pure memoization within one load of this parameter buffer. A failed
+    // load leaves the previous snapshot intact. Mixed lanes and other formats
+    // always evaluate the original per-lane operation.
+    std::array<std::uint64_t,4> valid{};
+    std::array<std::uint16_t,256> decoded{};
+    std::uint16_t decode_int8(std::uint8_t raw) {
+      auto& mask = valid[raw >> 6];
+      const auto bit = std::uint64_t{1} << (raw & 63);
+      if (!(mask & bit)) {
+        const auto& p = lanes[0];
+        decoded[raw] = fp::dequant(WeightFormat::Int8, raw, p.zero, scale_mode,
+                                   p.scale, p.block_scale);
+        mask |= bit;
+      }
+      return decoded[raw];
+    }
   };
   static bool available(const Bytes &bytes, std::size_t count) {
     return bytes.size() >= count &&
@@ -322,8 +350,9 @@ private:
     for (unsigned byte = 0; byte < count; ++byte)
       if (!available(streams[bindings[byte]], c_.terms))
         return false;
-    Parameters p{command.scale_mode, explicit_zero,
-                 std::vector<LaneParameters>(c_.terms)};
+    auto& p = parameters_[command.parameter_buffer].emplace(Parameters{});
+    p.scale_mode = command.scale_mode;
+    p.has_zero = explicit_zero;
     for (std::size_t lane = 0; lane < c_.terms; ++lane) {
       auto &entry = p.lanes[lane];
       for (unsigned byte = 0; byte < scale_bytes; ++byte)
@@ -334,17 +363,25 @@ private:
         entry.zero = *streams[bindings[scale_bytes]][lane];
       if (block)
         entry.block_scale = *streams[bindings[scale_bytes]][lane];
+      p.uniform &= entry == p.lanes[0];
     }
     for (unsigned byte = 0; byte < count; ++byte)
       consume[bindings[byte]] = lane_mask(c_.terms);
-    parameters_[command.parameter_buffer] = std::move(p);
     return true;
   }
 
   Config c_;
   std::array<std::optional<Parameters>, Config::parameter_buffers> parameters_{};
-  Pipeline<Weight> pipe_;
-  Pipeline<Weight> direct_pipe_{Config::bf16_direct_stages - 1};
+  // The extra slot separates this cycle's input from the last observable
+  // output even when the shorter of the two pipelines has depth one.
+  static constexpr auto slots = std::max(Config::dequant_stages, Config::bf16_direct_stages);
+  std::array<Weight,slots> data_{};
+  std::size_t cursor_{}, output_slot_{};
+  void recycle_output() {
+    if (out_.weight) data_[output_slot_] = std::move(*out_.weight);
+  }
+  Pipeline<std::size_t> pipe_;
+  Pipeline<std::size_t> direct_pipe_{Config::bf16_direct_stages - 1};
   Output out_;
 };
 
