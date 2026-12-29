@@ -1,4 +1,5 @@
 #include "ftlpu/mem/mem_array.hpp"
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -68,8 +69,66 @@ void check(std::size_t tiles)
     }
     if (tiles>1 && !rejected) throw std::logic_error("negative case not reached");
 }
+void queues()
+{
+    auto mem = std::make_unique<MemArrayModel>();
+    StreamRegisterFabric fabric(hw::kMemBoundaryStreamRegisterColumns);
+    const auto edge = [&] {
+        fabric.begin_cycle();
+        mem->evaluate(fabric);
+        fabric.commit_cycle();
+    };
+
+    constexpr std::size_t s = hw::kMemSliceColumns - 1, b = hw::kMemBanksPerSlice - 1;
+    constexpr std::size_t count = 540, depth = 87;
+    auto submit = [&](std::size_t i) {
+        mem->enqueue_instruction(s,b,MemInstruction::Read(i % 32,StreamId::East(0)));
+        mem->enqueue_instruction(0,0,MemInstruction::Read((i+9) % 32,StreamId::West(1)));
+    };
+    for (std::size_t i=0; i<depth; ++i) submit(i);
+    std::size_t n = 0;
+    for (std::size_t t=0; t<count+hw::kTileRows; ++t) {
+        if (t+depth<count) submit(t+depth);
+        edge();
+        bool last = false;
+        for (auto& x : mem->executed_transfers()) {
+            if (last && x.mem_slice==0) throw std::logic_error("MEM queue reordering");
+            last = x.mem_slice==s;
+            if (x.mem_slice!=(last?s:0) || x.bank!=(last?b:0) || t<x.tile ||
+                t-x.tile>=count || x.address!=(t-x.tile+(last?0:9))%32)
+                throw std::logic_error("live MEM channel lost FIFO order");
+            ++n;
+        }
+    }
+    if (n!=2*count*hw::kTileRows || !mem->idle()) throw std::logic_error("MEM drain");
+    if (!mem->acquire_routing_bank(s,b,12)) throw std::logic_error("cannot acquire idle MEM bank");
+    auto gather = MemInstruction::Gather(2,3);
+    gather.routing_owner = 12;
+    mem->enqueue_instruction(s,b,gather);
+    for (int i=0; i<11; ++i) {
+        edge();
+        if (mem->idle() || !mem->executed_transfers().empty())
+            throw std::logic_error("Gather did not wait for address");
+    }
+    if (!mem->push_gather_address(s,b,7,12,88)) throw std::logic_error("Gather address");
+    for (std::size_t i=0; i<hw::kTileRows; ++i) {
+        edge();
+        const auto& tr=mem->executed_transfers();
+        if (tr.size()!=1 || tr[0].tile!=i || tr[0].address!=7 || tr[0].vector_tag!=88)
+            throw std::logic_error("Gather did not wake");
+    }
+    mem->release_routing_bank(s,b,12);
+    submit(7);
+    edge();
+    submit(8);
+    mem->reset_execution_state();
+    edge();
+    if (!mem->idle() || !mem->executed_transfers().empty())
+        throw std::logic_error("stale MEM state after reset");
+}
 }
 int main()
 {
+    queues();
     for (const auto tiles : {1,2,4,7,20,64}) check(tiles);
 }

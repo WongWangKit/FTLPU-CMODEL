@@ -358,6 +358,7 @@ public:
     {
         cycle_ = 0;
         compute_cycle_ = 0;
+        live_banks_.fill(0);
         for (auto& slice : instruction_queues_) {
             for (auto& bank : slice)
                 for (auto& queue : bank) queue.clear();
@@ -504,6 +505,8 @@ public:
             throw StaticScheduleError("MEM issue conflicts with routing bank ownership; wait at a drained boundary");
         instruction_queues_[mem_slice][bank][port].push_back(
             std::move(instruction));
+        const auto id = mem_slice * hw::kMemBanksPerSlice + bank;
+        live_banks_[id / 64] |= std::uint64_t{1} << (id % 64);
     }
 
     void set_sram_byte(
@@ -751,8 +754,7 @@ public:
                 control_pending_.reset();
             }
         }
-        for (auto& slice : banks_)
-            for (auto& bank : slice) bank.advance();
+        for_live_banks([&](std::size_t s, std::size_t b) { advance_bank(s, b); });
         ++cycle_;
         ++compute_cycle_;
     }
@@ -775,6 +777,8 @@ public:
                 const auto& bank = banks_[s][b];
                 if (routing_owners_[s][b] || bank.has_addresses())
                     throw StaticScheduleError("routing MEM ownership during compute HOLD");
+                const auto id = s * hw::kMemBanksPerSlice + b;
+                if (!(live_banks_[id / 64] & (std::uint64_t{1} << (id % 64)))) continue;
                 bool compute = false, transport = false;
                 const auto classify = [&](const MemInstruction& op) {
                     if (!op.transport_generation) compute = true;
@@ -813,7 +817,7 @@ public:
                     stores.pop_front();
                 }
                 execute_bank(fabric, s, b);
-                bank.advance();
+                advance_bank(s, b);
             }
         }
         ++cycle_;
@@ -900,24 +904,47 @@ private:
         }
     }
 
-    void dispatch_from_queues()
+    // Keep the original slice -> bank -> port traversal, including the
+    // separate issue, execution and commit passes. A failed Gather stays
+    // live even if it has no address and no instructions in the relay.
+    template<class F>
+    void for_live_banks(F fn)
     {
-        for (std::size_t s = 0; s < banks_.size(); ++s) {
-            for (std::size_t b = 0; b < banks_[s].size(); ++b) {
-                for (std::size_t p = 0; p < 2; ++p) {
-                    auto& queue = instruction_queues_[s][b][p];
-                    if (!queue.empty() && banks_[s][b].issue(p, queue.front()))
-                        queue.pop_front();
-                }
+        for (std::size_t w=0; w<live_banks_.size(); ++w) {
+            auto mask = live_banks_[w];
+            while (mask) {
+                const auto i = 64*w + std::countr_zero(mask);
+                fn(i / hw::kMemBanksPerSlice, i % hw::kMemBanksPerSlice);
+                mask &= mask - 1;
             }
         }
     }
 
+    void advance_bank(std::size_t s, std::size_t b)
+    {
+        auto& bank = banks_[s][b];
+        bank.advance();
+        const auto& q = instruction_queues_[s][b];
+        if (!bank.busy() && q[0].empty() && q[1].empty()) {
+            const auto id = s * hw::kMemBanksPerSlice + b;
+            live_banks_[id / 64] &= ~(std::uint64_t{1} << (id % 64));
+        }
+    }
+
+    void dispatch_from_queues()
+    {
+        for_live_banks([&](std::size_t s, std::size_t b) {
+            for (std::size_t p = 0; p < 2; ++p) {
+                auto& queue = instruction_queues_[s][b][p];
+                if (!queue.empty() && banks_[s][b].issue(p, queue.front()))
+                    queue.pop_front();
+            }
+        });
+    }
+
     void execute_current_instructions(StreamRegisterFabric& fabric)
     {
-        for (std::size_t s = 0; s < banks_.size(); ++s)
-            for (std::size_t b = 0; b < banks_[s].size(); ++b)
-                execute_bank(fabric, s, b);
+        for_live_banks([&](std::size_t s, std::size_t b) { execute_bank(fabric, s, b); });
     }
 
     void execute_bank(StreamRegisterFabric& fabric, std::size_t s, std::size_t b)
@@ -1241,8 +1268,36 @@ private:
     MissingStreamPolicy missing_stream_policy_{MissingStreamPolicy::Error};
     ReadTiming read_timing_{ReadTiming::Main};
     std::vector<std::array<Bank, hw::kMemBanksPerSlice>> banks_{hw::kMemSliceColumns};
+    // Reuse the common one-instruction queue across edges. Larger queued
+    // programs remain unbounded. Compact only after a substantial prefix
+    // has retired, so a long stream never retains its entire history.
+    class PortQueue {
+        std::vector<MemInstruction> pending_;
+        std::size_t head_{};
+
+    public:
+        bool empty() const { return pending_.empty(); }
+        std::size_t size() const { return pending_.size() - head_; }
+        const MemInstruction& front() const { return pending_[head_]; }
+        using const_iterator = std::vector<MemInstruction>::const_iterator;
+        const_iterator begin() const { return pending_.begin() + head_; }
+        const_iterator end() const { return pending_.end(); }
+        void clear() { pending_.clear(); head_ = 0; }
+        void pop_front() {
+            if (++head_ == pending_.size()) clear();
+        }
+        void push_back(MemInstruction op) {
+            if (head_ >= 64 && head_ >= size()) {
+                pending_.erase(pending_.begin(), pending_.begin() + head_);
+                head_ = 0;
+            }
+            pending_.push_back(std::move(op));
+        }
+    };
+    static constexpr auto bank_count = hw::kMemBanksPerSlice * hw::kMemSliceColumns;
+    std::array<std::uint64_t, (bank_count + 63) / 64> live_banks_{};
     std::array<
-        std::array<std::array<std::deque<MemInstruction>, 2>,
+        std::array<std::array<PortQueue, 2>,
             hw::kMemBanksPerSlice>,
         hw::kMemSliceColumns> instruction_queues_{};
     std::vector<MemTransfer> executed_mem_{};
