@@ -126,6 +126,8 @@ def timings(path):
     require(seconds > 0 and int(field(r"Exit status: (\d+)")) == 0, path)
     return dict(seconds=round(seconds,3),user=user,system=sys,
                 cpu_pct=round((user+sys)/seconds*100,2),
+                voluntary=int(field(r"Voluntary context switches: (\d+)")),
+                involuntary=int(field(r"Involuntary context switches: (\d+)")),
                 rss_kib=int(field(r"Maximum resident set size \(kbytes\): (\d+)")))
 
 
