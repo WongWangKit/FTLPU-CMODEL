@@ -21,6 +21,7 @@ footer{padding:0 6px 18px}#detail{overflow-wrap:anywhere}a{color:#046d65}.green{
 <div class="cards" id="cards"></div>
 <section><h2>各阶段实测</h2><div class="scroll" id="measure"></div>
 <p class="muted" id="note"></p></section>
+<section id="repeats" hidden><h2>同核交替复测</h2><div class="scroll" id="repeated"></div><p class="muted">在相同主机、核心集合、程序和追踪模式下按 A → B → B → A 运行。分别计算两次墙钟耗时的算术平均值，减少运行顺序的影响。共享服务器仍有调度噪声。</p></section>
 <section><h2>设备时序和有效计算</h2><div id="windows"></div></section>
 <section><h2>分段耗时</h2><div id="packages" class="scroll"></div></section>
 <section><details><summary>输入、执行程序与差分证据</summary><div id="detail"></div></details></section>
@@ -32,8 +33,8 @@ const D=JSON.parse(document.querySelector('#data').textContent), rows=D.runs.fil
 el=id=>document.getElementById(id), num=(v,n=0)=>v.toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}),
 esc=s=>String(s).replace(/[&<>"']/g,x=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[x])),
 pct=x=>num(x*100,3)+'%', label={block2:'两层连续执行',block1:'第 0 层',attention:'Attention',ffn:'FFN',msa:'注意力前调制'},
-stages={base:'原始基线',idleb:'空闲门控',fabricb:'稀疏 SR / MEM',arrayb:'阵列寄存器',simd:'并行整数点积',packet:'紧凑流水寄存器',page:'权重页打包',ports:'SR 整段读写',jobs:'MXM 并行',events:'空闲边沿门控',native:'原生指令预解码',route:'C2C 波形环形缓冲',ram:'DDR 数据槽复用',links:'MXM 回传与 SXM 边沿'};
-let mode='full', which=Object.keys(label).find(k=>rows.some(x=>x.case===k&&x.speedup>1&&x.mode===mode))||rows[0].case;
+stages={base:'原始基线',idleb:'空闲门控',fabricb:'稀疏 SR / MEM',arrayb:'阵列寄存器',simd:'并行整数点积',packet:'紧凑流水寄存器',page:'权重页打包',ports:'SR 整段读写',jobs:'MXM 并行',events:'空闲边沿门控',native:'原生指令预解码',route:'C2C 波形环形缓冲',ram:'DDR 数据槽复用',links:'MXM 回传与 SXM 边沿',labels:'追踪标签缓存',relay:'延迟链环形寄存器',issue:'ICU 上下文复用',word:'VNNI 整数点积',wave:'激活寄存器环',bank:'累加器预分配',scale:'反量化流水复用',wake2:'MEM 活跃队列',portmask:'MEM 端口掩码',switches:'SXM 交换槽复用',mesh:'MXM 流水寄存器分区',trace2:'原生追踪标签',carry:'返回与命令环形流水'};
+let mode='full', which=rows.some(r=>r.case==='block2')?'block2':rows[0].case;
 const table=(h,r)=>'<table><thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+r.join('')+'</tbody></table>';
 const tr=(cells,cls='')=>'<tr class="'+cls+'">'+cells.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
 function buttons(id,values,active,handler){const container=el(id);container.textContent='';for(const [k,s] of Object.entries(values)){const b=document.createElement('button');b.textContent=s;b.setAttribute('aria-pressed',String(k===active));b.addEventListener('click',()=>{handler(k);render()});container.appendChild(b)}}
@@ -42,19 +43,40 @@ buttons('cases',Object.fromEntries(Object.entries(label).filter(([k])=>rows.some
 buttons('modes',{full:'完整追踪',off:'关闭追踪'},mode,k=>mode=k);
 let selected=rows.filter(r=>r.case===which&&r.mode===mode).sort((a,b)=>b.seconds-a.seconds);
 el('stamp').textContent='已完成 '+rows.length+' 次实测';
+el('repeats').hidden=true;
 if(!selected.length){el('context').textContent='当前组合尚无完整实测。';for(let id of ['cards','measure','windows','packages','note','detail']) el(id).textContent='';return}
-const best=selected[selected.length-1], baseline=selected.find(r=>r.name===best.baseline), paired=best.speedup>1;
+const named=selected.filter(r=>!r.name.startsWith('pair-'));
+const best=(named.length?named:selected).at(-1), baseline=selected.find(r=>r.name===best.baseline), paired=!!baseline;
+const groups=new Map();
+for(const r of selected){
+  const g=r.name.match(/^pair-(.+)([0-3])-(?:full|off)$/);
+  if(!g)continue;
+  if(!groups.has(g[1]))groups.set(g[1],[]);
+  groups.get(g[1])[Number(g[2])]=r;
+}
+const repeatRows=[];
+for(const run of groups.values()){
+  if(run.filter(Boolean).length!==4)continue;
+  const [a,b,c,d]=run;
+  if(a.runner!==d.runner||b.runner!==c.runner||!run.every(r=>r.host===a.host&&r.affinity===a.affinity&&r.cfg===a.cfg&&r.threads===a.threads&&r.artifact_hash===a.artifact_hash&&r.cycles===a.cycles))continue;
+  const x=(a.seconds+d.seconds)/2,y=(b.seconds+c.seconds)/2;
+  repeatRows.push(tr([esc((stages[a.stage]||a.stage)+' → '+(stages[b.stage]||b.stage)),esc(a.affinity),...run.map(r=>num(r.seconds,2)),num(x,2),num(y,2),pct((x-y)/x)]));
+}
+if(repeatRows.length){
+  el('repeated').innerHTML=table(['对照','CPU 核','A₁ (s)','B₁ (s)','B₂ (s)','A₂ (s)','A 均值','B 均值','耗时减少'],repeatRows);
+  el('repeats').hidden=false;
+}
 el('context').textContent=best.host+'　'+best.cpu+'　·　'+num(best.cycles)+' 拍（含末次回读）　·　'+(paired?'同机差分通过':'等待同机对照齐备');
 const card=(h,v,d)=>'<div class="card"><span>'+h+'</span><div class="value">'+v+'</div><small>'+d+'</small></div>';
-el('cards').innerHTML=card('最快实测',num(best.cps,1),'cycles/s')+card('墙钟耗时',num(best.seconds,2)+' s',esc(stages[best.stage]||best.stage))+card('相对原版',paired?num(best.speedup,2)+'×':'待对照',baseline?num(baseline.seconds,2)+' s 原版':'暂不计算倍率')+card('原生参考位差','0',best.packages.length+' 个输出均一致');
-el('measure').innerHTML=table(['阶段','速度','cycles/s','倍率','耗时 (s)','CPU','峰值 MiB','线程'],selected.map(r=>tr([esc(stages[r.stage]||r.stage),'<div class="bar"><i style="width:'+100*r.cps/best.cps+'%"></i></div>',num(r.cps,1),r.speedup?num(r.speedup,2)+'×':'待对照',num(r.seconds,2),num(r.cpu_pct,1)+'%',num(r.rss_kib/1024,1),r.threads],r===best?'first':r.speedup?'':'wait')));
-el('note').textContent='目标为同机 10×、30×、50–100×。历史 48 cycles/s 只用于设定挑战值，不用于计算表内倍率。';
+el('cards').innerHTML=card('阶段最快实测',num(best.cps,1),'cycles/s')+card('墙钟耗时',num(best.seconds,2)+' s',esc(stages[best.stage]||best.stage))+card('相对原版',paired?num(best.speedup,2)+'×':'待对照',baseline?num(baseline.seconds,2)+' s 原版':'暂不计算倍率')+card('原生参考位差','0',best.packages.length+' 个输出均一致');
+el('measure').innerHTML=table(['阶段','速度','cycles/s','倍率','耗时 (s)','CPU','峰值 MiB','线程'],selected.map(r=>tr([esc(stages[r.stage]||r.stage)+(r.name.startsWith('pair-')?' · 交替复测 '+esc(String(Number(r.name.match(/([0-3])-(?:full|off)$/)[1])+1)):''),'<div class="bar"><i style="width:'+100*r.cps/selected.at(-1).cps+'%"></i></div>',num(r.cps,1),r.speedup?num(r.speedup,2)+'×':'待对照',num(r.seconds,2),num(r.cpu_pct,1)+'%',num(r.rss_kib/1024,1),r.threads],r===best?'first':r.speedup?'':'wait')));
+el('note').textContent='目标为同机 10×、30×、50–100×。历史 48 cycles/s 只用于设定挑战值。卡片仅比较常规实测，交替复测单列。';
 const u=best.windows;
 el('windows').innerHTML=!u?'<p>本组关闭诊断追踪。有效槽位和窗口按完整追踪实测单列。</p>':
 '<div class="scroll">'+table(['计时口径','周期数','MXM','VXM','有效 MAC'],['total','net'].map((k,i)=>tr([i?'扣除纯等页':'含外存',num(u[k].cycles),pct(u[k].mxm),pct(u[k].vxm),pct(u[k].logical_mac)])))+'</div><p>首次装载 '+num(u.first_load)+' 拍　·　纯等页 '+num(u.wait)+' 拍　·　末次诊断回读 '+num(u.diagnostic)+' 拍　·　计算同拍 '+num(u.overlap)+' 拍</p><p class="muted">含外存从第一笔输入装载计到最后输出就绪。净窗口取所有设备调用的并集，只扣除明确等页且 MXM 与 VXM 均无计算的周期。片上空泡、交叠传输仍保留。</p>';
 el('packages').innerHTML=table(['设备调用','起点','终点（不含）','原版 (s)','最快版 (s)','输出 SHA-256'],best.packages.map((p,i)=>tr([esc(p.key),num(p.begin),num(p.end),baseline?num(baseline.packages[i].wall_ns/1e9,3):'—',num(p.wall_ns/1e9,3),esc(p.output.slice(0,16))+'…'])));
 let audit=D.runs.filter(x=>x.edges&&x.case===which&&x.baseline&&x.stage!=='auditbase');
-el('detail').innerHTML='<p class="code">chain.json　'+esc(D.chain)+'<br>hardware_config.hpp　'+esc(best.cfg)+'</p>'+audit.map(r=>'<p>独立逐拍核对 '+esc(r.stage)+'　'+num(r.cycles)+' 拍一致</p><p class="code">'+esc(r.edges)+'</p>').join('')+selected.map(r=>'<p><b>'+esc(r.name)+'</b>　'+esc(r.started)+'　'+r.pages+' 页</p><div class="code">runner　'+esc(r.runner)+'<br>page events　'+esc(r.page_log)+(r.artifacts?'<br>artifacts ('+r.artifacts+')　'+esc(r.artifact_hash):'')+'</div>').join('');
+el('detail').innerHTML='<p class="code">chain.json　'+esc(D.chain)+'<br>hardware_config.hpp　'+esc(best.cfg)+'</p>'+audit.map(r=>'<p>独立逐拍核对 '+esc(r.stage)+'　'+num(r.cycles)+' 拍一致</p><p class="code">'+esc(r.edges)+'</p>').join('')+selected.map(r=>'<p><b>'+esc(r.name)+'</b>　'+esc(r.started)+'　CPU '+esc(r.affinity||'默认')+'　负载 '+esc(r.load)+'　'+r.pages+' 页</p><div class="code">runner　'+esc(r.runner)+'<br>page events　'+esc(r.page_log)+(r.artifacts?'<br>artifacts ('+r.artifacts+')　'+esc(r.artifact_hash):'')+'</div>').join('');
 }
 render();
 </script></html>

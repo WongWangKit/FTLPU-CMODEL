@@ -23,6 +23,10 @@ for (const tab of Array.from(nodes.cases.items)) {
     for (const k of ['cards','measure','windows','packages','detail']) {
       assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
     }
+    if (!nodes.repeats.hidden) {
+      assert(nodes.repeated.innerHTML.includes('均值'));
+      assert(!/NaN|undefined|Infinity/.test(nodes.repeated.innerHTML));
+    }
     ++done;
   }
 }
