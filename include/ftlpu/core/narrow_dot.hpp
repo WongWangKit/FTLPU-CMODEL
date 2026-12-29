@@ -195,11 +195,16 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   return true;
 }
 
+inline bool gradual_underflow() {
+  return !(_mm_getcsr() & ((1u << 15) | (1u << 6)));
+}
+
 __attribute__((target("avx512f")))
-inline void add_packet(const std::uint32_t* a,const std::uint32_t* b,std::uint32_t* out) {
+inline void add_packet(const std::uint32_t* a,const std::uint32_t* b,std::uint32_t* out,
+                       bool host_gradual = gradual_underflow()) {
   // The partial-adder uses IEEE RNE, gradual underflow and a canonical
   // quiet NaN. Do not inherit FTZ/DAZ from a host embedding the simulator.
-  if (_mm_getcsr() & ((1u << 15) | (1u << 6))) {
+  if (!host_gradual) {
     for (unsigned i=0; i<16; ++i) out[i] = add(a[i],b ? b[i] : 0);
     return;
   }

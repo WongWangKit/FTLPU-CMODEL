@@ -431,12 +431,17 @@ private:
   std::vector<PacketPipe> packets_;
   std::vector<PacketPipe::Banks> packet_weights_;
   std::vector<PacketPipe::ActivationLine> activation_lines_;
+  // Packet storage exists only after narrow_available() checked both CPU
+  // extensions. Compile the complete row for that ISA to avoid a transition
+  // at every column. Each edge still consumes the old left and below ports.
+  __attribute__((target("avx512f,avx512dq")))
   void tick_packets(std::size_t r, const std::optional<Activation>& a,
                     const std::optional<Weight>& w) {
     auto& line = activation_lines_[r];
     PacketPipe::WeightPort load;
     line.advance(a);
     load.assign(w);
+    const bool gradual = fp::gradual_underflow();
     auto* row = &packets_[r*c_.columns];
     auto* weights = &packet_weights_[r*c_.columns];
     for (std::size_t col = c_.columns; col--;) {
@@ -444,7 +449,7 @@ private:
       cell.tick(weights[col], line.at(col),
                 col ? row[col-1].weight : load,
                 r ? &(row-c_.columns)[col].partial() : nullptr,
-                col == c_.columns-1);
+                col == c_.columns-1, gradual);
       out_.fault |= cell.fault;
       if (r == c_.rows-1) {
         auto& top = out_.top[col];

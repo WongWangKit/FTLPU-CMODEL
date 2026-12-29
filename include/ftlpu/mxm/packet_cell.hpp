@@ -72,7 +72,7 @@ public:
     std::array<std::uint16_t,256> data{};
     unsigned head{}, count{};
     void clear() { count = head = 0; decoded.prepared = false; }
-    void compute(const ActivationPort& a, Register& d) {
+    __attribute__((always_inline)) void compute(const ActivationPort& a, Register& d) {
       d.mask = std::uint16_t((1u << count) - 1);
       d.tag = a.tag;
       d.lost = 0;
@@ -103,8 +103,9 @@ public:
   WeightPort weight;
   bool fault{};
 
+  __attribute__((always_inline))
   void tick(Banks& banks, const ActivationPort& a, const WeightPort& w,
-            const Register* below, bool last) {
+            const Register* below, bool last, bool host_gradual = fp::gradual_underflow()) {
     // The ring phase of an all-invalid pipeline is unobservable. Still
     // sample the vertical port, since an unmatched partial is a fault.
     if (!a.valid && !w.valid && idle() && !(below && below->mask)) return;
@@ -119,7 +120,7 @@ public:
       fault |= d.mask!=below->mask || wrong;
       p.mask = wrong ? 0 : std::uint16_t(d.mask & below->mask);
     }
-    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits);
+    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits,host_gradual);
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
 
