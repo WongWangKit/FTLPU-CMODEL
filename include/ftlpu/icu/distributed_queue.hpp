@@ -429,6 +429,7 @@ public:
     void reset_execution()
     {
         inactive_until_ = wait_samples_ = 0;
+        quiet_trace_.reset();
         drained_native_ = false;
         statistics_visible_ = false;
         iq_.clear();
@@ -1075,8 +1076,7 @@ public:
         // ages. HOLD clocks neither the parser nor the logical issue time.
         if (configured_ && (drained_native_ || cycle_ < inactive_until_)) {
             notify_emitted_ = false;
-            if (last_trace_.action != IcuQueueAction::ProgramPaused)
-                begin_trace(IcuQueueAction::ProgramPaused);
+            retain_trace(IcuQueueAction::ProgramPaused);
             return;
         }
         ensure_configured();
@@ -2082,8 +2082,7 @@ private:
         if (drained_native_ && configured_) {
             // Only the public RUN clock changes. A previously paused queue
             // must clear the hold record on the first resumed edge.
-            if (last_trace_.action != IcuQueueAction::Idle)
-                begin_trace(IcuQueueAction::Idle);
+            retain_trace(IcuQueueAction::Idle);
             notify_emitted_ = false;
             last_trace_.cycle = cycle_++;
             return true;
@@ -2092,10 +2091,7 @@ private:
         // or outstanding decoder requests. Keep both clocks and the public
         // edge trace live, even when there is no issue or admission to test.
         if (cycle_ < inactive_until_ && configured_ && !statistics_visible_) {
-            if (last_trace_.action != IcuQueueAction::MacroWait) {
-                last_trace_ = IcuQueueCycleTrace{};
-                last_trace_.action = IcuQueueAction::MacroWait;
-            }
+            retain_trace(IcuQueueAction::MacroWait);
             notify_emitted_ = false;
             last_trace_.cycle = cycle_++;
             ++wait_samples_;
@@ -2197,8 +2193,20 @@ private:
         std::size_t remaining_cycles{FetchLatency};
     };
 
+    // While a RUN or HOLD remains at a fixed point only the timestamp
+    // changes. The public record stays valid even for a retained const&.
+    // Check the full previous action on entry (fetch fields can still be
+    // visible on the first idle edge), then touch only the hot clock line.
+    void retain_trace(IcuQueueAction action)
+    {
+        if (quiet_trace_ == action) return;
+        if (last_trace_.action != action) begin_trace(action);
+        quiet_trace_ = action;
+    }
+
     void begin_trace(IcuQueueAction action)
     {
+        quiet_trace_.reset();
         last_trace_ = IcuQueueCycleTrace{};
         last_trace_.cycle = cycle_;
         last_trace_.iq_before = iq_.size();
@@ -3202,12 +3210,13 @@ private:
     bool launched_{false};
     bool underflowed_{false};
     // Keep hot dispatch state adjacent, away from raw images and deques.
-    std::size_t cycle_{0}, inactive_until_{0}, queue_control_physical_cycles_{0};
+    alignas(64) std::size_t cycle_{0}, inactive_until_{0}, queue_control_physical_cycles_{0};
     mutable std::size_t wait_samples_{0};
     mutable bool statistics_visible_{false};
     bool configured_{false}, notify_emitted_{false}, drained_native_{false};
-    IcuQueueCycleTrace last_trace_{};
     bool task_owned_{},task_running_{},task_preparing_{},task_output_queue_{};
+    std::optional<IcuQueueAction> quiet_trace_;
+    IcuQueueCycleTrace last_trace_{};
     MacroTaskParameters task_parameters_{};
 };
 
