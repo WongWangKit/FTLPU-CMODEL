@@ -242,7 +242,7 @@ static void check_cells() {
         }
     };
     unsigned applications=0;
-    for (unsigned epoch=0;epoch<200;++epoch) {
+    for (unsigned epoch=0;epoch<232;++epoch) {
         bottom.reset();top.reset();p.reset();q.reset();
         for (unsigned t=0;t<320;++t) {
             Supercell::Input in;
@@ -251,7 +251,7 @@ static void check_cells() {
                 const unsigned lo=epoch%9==2?1:epoch%9==3?230:epoch%9==4?70:111;
                 for(auto& x:a) {
                     const unsigned r=rng();
-                    x=epoch%9==0?r:(r%11==0?r&0x807f:
+                    x=epoch>=200 ? (r&0x807f)|((1+(r>>8)%254)<<7) : epoch%9==0?r:(r%11==0?r&0x807f:
                         (r&0x807f)|((lo+(r>>9)%(epoch%9==1?22:12))<<7));
                 }
                 return a;

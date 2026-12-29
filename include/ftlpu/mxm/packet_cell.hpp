@@ -84,10 +84,32 @@ public:
         if (!decoded.prepared) fp::prepare_packet_weights(decoded,data.data(),head);
         if (fp::narrow_dot(a.packed,decoded,bits)) return;
       }
-      compute_reference(a,d,bits);
+      compute_aligned(a,d,bits);
     }
-    // Keep the arbitrary-exponent fallback out of the native vector loop.
-    __attribute__((noinline)) void compute_reference(const ActivationPort& a, Status& d, std::uint32_t* bits) const {
+    // Wide exponent ranges require the RTL alignment window and the loss
+    // flag for each output. Reuse the general vector kernel in that case.
+    // Reconstruct the logical order from this edge's weight rotation, not
+    // the coefficient cache (it may only contain the compact representation).
+    __attribute__((noinline)) void compute_aligned(const ActivationPort& a, Status& d, std::uint32_t* bits) const {
+      if (count == 16) {
+        if (auto batch = fp::batch_dot(16,16)) {
+          alignas(64) std::uint16_t columns[256];
+          fp::Dot result[16];
+          for (unsigned i=0; i<16; ++i) {
+            const auto* row = data.data()+16*((head+i)&15);
+            for (unsigned j=0; j<16; ++j) columns[j*16+i] = row[j];
+          }
+          if (batch(a.words.data(), columns, result)) {
+            for (unsigned i=0; i<16; ++i) {
+              bits[i] = result[i].bits;
+              if (result[i].alignment_lost) d.lost |= std::uint16_t(1u<<i);
+            }
+            return;
+          }
+        }
+      }
+      // Exceptional values and faulted partial banks use the same scalar
+      // NaN/Inf precedence and validity rules as the generic supercell.
       for (unsigned i=0; i<count; ++i) {
         const auto* row = data.data() + 16*((head+i)&15);
         const auto v = fp::dot(a.words,{row,16});
