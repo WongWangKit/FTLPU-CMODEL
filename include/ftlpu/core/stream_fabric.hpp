@@ -380,6 +380,15 @@ public:
         const auto group = link.source_column * 2 + (link.direction == StreamDirection::West);
         auto& dest = next_.groups[link.destination_column * 2 +
                                   (link.direction == StreamDirection::West)];
+        if (current_.groups[group].empty()) return;
+        // Charge identical full-width forwards once per link. Destruction
+        // also accounts for a successfully staged prefix on a later fault.
+        struct FullWrites {
+            StreamRegisterFabric& fabric;
+            StreamDirection direction;
+            std::size_t words{};
+            ~FullWrites() { fabric.account(direction, words * hw::kLanesPerTile, false); }
+        } forwarded_words{*this, link.direction};
         const auto src_base = link.source_column * per_column;
         const auto dst = link.destination_column * per_column;
         for (const auto k : current_.groups[group]) {
@@ -389,7 +398,8 @@ public:
             const auto to = dst + (k - src_base);
             if (forwarded == full && !next_.entries[to].valid) {
                 share(to, src, dest, ProducerKind::Other);
-                mark_full(to, link.direction, false);
+                full_time_[to] = cycle_ + 1;
+                ++forwarded_words.words;
             } else {
                 const auto stream = StreamId::from_packed((k % per_column) / hw::kTileRows);
                 const auto tile = k % hw::kTileRows;
@@ -490,15 +500,26 @@ private:
         ProducerKind producer{};
         bool transferred{};
     };
-    struct State {
-        explicit State(std::size_t n) : entries(slots(n)), groups(n * 2) {
-            for (std::size_t i = 0; i < groups.size(); ++i) {
-                const auto streams = i % 2 ? hw::kStreams - hw::kEastStreams : hw::kEastStreams;
-                groups[i].reserve(streams * hw::kTileRows);
-            }
+    // An active list contains a slot once, on its first valid lane.
+    // The maximum length is a physical direction's register count.
+    struct Group {
+        static constexpr auto capacity =
+            std::max(hw::kEastStreams, hw::kWestStreams) * hw::kTileRows;
+        std::size_t count{};
+        std::array<Slot, capacity> keys{};
+        const Slot* begin() const { return keys.data(); }
+        const Slot* end() const { return begin() + count; }
+        bool empty() const { return !count; }
+        void clear() { count = 0; }
+        void push_back(Slot k) {
+            if (count == capacity) throw std::logic_error("SR active list overflow");
+            keys[count++] = k;
         }
+    };
+    struct State {
+        explicit State(std::size_t n) : entries(slots(n)), groups(n * 2) {}
         std::vector<Entry> entries;
-        std::vector<std::vector<Slot>> groups;
+        std::vector<Group> groups;
         std::size_t compute{}, transport{};
     };
     using History = std::array<std::size_t, hw::kLanesPerTile>;
@@ -562,7 +583,7 @@ private:
         state.groups[group_for(k)].push_back(static_cast<Slot>(k));
         state.entries[k].data = acquire();
     }
-    void share(std::size_t k, Entry& src, std::vector<Slot>& group,
+    void share(std::size_t k, Entry& src, Group& group,
                ProducerKind producer) {
         // The current reference retires at commit. Move it to the first
         // full-width successor. Further destinations are real fan-out, so
@@ -571,8 +592,8 @@ private:
         next_.entries[k] = {src.data, src.valid, src.transport, 0, producer, false};
         if (src.transferred) ++references_[src.data];
         src.transferred = true;
-        if (src.transport) ++next_.transport;
-        if (src.valid != src.transport) ++next_.compute;
+        next_.transport += src.transport != 0;
+        next_.compute += src.valid != src.transport;
     }
     void account(StreamDirection dir, std::size_t n, bool ingress) {
         current_activity_.staged_writes += n;
