@@ -122,9 +122,11 @@ public:
         remaining_(c.rows), load_word_(c.rows) {
     c_.validate();
 #ifdef FTLPU_X86_DOT
-    if (c.terms == 16 && c.outputs == 16 && fp::narrow_available())
+    if (c.terms == 16 && c.outputs == 16 && fp::narrow_available()) {
       packets_.resize(c.rows*c.columns);
-    else
+      activation_lines_.reserve(c.rows);
+      for (std::size_t r=0; r<c.rows; ++r) activation_lines_.emplace_back(c.columns);
+    } else
 #endif
       cells_.reserve(c.rows*c.columns);
     for (std::size_t r = 0; r < c.rows; ++r) {
@@ -157,6 +159,7 @@ public:
     returns_.reset();
 #ifdef FTLPU_X86_DOT
     for (auto& p : packets_) p.reset();
+    for (auto& line : activation_lines_) line.reset();
 #endif
     for (auto &c : cells_)
       c.reset();
@@ -397,16 +400,17 @@ private:
   Config c_;
 #ifdef FTLPU_X86_DOT
   std::vector<PacketCell> packets_;
+  std::vector<PacketCell::ActivationLine> activation_lines_;
   void tick_packets(std::size_t r, const std::optional<Activation>& a,
                     const std::optional<Weight>& w) {
-    PacketCell::ActivationPort input;
+    auto& line = activation_lines_[r];
     PacketCell::WeightPort load;
-    input.assign(a);
+    line.advance(a);
     load.assign(w);
     auto* row = &packets_[r*c_.columns];
     for (std::size_t col = c_.columns; col--;) {
       auto& cell = row[col];
-      cell.tick(col ? row[col-1].activation : input,
+      cell.tick(line.at(col),
                 col ? row[col-1].weight : load,
                 r ? &(row-c_.columns)[col].partial() : nullptr,
                 col == c_.columns-1);

@@ -137,6 +137,39 @@ static void check_add_packet() {
     _mm_setcsr(csr);
 }
 
+static void check_activation_line() {
+    using namespace ftlpu::rtl;
+    std::mt19937 rng(5551);
+    for (auto n : {1u, 3u, 8u, 20u, 65u}) {
+        PacketCell::ActivationLine line(n);
+        std::vector<std::optional<Activation>> reference(n);
+        for (unsigned t=0;t<500;++t) {
+            if (t == 247) {
+                line.reset();
+                reference.assign(n, {});
+            }
+            std::optional<Activation> a;
+            if (t < 420 && t % 7) {
+                a.emplace();
+                a->buffer = (t % 3 == 0);
+                a->tag = std::uint16_t(t);
+                for (unsigned j = 0; j < 16; ++j) a->values.push_back(std::uint16_t(rng()));
+            }
+            for (auto i=n-1;i>0;--i) reference[i] = reference[i-1];
+            reference[0] = a;
+            line.advance(a);
+            for (unsigned c=0; c<n; ++c) {
+                const auto& src = reference[c];
+                const auto& got = line.at(c);
+                if (got.valid != bool(src) || (src && (src->tag != got.tag ||
+                    src->buffer != got.buffer || !std::equal(src->values.begin(),
+                    src->values.end(),got.words.begin()))))
+                    throw std::logic_error("activation link mismatch");
+            }
+        }
+    }
+}
+
 static void check_cells() {
     using namespace ftlpu::rtl;
     if (!narrow_available()) return;
@@ -148,7 +181,7 @@ static void check_cells() {
     auto check = [](const Supercell& cell,const PacketCell& fast) {
         auto& expected = cell.output();
         if (expected.fault!=fast.fault || fast.idle()!=cell.idle() ||
-            bool(expected.activation)!=fast.activation.valid ||
+            bool(expected.activation)!=fast.activation_valid ||
             bool(expected.weight)!=fast.weight.valid)
             throw std::logic_error("cell edge");
         if (expected.weight && (fast.weight.buffer!=expected.weight->buffer ||
@@ -270,6 +303,7 @@ int main() {
 #ifdef FTLPU_X86_DOT
     check_add_packet();
     check_packed_terms();
+    check_activation_line();
     check_cells();
     if (__builtin_cpu_supports("avx2")) {
         check_dot<8>(dot_avx2<8>, "avx2");

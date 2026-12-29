@@ -26,6 +26,30 @@ public:
       fp::prepare_operand(packed,words.data());
     }
   };
+  // The horizontal registers form a fixed-depth delay. Advancing a row
+  // moves its head once, including bubbles. Weights still cascade through
+  // the selected bank, independently of this activation link.
+  class ActivationLine {
+  public:
+    explicit ActivationLine(std::size_t columns) : line_(columns) {
+      if (!columns) throw std::invalid_argument("empty MXM activation row");
+    }
+    void reset() {
+      head_ = 0;
+      for (auto& x : line_) x.valid = false;
+    }
+    void advance(const std::optional<Activation>& a) {
+      head_ = head_ ? head_ - 1 : line_.size() - 1;
+      line_[head_].assign(a);
+    }
+    const ActivationPort& at(std::size_t column) const {
+      const auto i = head_ + column;
+      return line_[i < line_.size() ? i : i - line_.size()];
+    }
+  private:
+    std::vector<ActivationPort> line_;
+    std::size_t head_{};
+  };
   struct WeightPort {
     std::array<std::uint16_t,16> words{};
     bool valid{}, buffer{};
@@ -43,15 +67,15 @@ public:
   };
   const Register& partial() const { return adds_[add_]; }
   const Register& dot() const { return dots_[dot_]; }
-  bool idle() const { return !activation.valid && !weight.valid && !live_; }
+  bool idle() const { return !activation_valid && !weight.valid && !live_; }
   void reset() {
-    activation.valid = weight.valid = fault = false;
+    activation_valid = weight.valid = fault = false;
     dot_ = add_ = live_ = 0;
     for (auto& w:weights_) w.clear();
     for (auto& d:dots_) d.mask = 0;
     for (auto& p:adds_) p.mask = 0;
   }
-  ActivationPort activation;
+  bool activation_valid{};
   WeightPort weight;
   bool fault{};
 
@@ -72,9 +96,8 @@ public:
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
 
-    activation.valid = a.valid;
+    activation_valid = a.valid;
     if (a.valid) {
-      activation = a;
       auto& bank = weights_[a.buffer];
       fault |= bank.count!=16;
       bank.compute(a,d);
