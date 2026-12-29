@@ -2,6 +2,8 @@
 #include "ftlpu/core/batch_dot.hpp"
 #include <algorithm>
 #include <limits>
+#include <bit>
+#include <cstdlib>
 
 namespace ftlpu::rtl::fp {
 // Rebase an entire 16-term operand onto its smallest nonzero exponent.
@@ -13,12 +15,18 @@ namespace ftlpu::rtl::fp {
 // Fail closed to the original aligned path for every other exponent set.
 struct NarrowOperand {
   std::int32_t coeff[16];
+  std::int32_t pairs[8];
+  std::uint64_t magnitude_sum = 0;
+  bool compact = false;
   int base = 0;
 };
 
 struct NarrowWeights {
-  // One 64-byte record per term, in logical output order.
+  // A record contains either one wide term or two packed signed terms,
+  // in physical output order. Both layouts fit in the same host storage.
   std::int32_t coeff[16][16];
+  std::uint32_t largest = 0;
+  bool compact = false;
   int base = 0;
   bool prepared = false;
 };
@@ -40,20 +48,46 @@ inline std::int32_t narrow_integer(std::uint16_t x, int base) {
   const int m = (128 + (x & 127)) << (exp - base);
   return x & 0x8000 ? -m : m;
 }
+inline std::int32_t pair16(int x, int y) {
+  return std::bit_cast<std::int32_t>((std::uint32_t(x) & 65535u) | (std::uint32_t(y) << 16));
+}
 inline void prepare_operand(NarrowOperand& out, const std::uint16_t* data) {
   out.base = narrow_base<16>(data);
-  if (out.base)
-    for (unsigned i=0; i<16; ++i) out.coeff[i] = narrow_integer(data[i],out.base);
+  out.compact = false;
+  if (!out.base) return;
+  out.magnitude_sum = 0;
+  unsigned largest = 0;
+  for (unsigned i=0; i<16; ++i) {
+    out.coeff[i] = narrow_integer(data[i],out.base);
+    const auto v = unsigned(std::abs(out.coeff[i]));
+    largest = std::max(largest,v);
+    out.magnitude_sum += v;
+  }
+  out.compact = largest <= 32767;
+  if (out.compact)
+    for (unsigned i=0; i<8; ++i) out.pairs[i] = pair16(out.coeff[i*2],out.coeff[i*2+1]);
 }
 inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, unsigned head) {
   out.prepared = true;
   out.base = narrow_base<256>(row_major);
+  out.compact = false;
   if (!out.base) return;
+  out.largest = 0;
   for (unsigned n=0; n<16; ++n) {
     const auto* row = row_major + 16 * ((head+n)&15);
-    for (unsigned j=0; j<16; ++j)
+    for (unsigned j=0; j<16; ++j) {
       out.coeff[j][n] = narrow_integer(row[j],out.base);
+      out.largest = std::max(out.largest,unsigned(std::abs(out.coeff[j][n])));
+    }
   }
+#ifdef FTLPU_X86_DOT
+  if (out.largest <= 32767 && __builtin_cpu_supports("avx512vnni")) {
+    for (unsigned j=0; j<8; ++j)
+      for (unsigned n=0; n<16; ++n)
+        out.coeff[j][n] = pair16(out.coeff[2*j][n],out.coeff[2*j+1][n]);
+    out.compact = true;
+  }
+#endif
 }
 inline bool narrow_available() {
 #ifdef FTLPU_X86_DOT
@@ -62,28 +96,57 @@ inline bool narrow_available() {
   return false;
 #endif
 }
+// Sum of absolute products bounds *all* partial sums, including partials
+// in the two independent accumulators. No saturation, wrap or truncation.
+inline bool fits_signed_dot(const NarrowOperand& a, const NarrowWeights& b) {
+  return a.compact && b.compact && a.magnitude_sum * b.largest <= 0x7fffffffu;
+}
+
 #ifdef FTLPU_X86_DOT
+__attribute__((target("avx512f,avx512vnni")))
+inline __m512i dot_pairs(const NarrowOperand& a, const NarrowWeights& b) {
+  auto lo = _mm512_setzero_si512(), hi = lo;
+  for (unsigned i=0; i<8; i+=2) {
+    lo = _mm512_dpwssd_epi32(lo,_mm512_set1_epi32(a.pairs[i]),_mm512_loadu_si512(b.coeff[i]));
+    hi = _mm512_dpwssd_epi32(hi,_mm512_set1_epi32(a.pairs[i+1]),_mm512_loadu_si512(b.coeff[i+1]));
+  }
+  return _mm512_add_epi32(lo,hi);
+}
+
+template<bool Compact>
+__attribute__((target("avx512f,avx512dq")))
+inline __m512i dot_wide(const NarrowOperand& a, const NarrowWeights& b) {
+  auto even = _mm512_setzero_si512(), odd = even;
+  for (unsigned i=0; i<16; ++i) {
+    const auto x = _mm512_set1_epi32(a.coeff[i]);
+    auto y = _mm512_loadu_si512(b.coeff[Compact ? i/2 : i]);
+    if constexpr (Compact) {
+      if (!(i&1)) y = _mm512_slli_epi32(y,16);
+      y = _mm512_srai_epi32(y,16);
+    }
+    even = _mm512_add_epi64(even,_mm512_mul_epi32(x,y));
+    odd = _mm512_add_epi64(odd,_mm512_mul_epi32(x,_mm512_srli_epi64(y,32)));
+  }
+  constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  const auto low = _mm512_cvt_roundepi64_ps(even,rn);
+  const auto high = _mm512_cvt_roundepi64_ps(odd,rn);
+  return _mm512_permutexvar_epi32(
+      _mm512_setr_epi32(0,8,1,9,2,10,3,11,4,12,5,13,6,14,7,15),
+      _mm512_castps_si512(_mm512_insertf32x8(_mm512_castps256_ps512(low),high,1)));
+}
+
 __attribute__((target("avx512f,avx512dq")))
 inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint32_t* dst) {
   const int scale = a.base + b.base - 254 - 14;
   // In this interval all nonzero sums, even after complete cancellation
   // except for a single bit, round to normal finite binary32 values.
   if (!a.base || !b.base || scale < -126 || scale > 65) return false;
-  auto even = _mm512_setzero_si512(), odd = even;
-  for (unsigned i=0; i<16; ++i) {
-    const auto x = _mm512_set1_epi32(a.coeff[i]);
-    const auto y = _mm512_loadu_si512(b.coeff[i]);
-    even = _mm512_add_epi64(even,_mm512_mul_epi32(x,y));
-    odd = _mm512_add_epi64(odd,_mm512_mul_epi32(x,_mm512_srli_epi64(y,32)));
-  }
   // Same single RNE rounding as pack(). Apply the exact power of two
   // after rounding, preserving +0. SAE ignores the host rounding mode.
   constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-  const auto low = _mm512_cvt_roundepi64_ps(even,rn);
-  const auto high = _mm512_cvt_roundepi64_ps(odd,rn);
-  const auto interleaved = _mm512_permutexvar_epi32(
-      _mm512_setr_epi32(0,8,1,9,2,10,3,11,4,12,5,13,6,14,7,15),
-      _mm512_castps_si512(_mm512_insertf32x8(_mm512_castps256_ps512(low),high,1)));
+  const auto interleaved = fits_signed_dot(a,b)
+      ? _mm512_castps_si512(_mm512_cvt_roundepi32_ps(dot_pairs(a,b),rn))
+      : b.compact ? dot_wide<true>(a,b) : dot_wide<false>(a,b);
   const auto valid = _mm512_cmpneq_epi32_mask(interleaved,_mm512_setzero_si512());
   _mm512_storeu_si512(dst,_mm512_maskz_add_epi32(valid,interleaved,
       _mm512_set1_epi32(int(std::uint32_t(scale)<<23))));

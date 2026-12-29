@@ -64,6 +64,54 @@ void check_dot(BatchDot fn, const char* name) {
 }
 
 #ifdef FTLPU_X86_DOT
+static void check_packed_terms() {
+    if (!narrow_available()) return;
+    std::mt19937 rng(35271);
+    unsigned small=0, expanded=0, wide=0;
+    std::array<std::uint16_t, 256> weights{};
+    std::array<std::uint16_t, 16> input{};
+    std::uint32_t out[16];
+    const auto saved = _mm_getcsr();
+    for (unsigned t=0; t<24000; ++t) {
+        const unsigned head = rng() % 16;
+        _mm_setcsr((saved & ~0xe040u) | ((t&3)<<13) | ((t%13==0)?0x8040u:0));
+        // Include signed cancellation, 15-bit operands with a sum that
+        // exceeds 31 bits, and wide inputs paired with compact weights.
+        auto fill = [&](auto& a, unsigned span) {
+            for (auto& x : a)
+                x = std::uint16_t((rng()&0x807f) | ((111+rng()%(1+span))<<7));
+            a.front()=111u<<7;
+            a.back()=((111+span)<<7)|127;
+        };
+        fill(input,t%6 == 1 ? 21 : t%6 == 2 ? 7 : rng()%6);
+        fill(weights,t%6 == 3 ? 21 : t%6 == 2 ? 7 : rng()%7);
+        if (t%6==2)
+            std::fill(input.begin()+1,input.end(),std::uint16_t((118u<<7)|127u));
+        if (t%6==0) {
+            for (unsigned i=1;i<16;i+=2) input[i] = input[i-1]^0x8000u;
+            for (unsigned i=1;i<256;i+=2) weights[i] = weights[i-1];
+        }
+        NarrowWeights w{};
+        NarrowOperand a{};
+        prepare_weights(w,weights.data(),head);
+        prepare_operand(a,input.data());
+        if (!narrow_dot(a,w,out)) throw std::logic_error("finite narrow terms rejected");
+        if (fits_signed_dot(a,w)) ++small;
+        else if (w.compact) ++expanded;
+        else ++wide;
+        for (unsigned i=0;i<16;++i) {
+            const auto expected=dot(input,{&weights[16*((head+i)%16)],16});
+            if (out[i]!=expected.bits || expected.alignment_lost)
+                throw std::logic_error("signed packed dot drift");
+        }
+    }
+    _mm_setcsr(saved);
+    if (!wide || (__builtin_cpu_supports("avx512vnni") && (!small || !expanded)))
+        throw std::logic_error("missing narrow path coverage");
+    std::cout << "pair batches=" << small << " wide batches=" << wide
+              << " re-expanded=" << expanded << '\n';
+}
+
 static void check_add_packet() {
     if (!narrow_available()) return;
     std::mt19937 rng(0x5861);
@@ -221,6 +269,7 @@ int main() {
         throw std::logic_error("unsupported batch geometry");
 #ifdef FTLPU_X86_DOT
     check_add_packet();
+    check_packed_terms();
     check_cells();
     if (__builtin_cpu_supports("avx2")) {
         check_dot<8>(dot_avx2<8>, "avx2");
