@@ -38,6 +38,8 @@ public:
     auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
     pending_.reset();
     in.activation.resize(config_.rows);
+    const bool reuse = in.weight.empty();
+    if (reuse) in.weight.swap(weight_ports_);
     in.weight.resize(config_.rows);
     StreamInputPort weight(fabric, weight_column, weight_direction, "native MXM weights");
     const auto &before = core_.output();
@@ -57,17 +59,33 @@ public:
       }
       if ((r < before.parameter.size() && before.parameter[r]) ||
           (r < before.dequant.size() && before.dequant[r])) {
-        for (std::size_t s = 0; s < rtl::Config::streams; ++s) {
+        // Snapshot only the input streams addressed by this row's command.
+        // The decoder still validates every consumed lane and collision.
+        auto sample = [&](std::size_t s) {
           auto &bytes = in.weight[r][s];
           bytes.resize(config_.terms);
+          const auto id = weight_direction == StreamDirection::East ?
+              StreamId::East(s) : StreamId::West(s);
+          const auto& segment = fabric.segment_view(weight_column, r, id);
           for (std::size_t lane = 0; lane < config_.terms; ++lane) {
-            const auto &cell = weight.cell(r, lane, s);
-            if (cell.valid) bytes[lane] = cell.data;
+            if (segment[lane].valid) bytes[lane] = segment[lane].data;
+            else if (reuse) bytes[lane].reset();
+          }
+        };
+        if (before.parameter[r])
+          for (auto s : core_.config().weight_parameter_streams) sample(s);
+        if (before.dequant[r]) {
+          if (before.dequant[r]->format == rtl::WeightFormat::Bf16Direct) {
+            sample(rtl::Config::raw_weight_lo);
+            sample(rtl::Config::raw_weight_hi);
+          } else {
+            sample(core_.config().weight_q_stream);
           }
         }
       }
     }
     const auto &out = core_.tick(in);
+    if (reuse) in.weight.swap(weight_ports_);
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
       for (std::size_t s = 0; s < rtl::Config::streams; ++s)
@@ -91,6 +109,7 @@ private:
   rtl::Config config_;
   rtl::MxmCore core_;
   std::optional<rtl::MxmCore::Input> pending_;
+  std::vector<rtl::MxmCore::Streams> weight_ports_;
   std::uint32_t result_stream_{48};
 };
 } // namespace ftlpu

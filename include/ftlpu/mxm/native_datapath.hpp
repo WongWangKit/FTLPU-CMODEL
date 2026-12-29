@@ -40,97 +40,110 @@ public:
   explicit Supercell(Config c = {}, bool bottom = true, bool last = false)
       : c_(c), bottom_(bottom), last_(last) {
     c_.validate();
-    for (auto &b : weights_)
-      b.assign(c.outputs, std::vector<std::uint16_t>(c.terms));
-    for (auto &b : valid_)
-      b.assign(c.outputs, false);
-    for (std::size_t n = 0; n < c.outputs; ++n) {
-      dot_.emplace_back(Config::dot_stages);
-      add_.emplace_back(Config::partial_add_stages);
-    }
+    for (auto &b : weights_) b.resize(c.outputs * c.terms);
     out_.dot.resize(c.outputs);
     out_.partial.resize(c.outputs);
+    for (auto &p : dots_) p.resize(c.outputs);
+    for (auto &p : adds_) p.resize(c.outputs);
   }
   const Output &output() const { return out_; }
-  bool idle() const {
-    if (out_.activation || out_.weight) return false;
-    for (const auto &p : dot_) if (p.busy()) return false;
-    for (const auto &p : add_) if (p.busy()) return false;
-    return true;
-  }
+  bool idle() const { return !out_.activation && !out_.weight && !dot_live_ && !add_live_; }
   void reset() {
-    for (auto &b : valid_)
-      std::fill(b.begin(), b.end(), false);
-    for (auto &p : dot_)
-      p.reset();
-    for (auto &p : add_)
-      p.reset();
+    count_ = head_ = {};
+    dot_live_ = add_live_ = dot_cursor_ = add_cursor_ = 0;
+    for (auto &p : dots_) std::fill(p.begin(), p.end(), std::nullopt);
+    for (auto &p : adds_) std::fill(p.begin(), p.end(), std::nullopt);
     out_ = Output{};
     out_.dot.resize(c_.outputs);
     out_.partial.resize(c_.outputs);
   }
   const Output &tick(const Input &in) {
-    Output next;
-    next.fault = out_.fault;
-    next.dot.resize(c_.outputs);
-    next.partial.resize(c_.outputs);
-    if (in.activation && in.activation->values.size() != c_.terms)
+    return tick_ports(in.activation, in.weight, in.below);
+  }
+
+  // Each stage has one parallel register for all outputs. The last stage
+  // lives in out_; exchanging whole registers retains per-lane validity.
+  const Output &tick_ports(const std::optional<Activation>& activation,
+                           const std::optional<Weight>& weight,
+                           std::span<const std::optional<Value>> below) {
+    if (activation && activation->values.size() != c_.terms)
       throw std::invalid_argument("activation shape");
-    if (in.weight && in.weight->values.size() != c_.terms)
+    if (weight && weight->values.size() != c_.terms)
       throw std::invalid_argument("weight shape");
-    next.activation = in.activation;
+    out_.weight_accepted = false;
+    const bool ab = activation && activation->buffer;
+    std::size_t pos = head_[ab];
+    bool dot_valid = false, add_valid = false;
     for (std::size_t n = 0; n < c_.outputs; ++n) {
-      const auto d = dot_[n].output();
-      const auto b = n < in.below.size() ? in.below[n] : std::optional<Value>{};
-      const bool mismatch =
-          !bottom_ && (bool(d) != bool(b) || (d && b && d->tag != b->tag));
-      next.fault = next.fault || mismatch;
-      std::optional<Value> merged;
-      if (d && !mismatch)
+      auto& d = out_.dot[n];
+      auto& merged = out_.partial[n];
+      const Value* b = n < below.size() && below[n] ? &*below[n] : nullptr;
+      const bool mismatch = !bottom_ &&
+          (bool(d) != bool(b) || (d && b && d->tag != b->tag));
+      out_.fault |= mismatch;
+      if (d && !mismatch) {
         merged = Value{fp::add(d->bits, bottom_ ? 0 : b->bits), d->tag, false};
-      next.partial[n] = add_[n].tick(merged);
-      std::optional<Value> local;
-      if (in.activation) {
-        const auto &a = *in.activation;
-        if (!valid_[a.buffer][n])
-          next.fault = true;
-        else {
-          const auto v = fp::dot(a.values, weights_[a.buffer][n]);
-          local = Value{v.bits, a.tag, v.alignment_lost};
-        }
+        add_valid = true;
+      } else {
+        merged.reset();
       }
-      next.dot[n] = dot_[n].tick(local);
-    }
-    if (in.weight) {
-      const auto &w = *in.weight;
-      next.weight_accepted =
-          !in.activation || in.activation->buffer != w.buffer;
-      if (!next.weight_accepted)
-        next.fault = true;
-      else {
-        if (!last_ && valid_[w.buffer].back())
-          next.weight = Weight{weights_[w.buffer].back(), w.buffer};
-        for (std::size_t n = c_.outputs - 1; n; --n) {
-          weights_[w.buffer][n] = weights_[w.buffer][n - 1];
-          valid_[w.buffer][n] = valid_[w.buffer][n - 1];
-        }
-        weights_[w.buffer][0] = w.values;
-        valid_[w.buffer][0] = true;
+      if (activation && n < count_[ab]) {
+        const auto v = fp::dot(activation->values,
+            {weights_[ab].data() + pos * c_.terms, c_.terms});
+        d = Value{v.bits, activation->tag, v.alignment_lost};
+        dot_valid = true;
+        if (++pos == c_.outputs) pos = 0;
+      } else {
+        if (activation) out_.fault = true;
+        d.reset();
       }
     }
-    for (unsigned b = 0; b < Config::weight_buffers; ++b)
-      next.ready[b] = std::all_of(valid_[b].begin(), valid_[b].end(),
-                                  [](bool v) { return v; });
-    out_ = std::move(next);
+    advance(out_.dot, dots_, dot_cursor_, dot_live_, dot_valid);
+    advance(out_.partial, adds_, add_cursor_, add_live_, add_valid);
+    out_.activation = activation;
+    if (weight && (!activation || ab != weight->buffer)) {
+      const auto b = weight->buffer;
+      out_.weight_accepted = true;
+      // Old tail is forwarded before this same row becomes the new head.
+      auto& head = head_[b];
+      head = (head ? head : c_.outputs) - 1;
+      auto* row = weights_[b].data() + head * c_.terms;
+      if (!last_ && count_[b] == c_.outputs) {
+        if (!out_.weight) out_.weight.emplace();
+        out_.weight->buffer = b;
+        out_.weight->values.assign(row, row + c_.terms);
+      } else {
+        out_.weight.reset();
+      }
+      std::copy_n(weight->values.data(), c_.terms, row);
+      if (count_[b] < c_.outputs) ++count_[b];
+      out_.ready[b] = count_[b] == c_.outputs;
+    } else {
+      out_.weight.reset();
+      if (weight) out_.fault = true;
+    }
     return out_;
   }
 
 private:
+  using Lanes = std::vector<std::optional<Value>>;
+  template<std::size_t N>
+  static void advance(Lanes& out, std::array<Lanes,N>& pipe,
+                      std::size_t& cursor, std::size_t& live, bool valid) {
+    if constexpr (N) {
+      out.swap(pipe[cursor]);
+      if (++cursor == N) cursor = 0;
+    }
+    if (valid) live = N + 1;
+    else if (live) --live;
+  }
   Config c_;
   bool bottom_, last_;
-  std::array<std::vector<std::vector<std::uint16_t>>, Config::weight_buffers> weights_;
-  std::array<std::vector<bool>, Config::weight_buffers> valid_;
-  std::vector<Pipeline<Value>> dot_, add_;
+  std::array<std::vector<std::uint16_t>, Config::weight_buffers> weights_;
+  std::array<std::size_t, Config::weight_buffers> count_{}, head_{};
+  std::array<Lanes, Config::dot_stages - 1> dots_;
+  std::array<Lanes, Config::partial_add_stages - 1> adds_;
+  std::size_t dot_cursor_ = 0, add_cursor_ = 0, dot_live_ = 0, add_live_ = 0;
   Output out_;
 };
 

@@ -20,20 +20,20 @@ public:
     return out;
   }
   void tick(const std::vector<std::optional<Batch>> &top) {
-    auto down = down_, left = left_;
+    // Sources are always in the next row or next column. Ascending
+    // traversal reads each link once before its destination is reused.
     for (std::size_t r = 0; r < c_.rows; ++r)
       for (std::size_t c = 0; c < c_.columns; ++c) {
         const auto p = r * c_.columns + c;
         if (r > c)
-          down[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
+          down_[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
         if (r == c)
-          left[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
+          left_[p] = r == c_.rows - 1 ? top.at(c) : down_[p + c_.columns];
         else if (r > c)
-          left[p] = left_[p + 1];
+          left_[p] = left_[p + 1];
       }
-    down_ = std::move(down);
-    left_ = std::move(left);
   }
+  const auto &row(std::size_t r) const { return left_[r * c_.columns]; }
   const auto &down_links() const { return down_; }
   const auto &left_links() const { return left_; }
   bool idle() const {
@@ -195,6 +195,7 @@ public:
     for (auto &d : dequantizers_) d.bind_streams(q, parameters);
     c_ = next;
   }
+  const Config& config() const noexcept { return c_; }
   const ResultReturn &return_fabric() const { return returns_; }
   const Output &tick(const Input &in) {
     if (!in.run) {
@@ -209,10 +210,9 @@ public:
         !in.load_enqueue && !in.parameter_enqueue && !in.dequant_enqueue &&
         !in.backend_enqueue && idle();
     quiet_ = false;
-    Output next;
-    next.fault = out_.fault;
-    next.top.resize(c_.columns);
-    next.result.resize(c_.columns);
+    auto& next = out_;
+    next.compute.resize(c_.rows);
+    next.load.resize(c_.rows);
     auto compute_pop = pop(compute_queue_, in.compute_launch, next.fault);
     const bool load_busy =
         load_.row(0) ? (!load_.row(0)->column && c_.columns * c_.outputs > 1)
@@ -225,14 +225,14 @@ public:
     auto backend_pop = pop(backend_queue_, in.backend_launch, next.fault);
     next.launched = {bool(compute_pop), bool(load_pop), bool(parameter_pop),
                      bool(dequant_pop), bool(backend_pop)};
-    const auto old_top = out_.top;
-    const auto old_return = returns_.output();
-    std::vector<Supercell::Output> before;
-    before.reserve(cells_.size());
+    // Return links sample the previous top edge. The old return is already
+    // in out_.returned, and will be consumed before we replace each row.
+    returns_.tick(out_.top);
     const Streams absent;
-    for (const auto &cell : cells_)
-      before.push_back(cell.output());
-    for (std::size_t r = 0; r < c_.rows; ++r) {
+    std::optional<Activation> ingress;
+    // Both the left and below links must retain the pre-edge value. Visit
+    // cells in reverse dependency order instead of cloning the entire array.
+    for (std::size_t r = c_.rows; r--;) {
       const auto arrival = load_.row(r);
       if (arrival)
         load_word_[r] = *arrival;
@@ -245,47 +245,42 @@ public:
       if (load_active)
         di.dequant = dq;
       di.weight_buffer = load_word_[r].weight_buffer;
-      const auto old_weight = dequantizers_[r].output().weight;
-      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent);
-      next.weight_consume.push_back(d.consume);
-      next.fault = next.fault || d.fault;
-      for (std::size_t col = 0; col < c_.columns; ++col) {
-        Supercell::Input ci;
+      if (compute_.row(r) && r < in.activation.size() && in.activation[r]) {
+        if (!ingress) ingress.emplace();
+        ingress->values = *in.activation[r];
+        ingress->buffer = compute_.row(r)->command.weight_buffer;
+        ingress->tag = compute_.row(r)->tag;
+      } else {
+        if (compute_.row(r)) next.fault = true;
+        ingress.reset();
+      }
+      for (std::size_t col = c_.columns; col--;) {
         const auto p = r * c_.columns + col;
-        if (col) {
-          ci.activation = before[p - 1].activation;
-          ci.weight = before[p - 1].weight;
-        } else {
-          ci.weight = old_weight;
-          if (compute_.row(r)) {
-            if (r < in.activation.size() && in.activation[r])
-              ci.activation = Activation{*in.activation[r],
-                                         compute_.row(r)->command.weight_buffer,
-                                         compute_.row(r)->tag};
-            else
-              next.fault = true;
+        const auto& a = col ? cells_[p-1].output().activation : ingress;
+        const auto& w = col ? cells_[p-1].output().weight : dequantizers_[r].output().weight;
+        const auto below = r ? std::span<const std::optional<Value>>(
+            cells_[p-c_.columns].output().partial) : std::span<const std::optional<Value>>{};
+        const auto &co = cells_[p].tick_ports(a, w, below);
+        next.fault |= co.fault;
+        if (r == c_.rows - 1) {
+          auto& top = next.top[col];
+          if (std::all_of(co.partial.begin(), co.partial.end(),
+                          [](const auto& v){ return v.has_value(); })) {
+            if (!top) top.emplace(c_.outputs);
+            for (std::size_t n = 0; n < c_.outputs; ++n) (*top)[n] = *co.partial[n];
+          } else {
+            top.reset();
           }
         }
-        if (r)
-          ci.below = before[p - c_.columns].partial;
-        const auto &co = cells_[p].tick(ci);
-        next.fault = next.fault || co.fault;
-        if (r == c_.rows - 1) {
-          Batch b;
-          for (const auto &value : co.partial)
-            if (value)
-              b.push_back(*value);
-          if (b.size() == c_.outputs)
-            next.top[col] = std::move(b);
-        }
       }
+      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent);
+      next.weight_consume[r] = d.consume;
+      next.fault |= d.fault;
       if (arrival)
         remaining_[r] = arrival->column ? 0 : c_.columns * c_.outputs - 1;
       else if (remaining_[r])
         --remaining_[r];
     }
-    returns_.tick(old_top);
-    next.returned = returns_.output();
     std::optional<TaggedCompute> tc;
     if (compute_pop)
       tc = TaggedCompute{*compute_pop, tag_++};
@@ -298,20 +293,18 @@ public:
       std::optional<Accumulator::Request> request;
       if (backend_.row(col))
         request = Accumulator::Request{*backend_.row(col), {}};
-      next.result[col] = accumulators_[col].tick(request, old_return[col]);
+      next.result[col] = accumulators_[col].tick(request, std::move(next.returned[col]));
+      next.returned[col] = returns_.row(col);
       next.fault = next.fault || next.result[col].fault;
     }
     for (std::size_t r = 0; r < c_.rows; ++r) {
-      next.compute.push_back(compute_.row(r)
-                                 ? std::optional(compute_.row(r)->command)
-                                 : std::nullopt);
-      next.load.push_back(load_.row(r));
-      next.parameter.push_back(parameter_.row(r));
-      next.dequant.push_back(dequant_.row(r));
+      next.compute[r] = compute_.row(r) ? std::optional(compute_.row(r)->command) : std::nullopt;
+      next.load[r] = load_.row(r);
+      next.parameter[r] = parameter_.row(r);
+      next.dequant[r] = dequant_.row(r);
     }
     enqueue_all(in, next.fault);
     readiness(next, true);
-    out_ = std::move(next);
     quiet_ = empty_edge && !out_.fault;
     return out_;
   }
