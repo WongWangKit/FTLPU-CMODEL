@@ -445,6 +445,17 @@ private:
     auto* row = &packets_[r*c_.columns];
     auto* weights = &packet_weights_[r*c_.columns];
     for (std::size_t col = c_.columns; col--;) {
+      // Prefetch only the selected host bank. No hardware read, tag or
+      // validity test moves across the edge, even during a reload.
+      if (col >= 3) {
+        const auto& future = line.at(col - 3);
+        if (future.valid) {
+          const auto& next = weights[col - 3][future.buffer].decoded;
+          __builtin_prefetch(&next.prepared, 0, 3);
+          __builtin_prefetch(next.coeff[0], 0, 3);
+          __builtin_prefetch(next.coeff[4], 0, 3);
+        }
+      }
       auto& cell = row[col];
       cell.tick(weights[col], line.at(col),
                 col ? row[col-1].weight : load,

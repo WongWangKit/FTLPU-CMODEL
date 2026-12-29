@@ -68,8 +68,9 @@ public:
   struct alignas(64) Bank {
     // Keep the hot coefficient tile on cache-line boundaries. No decoded
     // operand is visible across a load into the selected weight bank.
-    fp::NarrowWeights decoded{};
     std::array<std::uint16_t,256> data{};
+    // Keep the occupancy and decoder state on the same cache line.
+    fp::NarrowWeights decoded{};
     unsigned head{}, count{};
     void clear() { count = head = 0; decoded.prepared = false; }
     __attribute__((always_inline)) void compute(const ActivationPort& a, Register& d) {
