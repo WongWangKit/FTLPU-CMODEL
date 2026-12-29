@@ -7,6 +7,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <deque>
 #include <limits>
 #include <optional>
@@ -144,6 +146,8 @@ public:
     {
         requests_.clear();
         active_.clear();
+        payloads_.clear();
+        available_.clear();
         read_completions_.clear();
         write_completions_.clear();
         cycle_ = 0;
@@ -208,7 +212,7 @@ public:
         accept_address(transport_lane, false);
         const auto id = allocate_request_id();
         requests_.push_back(Request {
-            id, Operation::Read, address, {},
+            id, Operation::Read, address, acquire_payload(),
             config_.read_latency_cycles
                 + latency_jitter(id, address, Operation::Read),transport_lane});
         return id;
@@ -224,7 +228,7 @@ public:
             id,
             Operation::Write,
             address,
-            std::move(vector),
+            acquire_payload(&vector),
             config_.write_latency_cycles
                 + latency_jitter(id, address, Operation::Write),
             transport_lane,
@@ -283,25 +287,14 @@ public:
     void initialize_vector(std::uint64_t address, const C2cVector& vector)
     {
         validate_vector_range(address);
-        write_payload(address, vector);
+        write_payload(address, std::as_bytes(std::span(vector.payload)));
     }
 
     C2cVector read_vector(std::uint64_t address) const
     {
         validate_vector_range(address);
-        auto vector = C2cVector {};
-        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto offset = tile * hw::kLanesPerTile + lane;
-                const std::uint64_t byte_address = address + offset;
-                const auto page = pages_.find(
-                    byte_address / kStoragePageBytes);
-                vector.payload[tile][lane] = page == pages_.end()
-                    ? 0
-                    : page->second[static_cast<std::size_t>(
-                          byte_address % kStoragePageBytes)];
-            }
-        }
+        C2cVector vector{};
+        read_payload(address, std::as_writable_bytes(std::span(vector.payload)));
         return vector;
     }
 
@@ -309,11 +302,9 @@ public:
     {
         last_beat_.reset();
         grants_.clear();
-        while (!requests_.empty()) {
-            active_.push_back(
-                ActiveRequest {std::move(requests_.front()), 0, cycle_, cycle_});
-            requests_.pop_front();
-        }
+        for (auto& request : requests_)
+            active_.push_back(ActiveRequest{std::move(request), 0, cycle_, cycle_});
+        requests_.clear();
 
         if (config_.bank_timing) {
             tick_banked();
@@ -378,7 +369,7 @@ private:
         RequestId id{0};
         Operation operation{Operation::Read};
         std::uint64_t address{0};
-        C2cVector vector{};
+        std::size_t payload{};
         std::size_t remaining_latency{0};
         // DMA requests identify a physical direction/lane; aggregate DDR
         // concurrency must not service that lane more than once per cycle.
@@ -511,7 +502,8 @@ private:
             if (a.write())
                 responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});
             else
-                read_completions_.push_back({r.id, r.address, std::move(r.vector)});
+                read_completions_.push_back({r.id, r.address, std::move(payloads_[r.payload])});
+            available_.push_back(r.payload);
             return true;
         });
         std::array<bool, DdrBankTiming::ports> acknowledged{};
@@ -531,26 +523,58 @@ private:
     {
         auto request = std::move(active_[index].request);
         active_.erase(active_.begin() + index);
+        available_.push_back(request.payload);
         if (request.operation == Operation::Read) {
             read_completions_.push_back(ReadCompletion {
-                request.id, request.address, std::move(request.vector)});
+                request.id, request.address, std::move(payloads_[request.payload])});
             return;
         }
         write_completions_.push_back(
             WriteCompletion {request.id, request.address});
     }
 
-    void write_payload(std::uint64_t address, const C2cVector& vector)
+    // Active requests are traversed several times per edge in issue order.
+    // Moving the scheduling records must not also copy hundreds of payload
+    // bytes for every younger request. Each request owns a unique backing
+    // slot until completion. Credits continue to be counted by the queues.
+    std::size_t acquire_payload(const C2cVector* data = nullptr)
     {
-        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto offset = tile * hw::kLanesPerTile + lane;
-                const std::uint64_t byte_address = address + offset;
-                pages_[byte_address / kStoragePageBytes]
-                    [static_cast<std::size_t>(
-                        byte_address % kStoragePageBytes)] =
-                    vector.payload[tile][lane];
-            }
+        const auto slot = available_.empty() ? payloads_.size() : available_.back();
+        if (available_.empty()) payloads_.emplace_back();
+        else available_.pop_back();
+        if (data) payloads_[slot] = *data;
+        else payloads_[slot].vector_tag = 0; // all bytes are set by individual grants
+        return slot;
+    }
+
+    // A beat can cross storage pages, even within a single logical lane
+    // group. Only look up pages touched by the current grant. Never sample
+    // a future read beat or publish a write before its own service edge.
+    static_assert(sizeof(StreamPayloadSliceVector) == hw::kPhysicalVectorBytes);
+    void read_payload(std::uint64_t address, std::span<std::byte> dst) const
+    {
+        while (!dst.empty()) {
+            const std::size_t offset = address % kStoragePageBytes;
+            const auto n = std::min<std::size_t>(dst.size(), kStoragePageBytes-offset);
+            const auto page = pages_.find(address / kStoragePageBytes);
+            if (page == pages_.end())
+                std::memset(dst.data(), 0, n);
+            else
+                std::memcpy(dst.data(), page->second.data() + offset, n);
+            dst = dst.subspan(n);
+            address += n;
+        }
+    }
+
+    void write_payload(std::uint64_t address, std::span<const std::byte> src)
+    {
+        while (!src.empty()) {
+            const std::size_t offset = address % kStoragePageBytes;
+            const auto n = std::min<std::size_t>(src.size(), kStoragePageBytes-offset);
+            auto& page = pages_[address / kStoragePageBytes];
+            std::memcpy(page.data() + offset, src.data(), n);
+            src = src.subspan(n);
+            address += n;
         }
     }
 
@@ -609,30 +633,18 @@ private:
     static constexpr std::uint64_t kStoragePageBytes = 4096;
     using StoragePage = std::array<std::uint8_t, kStoragePageBytes>;
     std::unordered_map<std::uint64_t, StoragePage> pages_{};
-    std::deque<Request> requests_{};
+    std::vector<Request> requests_{};
+    std::vector<C2cVector> payloads_{};
+    std::vector<std::size_t> available_{};
     void transfer_active_beat(
         ActiveRequest& active, std::size_t byte_count)
     {
         const auto offset = active.bytes_transferred;
-        for (std::size_t byte = 0; byte < byte_count; ++byte) {
-            const auto vector_offset = offset + byte;
-            const auto tile = vector_offset / hw::kLanesPerTile;
-            const auto lane = vector_offset % hw::kLanesPerTile;
-            const auto address = active.request.address + vector_offset;
-            if (active.request.operation == Operation::Read) {
-                const auto page = pages_.find(
-                    address / kStoragePageBytes);
-                active.request.vector.payload[tile][lane] =
-                    page == pages_.end() ? 0
-                    : page->second[static_cast<std::size_t>(
-                          address % kStoragePageBytes)];
-            } else {
-                pages_[address / kStoragePageBytes]
-                    [static_cast<std::size_t>(
-                        address % kStoragePageBytes)] =
-                    active.request.vector.payload[tile][lane];
-            }
-        }
+        auto& vector = payloads_[active.request.payload];
+        auto data = std::as_writable_bytes(std::span(vector.payload)).subspan(offset, byte_count);
+        const auto address = active.request.address + offset;
+        if (active.request.operation == Operation::Read) read_payload(address, data);
+        else write_payload(address, data);
         active.bytes_transferred += byte_count;
         if (active.request.operation == Operation::Read)
             read_bytes_transferred_ += byte_count;

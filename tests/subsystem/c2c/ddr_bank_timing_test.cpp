@@ -64,6 +64,61 @@ void boundaries() {
     }
 }
 
+// Read data is sampled on each data grant, not when the request enters
+// the queue. Writes also become visible at beat granularity. Cross a page
+// boundary, stall partway through a new stripe, reuse credits, then reset.
+void sampled_payloads() {
+    for (bool banked : {false, true}) {
+        auto cfg = fixture();
+        cfg.bank_timing = banked;
+        cfg.beat_bytes = 7;
+        cfg.request_queue_depth = 8;
+        Ddr4Model d(cfg);
+        constexpr std::uint64_t start = 4093;
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            const auto old = pattern(11+pass);
+            auto replacement = pattern(83+pass);
+            replacement.vector_tag = 789;
+            d.initialize_vector(start, old);
+            const auto id = d.request_read(start, 0);
+            for (int n=0; n<200 && !d.last_beat(); ++n) d.tick();
+            check(d.last_beat().has_value(), "missing initial grant");
+            const auto split = d.last_beat()->byte_count;
+            check(split != 0 && split < width, "invalid first grant length");
+            d.initialize_vector(start, replacement);
+            for (int n=0; n<1000 && !d.read_completion_ready(id); ++n) d.tick();
+            const auto result = d.pop_read_completion(id).vector;
+            check(!result.vector_tag, "old write tag leaked to a read");
+            auto expected = replacement;
+            for (std::size_t i=0; i<split; ++i)
+                expected.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile] =
+                    old.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile];
+            check(result.payload == expected.payload, "read sampled on wrong edge");
+
+            auto write = d.request_write(start, old, 1);
+            for (int n=0; n<1000 && !d.write_completion_ready(write); ++n) {
+                d.tick();
+                if (auto grant = d.last_beat()) {
+                    for (std::size_t j=0; j<grant->byte_count; ++j) {
+                        auto i = grant->address - start + j;
+                        replacement.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile] =
+                            old.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile];
+                    }
+                    check(d.read_vector(start).payload == replacement.payload,
+                          "write modified data outside the granted bytes");
+                }
+            }
+            (void)d.pop_write_completion(write);
+            check(d.read_vector(start).payload == old.payload && d.drained(), "missing write");
+            (void)d.request_read(start, 0);
+            d.tick();
+            d.reset_execution_state();
+            check(d.drained() && d.read_vector(start).payload == old.payload,
+                  "reset dropped storage or left transfers live");
+        }
+    }
+}
+
 void commands() {
     auto c = fixture();
     Ddr4Model d(c);
@@ -402,6 +457,7 @@ void max_dma_page() {
 
 int main() try {
     boundaries();
+    sampled_payloads();
     commands();
     locality_fixture();
     age_and_refresh();
