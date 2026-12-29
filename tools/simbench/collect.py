@@ -282,7 +282,7 @@ def read_run(root, run, chain, old):
     return info
 
 
-def collect(root, path, tags, verify_sources=False):
+def collect(root, path, tags, verify_sources=False, repeat_controls=()):
     manifest=root/"fixtures/image/chain.json"
     chain=json.loads(manifest.read_bytes())
     evidence=verify_fixture(root) if verify_sources else None
@@ -296,10 +296,17 @@ def collect(root, path, tags, verify_sources=False):
             continue
         require((run/"exit").read_text().strip()=="0", f"failed {run}")
         records.append(read_run(root,run,chain,old))
+    require(set(repeat_controls) <= set(tags), "unknown repeat control tag")
     for r in records:
         controls=[q for q in records if q["case"]==r["case"] and q["mode"]==r["mode"]
+                  and q["name"] not in repeat_controls
                   and q["stage"]==("auditbase" if "edges" in r else "base") and q["host"]==r["host"]]
         require(len(controls)<=1, "duplicate controls")
+        if r["name"] in repeat_controls:
+            require(len(controls) == 1 and r["stage"] == "base" and
+                    r["runner"] == controls[0]["runner"] and r["threads"] == controls[0]["threads"],
+                    "repeat must use the original measured executable and thread count")
+            r["repeat_control"] = True
         if not controls:
             continue
         before=controls[0]
@@ -332,5 +339,7 @@ if __name__=="__main__":
     parser.add_argument("--root",type=Path,default=Path("."))
     parser.add_argument("--verify-sources",action="store_true",
                         help="verify every frozen file and reconstruct the independent DDR inputs")
+    parser.add_argument("--repeat-control", action="append", default=[],
+                        help="verify an additional original run without replacing the fixed reference")
     args=parser.parse_args()
-    collect(args.root.resolve(),args.path,args.tags,args.verify_sources)
+    collect(args.root.resolve(),args.path,args.tags,args.verify_sources,args.repeat_control)

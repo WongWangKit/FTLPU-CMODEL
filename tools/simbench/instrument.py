@@ -31,6 +31,12 @@ def instrument(root):
         ("                if (capture_trace_) executed_instructions_.push_back({s, b, tile, op});",
          "                simbench::issue(s,b,tile,op);", False),
     ])
+    # Accept both forms of the response enqueue branch. Keep the probe at
+    # the same point, before the read/write completion split.
+    ddr = (target / "c2c/ddr4.hpp").read_text()
+    write_branch = "            if (a.write())"
+    push = "                responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});"
+    anchor = write_branch + (" {\n" if write_branch + " {\n" + push in ddr else "\n") + push
     change("c2c/ddr4", [
         ("        accept_address(transport_lane, false);\n        const auto id = allocate_request_id();",
          "        simbench::ddr(1,cycle_,id,address,transport_lane.value_or(~std::size_t{}));", True),
@@ -39,7 +45,7 @@ def instrument(root):
         ("        read_completions_.erase(it);",
          "        simbench::ddr(3,cycle_,id,completion.address); simbench::ddr.packet(completion.vector);", True),
         ("        write_completions_.erase(it);", "        simbench::ddr(4,cycle_,id,completion.address);", True),
-        ("            if (a.write())\n                responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});",
+        (anchor,
          "            simbench::ddr(5,cycle_,r.id,r.address,a.due,a.write());", False),
         ("            write_completions_.push_back(b.reply);",
          "            simbench::ddr(6,cycle_,b.reply.id,b.reply.address,b.due);", True),

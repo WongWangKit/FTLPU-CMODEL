@@ -18,16 +18,31 @@ for (const tab of Array.from(nodes.cases.items)) {
   tab.click();
   for (const sub of Array.from(nodes.modes.items)) {
     sub.click();
-    assert(nodes.context.textContent);
-    if (nodes.context.textContent.includes('当前组合')) continue;
-    for (const k of ['cards','measure','windows','packages','detail']) {
-      assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
+    for (const host of Array.from(nodes.hosts.items)) {
+      host.click();
+      assert(nodes.context.textContent);
+      if (nodes.context.textContent.includes('当前组合')) continue;
+      for (const k of ['cards','measure','windows','packages','detail']) {
+        assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
+      }
+      if (!nodes.consistency.hidden) {
+        assert(nodes.stable.innerHTML.includes('中位加速'));
+        assert(!/NaN|undefined|Infinity/.test(nodes.stable.innerHTML));
+      }
+      if (!nodes.repeats.hidden) {
+        assert(nodes.repeated.innerHTML.includes('均值'));
+        assert(!/NaN|undefined|Infinity/.test(nodes.repeated.innerHTML));
+      }
+      if (host.textContent !== '全部主机') {
+        assert(nodes.context.textContent.startsWith(host.textContent+'　'));
+        for (const other of new Set(data.runs.map(r=>r.host))) {
+          if (other !== host.textContent)
+            assert(!nodes.measure.innerHTML.includes('>'+other+'<'));
+        }
+      }
+      ++done;
     }
-    if (!nodes.repeats.hidden) {
-      assert(nodes.repeated.innerHTML.includes('均值'));
-      assert(!/NaN|undefined|Infinity/.test(nodes.repeated.innerHTML));
-    }
-    ++done;
+    nodes.hosts.items[0].click();
   }
 }
 assert(done);
