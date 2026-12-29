@@ -20,42 +20,43 @@ int main()
     assert(descriptor.system_transfers[0].destination.flow
         == ftlpu::target::StreamFlow::Forward);
 
-    const auto lpu32 = ftlpu::make_configured_stream_layout();
-    assert(lpu32.fabric_names.size() == 2);
-    assert(lpu32.fabric_names[0] == "east");
-    assert(lpu32.fabric_names[1] == "west");
-    assert(lpu32.topology.column_count() == 16);
-    assert(lpu32.topology.routes().size() == 30);
-    assert(lpu32.topology.column_name(0) == "mem.b0");
-    assert(lpu32.topology.column_name(15) == "sxm_mxm");
+    constexpr auto boundary = ftlpu::hw::kMemGroups;
+    const auto target = ftlpu::make_configured_stream_layout();
+    assert(target.fabric_names.size() == 2);
+    assert(target.fabric_names[0] == "east");
+    assert(target.fabric_names[1] == "west");
+    assert(target.topology.column_count() == boundary + 3);
+    assert(target.topology.routes().size() == 2 * (boundary + 2));
+    assert(target.topology.column_name(0) == "mem.b0");
+    assert(target.topology.column_name(boundary + 2) == "sxm_mxm");
 
-    assert(lpu32.mem_ports.input_column(
+    assert(target.mem_ports.input_column(
         0, ftlpu::StreamDirection::East) == 0);
-    assert(lpu32.mem_ports.output_column(
-        51, ftlpu::StreamDirection::East) == 13);
-    assert(lpu32.sxm_ports.input_column(
-        ftlpu::StreamDirection::East) == 14);
-    assert(lpu32.sxm_ports.output_column(
-        ftlpu::StreamDirection::West) == 14);
-    assert(lpu32.mxm_weight_input.column == 15);
-    assert(lpu32.mxm_activation_input.column == 15);
-    assert(lpu32.mxm_result_output.direction
+    assert(target.mem_ports.output_column(
+        ftlpu::hw::kMemSliceColumns - 1, ftlpu::StreamDirection::East) == boundary);
+    assert(target.sxm_ports.input_column(
+        ftlpu::StreamDirection::East) == boundary+1);
+    assert(target.sxm_ports.output_column(
+        ftlpu::StreamDirection::West) == boundary+1);
+    assert(target.mxm_weight_input.column == boundary+2);
+    assert(target.mxm_activation_input.column == boundary+2);
+    assert(target.mxm_result_output.direction
         == ftlpu::StreamDirection::West);
-    assert(lpu32.vxm_input.column == 0);
-    assert(lpu32.vxm_output.direction == ftlpu::StreamDirection::East);
-    assert(lpu32.c2c_ports.tx_input.column == 13);
-    assert(lpu32.c2c_ports.tx_input.direction
+    assert(target.vxm_input.column == 0);
+    assert(target.vxm_output.direction == ftlpu::StreamDirection::East);
+    assert(target.c2c_ports.tx_input.column == boundary);
+    assert(target.c2c_ports.tx_input.direction
         == ftlpu::StreamDirection::East);
-    assert(lpu32.c2c_ports.rx_output.column == 13);
-    assert(lpu32.c2c_ports.rx_output.direction
+    assert(target.c2c_ports.rx_output.column == boundary);
+    assert(target.c2c_ports.rx_output.direction
         == ftlpu::StreamDirection::West);
 
-    assert(lpu32.system_transfers.size() == 2);
-    assert(lpu32.system_transfers[0].source_fabric == 0);
-    assert(lpu32.system_transfers[0].destination_fabric == 1);
-    assert(lpu32.system_transfers[0].source.direction
+    assert(target.system_transfers.size() == 2);
+    assert(target.system_transfers[0].source_fabric == 0);
+    assert(target.system_transfers[0].destination_fabric == 1);
+    assert(target.system_transfers[0].source.direction
         == ftlpu::StreamDirection::West);
-    assert(lpu32.system_transfers[0].destination.direction
+    assert(target.system_transfers[0].destination.direction
         == ftlpu::StreamDirection::East);
 
     // TspSliceSystem must stage the generated route selection, rather than

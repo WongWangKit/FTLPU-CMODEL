@@ -68,24 +68,26 @@ int main()
         auto mem = std::make_unique<MemArrayModel>(MemStreamPortMap::BetweenBoundaries(),
             MemArrayModel::MissingStreamPolicy::Error, MemArrayModel::ReadTiming::RegisteredR1);
         StreamRegisterFabric fabric(16);
+        constexpr auto last_group = hw::kMemGroups - 1;
+        constexpr auto slice = last_group * hw::kMemSlicesPerGroup;
         std::size_t responses = 0;
         for (std::size_t b = 0; b < 2; ++b)
             for (std::size_t t = 0; t < hw::kTileRows; ++t)
                 for (std::size_t r = 0; r < 32; ++r)
-                    for (std::size_t l = 0; l < 8; ++l)
-                        mem->set_sram_lane_byte(48, b, t, r, l, b*91+t*17+r+l);
-        for (std::size_t c = 0; c < 40; ++c) {
+                    for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
+                        mem->set_sram_lane_byte(slice, b, t, r, l, b*91+t*17+r+l);
+        for (std::size_t c = 0; c < 32 + hw::kTileRows + 4; ++c) {
             if (c < 32 && c % 7 != 6) {
                 const auto stream = c % 2 ? StreamId::West(c % 32) : StreamId::East(c % 32);
-                mem->enqueue_instruction(48, c % 2, MemInstruction::Read(c, stream));
+                mem->enqueue_instruction(slice, c % 2, MemInstruction::Read(c, stream));
             }
             tick(*mem, fabric, c % 2 == 0);
             for (const auto& r : mem->read_responses()) {
                 ++responses;
-                assert(r.mem_slice == 48 && r.bank == r.address % 2);
+                assert(r.mem_slice == slice && r.bank == r.address % 2);
                 assert(r.stream.index() == r.address % 32);
-                assert(r.sr_column == (r.address % 2 ? 12 : 13));
-                for (std::size_t l = 0; l < 8; ++l)
+                assert(r.sr_column == (r.address % 2 ? last_group : last_group + 1));
+                for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
                     assert(r.bytes[l] == std::uint8_t(r.bank*91+r.tile*17+r.address+l));
             }
         }

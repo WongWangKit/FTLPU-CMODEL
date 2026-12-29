@@ -33,6 +33,9 @@ int main() try
     require(received.payload==vector.payload && received.vector_tag==91 && link.can_send(),
         "C2C reassembly or credit return failed");
     Ddr4Config config;
+    // This codec test defines an ideal single-beat service calendar.
+    // Bank grant timing is covered separately in ddr_bank_timing_test.
+    config.bank_timing = false;
     config.beat_bytes=beatBytes;config.read_latency_cycles=0;config.write_latency_cycles=0;
     config.read_latency_jitter_cycles=0;config.write_latency_jitter_cycles=0;
     config.transfer_channels=1;

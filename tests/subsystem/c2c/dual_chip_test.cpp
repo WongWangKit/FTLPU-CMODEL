@@ -240,7 +240,7 @@ void test_link_credit_and_serialization()
 
     link.send(vector);
     require(!link.can_send(), "C2C accepted a second vector without credit");
-    for (std::size_t cycle = 0; cycle < 5; ++cycle) {
+    for (std::size_t cycle = 0; cycle + 1 < (hw::kPhysicalVectorBytes + 7)/8 + 2; ++cycle) {
         link.tick();
         require(!link.receive_ready(), "C2C vector arrived before serialization and flight completed");
     }
@@ -254,7 +254,7 @@ void test_link_credit_and_serialization()
 void test_dual_chip_rx_notifies_mem_and_writes_sram()
 {
     constexpr auto kStream = 5U;
-    constexpr auto kSourceSlice = 48U;
+    constexpr auto kSourceSlice = hw::kMemSliceColumns - hw::kMemSlicesPerGroup;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kSourceRow = 23U;
     constexpr auto kTargetRow = 41U;
@@ -281,7 +281,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
                 tile,
                 kSourceRow,
                 lane,
-                static_cast<std::uint8_t>(0x40 + tile * 8 + lane));
+                static_cast<std::uint8_t>(0x40 + tile * hw::kLanesPerTile + lane));
         }
     }
 
@@ -310,7 +310,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     bool observed_sync_wait = false;
     bool observed_sync_release = false;
-    for (std::size_t cycle = 0; cycle < 24; ++cycle) {
+    for (std::size_t cycle = 0; cycle < 16 + 2*hw::kTileRows; ++cycle) {
         system->tick();
         const auto action = destination.icu().mem_iq(target_queue).last_trace().action;
         observed_sync_wait = observed_sync_wait
@@ -322,9 +322,9 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
     require(observed_sync_wait, "destination MEM did not wait on C2C receive");
     require(observed_sync_release, "C2C receive did not notify destination MEM ICU");
     require(source.c2c_endpoint(Hemisphere::East).tx().idle(),
-        "C2C TX did not finish four-tile gather");
+        "C2C TX did not finish all-tile gather");
     require(destination.c2c_endpoint(Hemisphere::West).rx().idle(),
-        "C2C RX did not finish four-tile replay");
+        "C2C RX did not finish all-tile replay");
 
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -349,7 +349,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 void test_dual_hemisphere_endpoints_transfer_in_parallel()
 {
     constexpr auto kStream = 7U;
-    constexpr auto kSourceSlice = 48U;
+    constexpr auto kSourceSlice = hw::kMemSliceColumns - hw::kMemSlicesPerGroup;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kTargetGroup =
         kTargetSlice / hw::kMemSlicesPerGroup;
@@ -384,7 +384,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
                     kSourceRows[source_index],
                     lane,
                     static_cast<std::uint8_t>(
-                        0x20 + source_index * 0x40 + tile * 8 + lane));
+                        0x20 + source_index * 0x40 + tile * hw::kLanesPerTile + lane));
             }
         }
 
@@ -412,7 +412,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
                 kTargetRows[source_index], StreamId::West(kStream)));
     }
 
-    for (std::size_t cycle = 0; cycle < 24; ++cycle) system->tick();
+    for (std::size_t cycle = 0; cycle < 16 + 2*hw::kTileRows; ++cycle) system->tick();
 
     for (std::size_t source_index = 0; source_index < hw::kHemispheres;
          ++source_index) {
@@ -422,7 +422,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
             for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
                 const auto expected = static_cast<std::uint8_t>(
-                    0x20 + source_index * 0x40 + tile * 8 + lane);
+                    0x20 + source_index * 0x40 + tile * hw::kLanesPerTile + lane);
                 require(
                     destination.read_mem_sram_lane_byte(
                         destination_hemisphere,
