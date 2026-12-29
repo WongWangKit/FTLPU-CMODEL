@@ -3,6 +3,7 @@
 #include "ftlpu/core/stream_fabric.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -69,6 +70,10 @@ public:
             enabled_.at(route_id(route_name)) = false;
         }
 
+        // Route IDs refer to a fixed layout. A consumer that owns that
+        // layout can reuse its validated links while these bits are equal.
+        const auto& switches() const noexcept { return enabled_; }
+
         bool enabled(RouteId route) const
         {
             return enabled_.at(route);
@@ -84,7 +89,7 @@ public:
             return it->second;
         }
 
-        std::vector<bool> enabled_{};
+        std::vector<std::uint8_t> enabled_{};
         std::unordered_map<std::string, RouteId> route_names_{};
     };
 

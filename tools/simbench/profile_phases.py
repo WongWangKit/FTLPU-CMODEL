@@ -75,7 +75,11 @@ def instrument(cm, rt):
         ("        program_loader_.tick(cycle_);", "Loader"),
         ("        program_loader_.observe_completion(cycle_);", "Ddr"),
     ])
-    patch(folder/"system/tsp_slice_system.hpp", [
+    system = folder/"system/tsp_slice_system.hpp"
+    route = ("                stage_selected_links(hemisphere, fabric);"
+             if "stage_selected_links(" in system.read_text()
+             else "                stream_layout_.topology.stage_active_routes(")
+    patch(system, [
         ("        dispatch_phase(sinks);", "Dispatch"),
         ("        if (compute_frozen_) {\n            // Leave command",
          "@simtime::stats.mode = compute_frozen_?2:unsigned(icu_.compute_enabled()); ++simtime::stats.counts[simtime::stats.mode];"),
@@ -84,7 +88,7 @@ def instrument(cm, rt):
         ("            mxm_phase(sinks);", "MxmOutput"),
         ("            vxm_phase(sinks);", "Vector"),
         ("                if (c2cs_[hemisphere].has_value()) {\n                    evaluate_c2c", "@simtime::stats.stop(simtime::Mem);"),
-        ("                stream_layout_.topology.stage_active_routes(", "@simtime::stats.stop(simtime::C2c);"),
+        (route, "@simtime::stats.stop(simtime::C2c);"),
         ("                fabric.commit_cycle();", "SR"),
         ("        end_cycle_phase();", "Dma"),
     ])

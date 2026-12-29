@@ -747,6 +747,24 @@ private:
         phase_ = CyclePhase::VxmEvaluated;
     }
 
+    // The system owns its immutable topology. Selections are externally
+    // mutable (even by assignment), so compare the actual switch vector.
+    // Rebuild in route order and publish only a fully validated selection.
+    void stage_selected_links(std::size_t hemisphere, StreamRegisterFabric& fabric)
+    {
+        if (fabric.column_count() != stream_layout_.topology.column_count())
+            throw std::invalid_argument("stream fabric column count does not match topology");
+        auto& cache = route_cache_[hemisphere];
+        const auto& selection = active_stream_routes_[hemisphere];
+        if (!cache.valid || cache.switches != selection.switches()) {
+            auto links = stream_layout_.topology.active_links(selection);
+            cache.switches = selection.switches();
+            cache.links = std::move(links);
+            cache.valid = true;
+        }
+        fabric.stage_links(cache.links);
+    }
+
     void mem_sxm_commit_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::VxmEvaluated, "committing MEM and SXM");
@@ -768,8 +786,7 @@ private:
                 if (c2cs_[hemisphere].has_value()) {
                     evaluate_c2c(hemisphere, fabric);
                 }
-                stream_layout_.topology.stage_active_routes(
-                    fabric, active_stream_routes_[hemisphere]);
+                stage_selected_links(hemisphere, fabric);
                 fabric.commit_cycle();
 
                 if (sinks.mem != nullptr) {
@@ -1323,6 +1340,12 @@ private:
     StreamLayout stream_layout_;
     std::array<StreamTopology::RouteSelection, hw::kHemispheres>
         active_stream_routes_;
+    struct ActiveRoutes {
+        std::vector<std::uint8_t> switches;
+        std::vector<StreamRegisterFabric::Link> links;
+        bool valid{};
+    };
+    std::array<ActiveRoutes, hw::kHemispheres> route_cache_{};
     std::array<MemArrayModel, hw::kHemispheres> mems_;
     std::array<StreamRegisterFabric, hw::kHemispheres> streams_;
     VxmSlice vxm_{};

@@ -82,6 +82,25 @@ int main()
     assert(forwarded.valid);
     assert(forwarded.data == 62);
 
+    // A retained reference may mutate or replace the selection between
+    // edges. No controller reset or topology reconstruction is required.
+    auto& selected = system.stream_route_selection(ftlpu::Hemisphere::East);
+    auto normal = selected;
+    auto disabled = normal;
+    disabled.disable("main.forward.0");
+    for (unsigned i = 0; i < 17; ++i) {
+        if (i % 4 == 0) selected = disabled;
+        if (i % 4 == 1) selected = normal;
+        if (i % 4 == 2) selected.disable("main.forward.0");
+        if (i % 4 == 3) selected.enable("main.forward.0");
+        auto& f = system.stream_fabric(ftlpu::Hemisphere::East);
+        f.initialize_cell(0, 0, 0, system_stream, ftlpu::StreamCell::Valid(i + 80));
+        system.tick({});
+        const auto cell = f.cell(1, 0, 0, system_stream);
+        if (cell.valid != bool(i % 2) || (cell.valid && cell.data != i + 80))
+            throw std::logic_error("stale selection after switch edit");
+    }
+
     ftlpu::StreamTopology topology;
     const auto tx_out = topology.add_column("tx.out");
     const auto dst_out = topology.add_column("dst.out");
