@@ -470,6 +470,16 @@ private:
           __builtin_prefetch(next.coeff[4], 0, 3);
         }
       }
+      // A replacement weight consumes the old row before depositing the
+      // new one. Warm the host line for that port too, even when the other
+      // buffer is computing. Observe only previous-edge valid ports.
+      if (col >= 4) {
+        const auto& arriving = row[col-4].weight;
+        if (arriving.valid) {
+          const auto& target = weights[col-3][arriving.buffer];
+          __builtin_prefetch(target.data.data() + 16*((target.head + 15)&15), 1, 3);
+        }
+      }
       auto& cell = row[col];
       cell.tick(weights[col], line.at(col),
                 col ? row[col-1].weight : load,

@@ -129,8 +129,9 @@ public:
     for (auto& d:dots_) d.mask = 0;
     for (auto& p:adds_) p.mask = 0;
   }
-  bool activation_valid{};
+  // The 32-byte weight port starts at the cache-line aligned pipe base.
   WeightPort weight;
+  bool activation_valid{};
   bool fault{};
 
   __attribute__((always_inline))
