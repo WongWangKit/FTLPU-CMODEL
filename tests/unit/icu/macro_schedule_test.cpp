@@ -27,6 +27,26 @@ try {
             q.prefetch_raw_macro();
         }
     };
+    // Empty native queues still expose every RUN edge and retain their
+    // exact current cycle on any number of intervening HOLD edges.
+    Queue empty;
+    for (unsigned i = 0; i < 64; ++i) {
+        require(!empty.dispatch_next() && empty.last_trace().cycle == i &&
+                empty.last_trace().action == IcuQueueAction::Idle,
+                "empty native clock diverged");
+        empty.hold_compute_cycle();
+        empty.hold_compute_cycle();
+        require(empty.last_trace().cycle == i + 1 && empty.cycle() == i + 1 &&
+                empty.last_trace().action == IcuQueueAction::ProgramPaused &&
+                !empty.last_trace().issue_pc && !empty.last_trace().fetch_completed_pc,
+                "empty native queue failed to hold");
+    }
+    empty.reset();
+    empty.append_program(MemInstruction::Read(33, 0));
+    auto firstAfterReset = empty.dispatch_next();
+    require(firstAfterReset && firstAfterReset->address == 33 && !empty.dispatch_next() &&
+            !empty.last_trace().issue_pc && empty.cycle() == 2,
+            "empty cache survived replacement or retained issue");
     Queue queue;
     queue.push_macro(IcuMacroSchedule {
         3, 3, 2, 1, 2, 8, 16,

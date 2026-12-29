@@ -429,6 +429,7 @@ public:
     void reset_execution()
     {
         inactive_until_ = wait_samples_ = 0;
+        drained_native_ = false;
         statistics_visible_ = false;
         iq_.clear();
         iq_pcs_.clear();
@@ -1058,6 +1059,14 @@ public:
     // decoder FSMs, loop state and logical deadlines are held.
     void hold_compute_cycle()
     {
+        // Both quiet predicates exclude pending fetches and notification
+        // ages. HOLD clocks neither the parser nor the logical issue time.
+        if (configured_ && (drained_native_ || cycle_ < inactive_until_)) {
+            notify_emitted_ = false;
+            if (last_trace_.action != IcuQueueAction::ProgramPaused)
+                begin_trace(IcuQueueAction::ProgramPaused);
+            return;
+        }
         ensure_configured();
         notify_emitted_ = false;
         begin_trace(IcuQueueAction::ProgramPaused);
@@ -1144,6 +1153,15 @@ public:
 
     std::optional<FuncInstruction> tick()
     {
+        if (drained_native_ && configured_) {
+            // Only the public RUN clock changes. A previously paused queue
+            // must clear the hold record on the first resumed edge.
+            if (last_trace_.action != IcuQueueAction::Idle)
+                begin_trace(IcuQueueAction::Idle);
+            notify_emitted_ = false;
+            last_trace_.cycle = cycle_++;
+            return std::nullopt;
+        }
         // A fixed point has no IQ traffic, control boundaries, notifications
         // or outstanding decoder requests. Keep both clocks and the public
         // edge trace live, even when there is no issue or admission to test.
@@ -1171,6 +1189,11 @@ public:
         finish_trace();
         age_synchronized_notifications();
         ++cycle_;
+        // This local program cannot change after launch. Do not establish
+        // the fixed point until all repeats, returns, and sync tokens drain.
+        if (last_trace_.action == IcuQueueAction::Idle && !task_owned_ &&
+            done() && synchronized_notifications_.empty())
+            drained_native_ = true;
         return result;
     }
 
@@ -1224,6 +1247,7 @@ public:
     void notify(std::size_t synchronization_tag)
     {
         inactive_until_ = 0;
+        drained_native_ = false;
         synchronized_notifications_.push_back(
             TaggedNotification {synchronization_tag, 0});
     }
@@ -3163,7 +3187,7 @@ private:
     std::size_t cycle_{0}, inactive_until_{0}, queue_control_physical_cycles_{0};
     mutable std::size_t wait_samples_{0};
     mutable bool statistics_visible_{false};
-    bool configured_{false}, notify_emitted_{false};
+    bool configured_{false}, notify_emitted_{false}, drained_native_{false};
     IcuQueueCycleTrace last_trace_{};
     bool task_owned_{},task_running_{},task_preparing_{},task_output_queue_{};
     MacroTaskParameters task_parameters_{};
