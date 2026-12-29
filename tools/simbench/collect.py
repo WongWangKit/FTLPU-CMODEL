@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import struct
+import shlex
+from standalone import project
 from collections import defaultdict
 from pathlib import Path
 
@@ -150,6 +152,61 @@ def compare_edges(before, after):
                 index += len(x)//fmt.size
     return index
 
+def verify_fixture(root):
+    image = root/"fixtures/image"
+    chain = json.loads((image/"chain.json").read_bytes())
+    for name, digest in chain["sources"].items():
+        path = (image/name).resolve()
+        require(path.is_relative_to(image) and file_hash(path) == digest, f"changed fixture {path}")
+    # Check each bound model file against the per-package digest as well.
+    for p in chain["parts"]:
+        require(chain["sources"][p["key"]+"/model.ftlpum"] == p["package"], p["key"])
+    standalone = root/"fixtures/standalone"
+    views = project(image, standalone, verify=True) if standalone.is_dir() else {}
+    return dict(source_files=len(chain["sources"]), standalone=views)
+
+
+def invocation(root, run, program, control, cases):
+    # Match both the command recorded by the launcher and the command
+    # actually timed by GNU time. Preserve the early runs without context.txt.
+    arg = [program, "--package"]
+    clip = len(cases)==1 and cases[0]["name"] in ("attention","ffn")
+    for p in cases:
+        k = p["key"]
+        inputs = str(root/"fixtures/standalone"/(p["name"]+".txt")) if clip else k+"/launch.txt"
+        arg.extend([k+"/model.ftlpum", inputs, str(run/k)])
+    require(shlex.split(control[6])==arg, f"launcher arguments {run}")
+    line = (run/"time.txt").read_text().splitlines()[0]
+    cmd = re.fullmatch(r'\s*Command being timed: "(.*)"', line)
+    require(cmd, f"missing command {run}")
+    argv = cmd[1].split()
+    require(argv[:2]==["taskset","-c"] and argv[3:]==arg, f"timer arguments {run}")
+    return argv[2]
+
+
+def trace_files(path, mode, packages, final):
+    # Also enumerate by *name*. Some shared NFS mounts served stale
+    # readdir results after creating these subdirectories. Read the
+    # expected files directly and keep all extra files in the digest.
+    files = {f for f in path.rglob("*") if f.is_file() and f.name != "output0.bin"}
+    if packages > 1:
+        files.add(path/"actual.ddr_handoff.tsv")
+        if mode == "full" and not final:
+            files.add(path/"actual.ddr_store_icu.tsv")
+    if mode == "full":
+        files.update((path/"runtime.pipeline.csv", path/"task0/actual.runtime.ftlpu"))
+        pre = path/"task0/actual.pre_execution"
+        n = 0
+        while (pre/f"pre_execution_{n}.ftlpu").is_file():
+            files.add(pre/f"pre_execution_{n}.ftlpu")
+            n += 1
+        if pre.is_dir():
+            require(n and sum(f.parent == pre for f in files) == n, f"pre-execution images {path}")
+    else:
+        require(not (path/"task0/actual.runtime.ftlpu").exists(), f"unexpected ICU file {path}")
+    return files
+
+
 def read_run(root, run, chain, old):
     logs = (run/"run.log").read_text()
     control = (run/"control").read_text().splitlines()
@@ -175,9 +232,13 @@ def read_run(root, run, chain, old):
                 load=control[4].split("load average:")[-1].strip(), started=control[1],
                 cfg=file_hash(cfg),runner=control[0].split()[0], pages=len(pages),
                 page_log=sha(("\n".join(pages)+"\n").encode()),packages=[],**timings(run/"time.txt"))
+    cpu_set = invocation(root, run, program, control, cases)
+    info["affinity"] = cpu_set
     if (run/"context.txt").exists():
         s,m,info["affinity"],tag,case,threads=(run/"context.txt").read_text().splitlines()
-        require(s==stage and m==mode and run.name==tag, "run context")
+        expected = test if solo and test in ("attention","ffn") else str(len(jobs))
+        require((s,m,tag,case,info["affinity"]) == (stage,mode,run.name,expected,cpu_set),
+                f"run context {run}")
         info["threads"]=int(threads)
     else:
         info["threads"]=1
@@ -201,9 +262,7 @@ def read_run(root, run, chain, old):
         info["packages"].append(step)
         cap=path/"runtime.pipeline.csv"
         require(cap.exists()==(mode=="full"), f"mode {path}")
-        for f in path.rglob("*"):
-            if not f.is_file() or f.name=="output0.bin":
-                continue
+        for f in trace_files(path, mode, len(jobs), i+1 == len(jobs)):
             captures[f.relative_to(run).as_posix()] = file_hash(f)
         if mode=="full":
             require((path/"task0/actual.runtime.ftlpu").is_file(), f"missing ICU image {path}")
@@ -223,14 +282,16 @@ def read_run(root, run, chain, old):
     return info
 
 
-def collect(root, path, tags):
+def collect(root, path, tags, verify_sources=False):
     manifest=root/"fixtures/image/chain.json"
     chain=json.loads(manifest.read_bytes())
+    evidence=verify_fixture(root) if verify_sources else None
     old=json.loads(path.read_bytes()) if path.exists() else {}
+    if old.get("chain") != file_hash(manifest): old={}
     records=[]
-    for run in sorted((root/"runs").iterdir()):
-        if not run.is_dir() or run.name not in tags:
-            continue
+    for tag in sorted(set(tags)):
+        require(re.fullmatch(r"[a-zA-Z0-9_-]+", tag), tag)
+        run = root/"runs"/tag
         if not (run/"exit").exists():
             continue
         require((run/"exit").read_text().strip()=="0", f"failed {run}")
@@ -255,6 +316,7 @@ def collect(root, path, tags):
             r["speedup"]=round(before["seconds"]/r["seconds"],4)
         r["baseline"]=before["name"]
     data=dict(chain=file_hash(manifest),runs=records)
+    if evidence: data["evidence"]=evidence
     tmp=path.with_suffix(".partial")
     tmp.write_text(json.dumps(data,indent=2,allow_nan=False)+"\n")
     tmp.replace(path)
@@ -268,5 +330,7 @@ if __name__=="__main__":
     parser.add_argument("path",type=Path)
     parser.add_argument("tags",nargs="+")
     parser.add_argument("--root",type=Path,default=Path("."))
+    parser.add_argument("--verify-sources",action="store_true",
+                        help="verify every frozen file and reconstruct the independent DDR inputs")
     args=parser.parse_args()
-    collect(args.root.resolve(),args.path,args.tags)
+    collect(args.root.resolve(),args.path,args.tags,args.verify_sources)
