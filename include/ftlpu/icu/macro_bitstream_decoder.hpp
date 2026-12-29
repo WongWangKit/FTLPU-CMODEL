@@ -378,33 +378,19 @@ private:
         std::uint64_t read(
             std::size_t offset, std::size_t width) const
         {
-            if (width > 64 || offset + width > kMaxDdbPayloadBits)
+            if (width > 64 || offset > kMaxDdbPayloadBits - width)
                 throw std::logic_error("invalid packed DDB read");
-            std::uint64_t result = 0;
-            for (std::size_t bit = 0; bit < width; ++bit) {
-                const auto position = offset + bit;
-                if (((words[position / 64] >> (position % 64)) & 1u)
-                    != 0)
-                    result |= std::uint64_t{1} << bit;
-            }
-            return result;
+            return icu_packed::read(words, offset, width);
         }
 
         void write(std::size_t offset, std::size_t width,
             std::uint64_t value)
         {
-            if (width > 64 || offset + width > kMaxDdbPayloadBits
+            if (width > 64 || offset > kMaxDdbPayloadBits - width
                 || (width < 64 && width != 0
                     && value >= (std::uint64_t{1} << width)))
                 throw std::logic_error("invalid packed DDB write");
-            for (std::size_t bit = 0; bit < width; ++bit) {
-                const auto position = offset + bit;
-                const auto mask = std::uint64_t{1} << (position % 64);
-                if (((value >> bit) & 1u) != 0)
-                    words[position / 64] |= mask;
-                else
-                    words[position / 64] &= ~mask;
-            }
+            icu_packed::write(words, offset, width, value);
         }
     };
 
@@ -455,14 +441,14 @@ private:
                 throw std::invalid_argument(
                     "Macro decode request exceeds the aligned window");
             if (offset + width > valid_bits_) return std::nullopt;
-            std::uint64_t result = 0;
-            for (std::size_t bit = 0; bit < width; ++bit) {
-                const auto absolute = head_bit_offset_ + offset + bit;
-                const auto word = absolute / WordBits;
-                const auto word_bit = absolute % WordBits;
-                if (words_[word].bit(word_bit))
-                    result |= std::uint64_t{1} << bit;
-            }
+            const auto address = head_bit_offset_ + offset;
+            const auto bit = address % WordBits;
+            const auto first = std::min(width, WordBits - bit);
+            if (width == 0) return 0;
+            auto result = icu_packed::read(words_[address / WordBits].lanes, bit, first);
+            if (width != first)
+                result |= icu_packed::read(words_[address / WordBits + 1].lanes,
+                    0, width - first) << first;
             return result;
         }
 
@@ -471,13 +457,7 @@ private:
             AlignedWindow result;
             result.valid_bits = std::min(
                 {valid_bits_, DecodeWindowBits, std::size_t{64}});
-            for (std::size_t bit = 0; bit < result.valid_bits; ++bit) {
-                const auto absolute = head_bit_offset_ + bit;
-                const auto word = absolute / WordBits;
-                const auto word_bit = absolute % WordBits;
-                if (words_[word].bit(word_bit))
-                    result.bits |= std::uint64_t{1} << bit;
-            }
+            result.bits = *peek(result.valid_bits);
             return result;
         }
 
@@ -816,20 +796,26 @@ private:
         ++statistics_.cycles;
         waiting_for_bits_ = false;
         decoder_active_this_cycle_ = false;
-        commit_ready_fetch();
-
-        auto admitted = expand_and_admit(
-            current_cycle, active_occupancy, active_capacity,
-            earliest_active_release_cycle);
-        // Delta apply (D1) runs before stream decode (D0), allowing delta_q to
-        // pop and refill in one cycle without a bypass into the apply datapath.
-        if(binding_descriptor_)tick_binding();
-        else {
-            apply_delta_queue();
-            if(!binding_descriptor_)parser_step();
+        std::optional<DecodedContext> admitted;
+        // An exhausted fetch/parser can still have an admission due or a
+        // response in flight. Do not suppress either, or occupancy accounting.
+        if (state_ != State::Done || binding_descriptor_ || delta_queue_
+            || !pending_fetches_.empty() || fetch_issue_cooldown_) {
+            commit_ready_fetch();
+            admitted = expand_and_admit(current_cycle, active_occupancy,
+                active_capacity, earliest_active_release_cycle);
+            // D1 pops before D0 can refill the delta queue on the same edge.
+            if (binding_descriptor_) tick_binding();
+            else {
+                apply_delta_queue();
+                if (!binding_descriptor_) parser_step();
+            }
+            begin_fetch_if_possible();
+            age_pending_fetches();
+        } else if (ddb_size_) {
+            admitted = expand_and_admit(current_cycle, active_occupancy,
+                active_capacity, earliest_active_release_cycle);
         }
-        begin_fetch_if_possible();
-        age_pending_fetches();
 
         if (waiting_for_bits_) {
             ++statistics_.bit_wait_cycles;
@@ -1589,8 +1575,6 @@ private:
         auto& slot = ddb_head();
         auto& payload = slot.payload;
         const auto layout = ddb_field_layout();
-        const auto next_context_index = ddb_next_context_index(payload);
-        const auto run_count = ddb_run_count(payload);
         const bool ignore_timing =
             current_cycle == std::numeric_limits<std::size_t>::max();
         const auto start_cycle = static_cast<std::size_t>(payload.read(
@@ -1620,6 +1604,8 @@ private:
             return std::nullopt;
         }
 
+        const auto next_context_index = ddb_next_context_index(payload);
+        const auto run_count = ddb_run_count(payload);
         auto result = DecodedContext{
             slot.sidecar.first_record_index + next_context_index,
             unpack_ddb_schedule(payload, start_cycle),

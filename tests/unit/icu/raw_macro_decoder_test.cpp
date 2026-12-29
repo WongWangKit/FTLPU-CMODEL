@@ -2,6 +2,8 @@
 #include "ftlpu/system/icu.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -107,10 +109,38 @@ ftlpu::IcuMacroDecoderStatistics decode_statistics(
     return decoder.statistics();
 }
 
+template<class Word>
+void packed_fields()
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    std::array<Word, 256 / bits> lanes{};
+    for (std::size_t w = 0; w < lanes.size(); ++w)
+        lanes[w] = static_cast<Word>(0x54327610fedcba98ULL * (1 + 2*w));
+    auto reference = lanes;
+    for (std::size_t start = 0; start <= 256; ++start)
+        for (std::size_t n = 0; n <= 64 && n + start <= 256; ++n) {
+            const auto value = 0x6364136223846793ULL * (n + start * 71);
+            std::uint64_t expected = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                auto& lane = reference[(start + i) / bits];
+                const Word flag = Word{1} << ((start + i) % bits);
+                if (lane & flag) expected |= std::uint64_t{1} << i;
+                if ((value >> i) & 1) lane |= flag;
+                else lane &= ~flag;
+            }
+            require(ftlpu::icu_packed::read(lanes, start, n) == expected,
+                "packed field read differs from scalar bits");
+            ftlpu::icu_packed::write(lanes, start, n, value);
+            require(reference == lanes, "packed write damaged adjacent bits");
+        }
+}
+
 } // namespace
 
 int main()
 try {
+    packed_fields<std::uint32_t>();
+    packed_fields<std::uint64_t>();
     using namespace ftlpu;
     // One compressed run, two task snapshots. Binding must not feed back into
     // the original operand delta chain, and every binding scan costs cycles.

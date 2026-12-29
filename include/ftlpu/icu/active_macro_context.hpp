@@ -2,6 +2,7 @@
 
 #include "ftlpu/core/instruction_codec.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,53 @@
 #include <type_traits>
 
 namespace ftlpu {
+
+// Word operations on little-bit-numbered RAM payloads. The checked callers
+// limit fields to 64 bits, including fields spanning three 32-bit lanes.
+// No byte loads or type punning, so host endianness and alignment are immaterial.
+namespace icu_packed {
+
+inline constexpr std::uint64_t mask(std::size_t width) noexcept
+{
+    return width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+}
+
+template<class Word, std::size_t N>
+inline std::uint64_t read(const std::array<Word, N>& data,
+    std::size_t offset, std::size_t width) noexcept
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    static_assert(std::is_unsigned_v<Word> && (bits == 32 || bits == 64));
+    std::uint64_t value = 0;
+    for (std::size_t done = 0; done < width;) {
+        const std::size_t bit = offset % bits;
+        const auto n = std::min(width - done, bits - bit);
+        const auto lane = data[offset / bits] >> bit;
+        value |= (lane & mask(n)) << done;
+        offset += n;
+        done += n;
+    }
+    return value;
+}
+
+template<class Word, std::size_t N>
+inline void write(std::array<Word, N>& data, std::size_t offset,
+    std::size_t width, std::uint64_t value) noexcept
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    static_assert(std::is_unsigned_v<Word> && (bits == 32 || bits == 64));
+    for (std::size_t done = 0; done < width;) {
+        const std::size_t bit = offset % bits;
+        const auto n = std::min(width - done, bits - bit);
+        const auto field = mask(n) << bit;
+        auto& lane = data[offset / bits];
+        lane = static_cast<Word>((lane & ~field) | (((value >> done) << bit) & field));
+        offset += n;
+        done += n;
+    }
+}
+
+} // namespace icu_packed
 
 // Physical Active Context RAM entry. Bit numbering is little-endian within
 // each 32-bit word and the entry is always exactly eight words wide.
@@ -21,31 +69,17 @@ struct IcuPackedActiveMacroContext256 {
 
     std::uint64_t read(std::size_t offset, std::size_t width) const
     {
-        if (width > 64 || offset + width > bit_count)
+        if (width > 64 || offset > bit_count - width)
             throw std::logic_error("invalid packed Active Context read");
-        std::uint64_t result = 0;
-        for (std::size_t bit = 0; bit < width; ++bit) {
-            const auto position = offset + bit;
-            result |= static_cast<std::uint64_t>(
-                (words[position / 32] >> (position % 32)) & 1u) << bit;
-        }
-        return result;
+        return icu_packed::read(words, offset, width);
     }
 
     void write(std::size_t offset, std::size_t width, std::uint64_t value)
     {
-        if (width > 64 || offset + width > bit_count
+        if (width > 64 || offset > bit_count - width
             || (width < 64 && (value >> width) != 0))
             throw std::logic_error("invalid packed Active Context write");
-        for (std::size_t bit = 0; bit < width; ++bit) {
-            const auto position = offset + bit;
-            const auto mask = std::uint32_t{1} << (position % 32);
-            auto& word = words[position / 32];
-            if (((value >> bit) & 1u) != 0)
-                word |= mask;
-            else
-                word &= ~mask;
-        }
+        icu_packed::write(words, offset, width, value);
     }
 };
 

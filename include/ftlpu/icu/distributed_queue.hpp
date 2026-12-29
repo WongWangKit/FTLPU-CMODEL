@@ -447,6 +447,7 @@ public:
         if (active_macro_storage_)
             for (auto& context : *active_macro_storage_) context.reset();
         active_macro_count_ = 0;
+        next_macro_issue_ = no_macro_issue;
         macro_remaining_points_ = 0;
         peak_active_macros_ = 0;
         synchronized_instruction_.reset();
@@ -2944,6 +2945,7 @@ private:
             * macro.schedule.outer_count;
         *slot = ActiveMacroSlot{
             std::move(payload), pc, admission_cycle};
+        next_macro_issue_ = std::min(next_macro_issue_, slot->issue_cycle());
         ++active_macro_count_;
         peak_active_macros_ = std::max(
             peak_active_macros_, active_macro_count_);
@@ -2951,10 +2953,13 @@ private:
 
     std::optional<FuncInstruction> issue_active_macro()
     {
-        if (active_macro_count_ == 0) {
+        if (active_macro_count_ == 0 || cycle_ < next_macro_issue_) {
             last_trace_.action = IcuQueueAction::MacroWait;
             return std::nullopt;
         }
+        // Keep only a lower bound for the next issue. A due edge still checks
+        // all valid slots for overlaps and late or illegal issues.
+        auto next = no_macro_issue;
         std::optional<std::size_t> selectedSlot;
         for (std::size_t slot = 0; slot < MacroContextDepth; ++slot) {
             const auto& active = (*active_macro_storage_)[slot];
@@ -2962,7 +2967,10 @@ private:
             if (active.issue_cycle() < cycle_)
                 throw StaticScheduleError(
                     "ICU macro expansion missed an issue cycle");
-            if (active.issue_cycle() != cycle_) continue;
+            if (active.issue_cycle() != cycle_) {
+                next = std::min(next, active.issue_cycle());
+                continue;
+            }
             if (selectedSlot.has_value())
                 throw StaticScheduleError(
                     "overlapping ICU macros issue on the same queue cycle");
@@ -2970,6 +2978,7 @@ private:
         }
 
         if (!selectedSlot.has_value()) {
+            next_macro_issue_ = next;
             last_trace_.action = IcuQueueAction::MacroWait;
             return std::nullopt;
         }
@@ -2986,6 +2995,7 @@ private:
         const bool complete = ActiveMacroCodec::advance_after_issue(due);
         if (!complete) {
             dueSlot.payload = ActiveMacroCodec::pack(due);
+            next = std::min(next, dueSlot.issue_cycle());
         } else if (raw_macro_mode_ && static_cast<bool>(macro_decoder_)) {
             macro_decoder_->record_context_completion(
                 dueSlot.admission_cycle, cycle_);
@@ -2994,6 +3004,7 @@ private:
             dueSlot.reset();
             --active_macro_count_;
         }
+        next_macro_issue_ = next;
         return result;
     }
 
@@ -3001,7 +3012,7 @@ private:
     {
         // Active Context RAM is shallow in hardware; this models the parallel
         // minimum reduction across its statically known release-cycle fields.
-        if (active_macro_count_ == 0) return std::nullopt;
+        if (active_macro_count_ < MacroContextDepth) return std::nullopt;
         std::optional<std::size_t> result;
         for (const auto& active : *active_macro_storage_) {
             if (!active.valid()) continue;
@@ -3043,6 +3054,9 @@ private:
     // allocation is a host-model detail that keeps dormant queue objects
     // small and does not model dynamically sized hardware.
     std::unique_ptr<ActiveMacroStorage> active_macro_storage_{};
+    static constexpr std::size_t no_macro_issue =
+        std::numeric_limits<std::size_t>::max();
+    std::size_t next_macro_issue_{no_macro_issue};
     std::size_t active_macro_count_{0};
     std::size_t macro_remaining_points_{0};
     std::size_t peak_active_macros_{0};
