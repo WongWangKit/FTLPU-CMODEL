@@ -79,6 +79,44 @@ const auto kMemExtendedImage = mem_fixture(Fixture::Extended);
 const auto kMemCompactEscapeImage = mem_fixture(Fixture::CompactEscape);
 const auto kMemWideEscapeImage = mem_fixture(Fixture::WideEscape);
 
+template <std::size_t Depth>
+void compare_waits()
+{
+    using namespace ftlpu;
+    using Decoder = IcuMacroV1Decoder<MemInstruction, 96, 2, 3, 64, Depth, 8, 1>;
+    for (auto shape : {Fixture::Dictionary, Fixture::CompactEscape, Fixture::WideEscape}) {
+        auto image = mem_fixture(shape);
+        // Put the first run well beyond the finite decode-ahead boundary.
+        if (shape == Fixture::Dictionary) image[1].lanes[1] += 160u << 7;
+        else image[1].lanes[0] += 160u << 3;
+        Decoder reference(IcuMacroQueueKind::Mem, image);
+        Decoder replay(IcuMacroQueueKind::Mem, image);
+        std::size_t hits = 0;
+        for (std::size_t t = 0; t < 400; ++t) {
+            if (t % 13 == 2) {
+                reference.hold_cycle();
+                replay.hold_cycle();
+            }
+            const auto cycle = t + (shape == Fixture::WideEscape && t > 200 ? 4999910 : 0);
+            const auto occupancy = t % 4;
+            auto a = reference.tick(cycle, occupancy, 3);
+            const bool idle = replay.try_tick_stalled(cycle, occupancy, 3);
+            auto b = idle ? std::nullopt : replay.tick(cycle, occupancy, 3);
+            hits += idle;
+            require(a.has_value() == b.has_value() && (!a ||
+                (a->instruction.address == b->instruction.address &&
+                 a->record_index == b->record_index && a->admission_cycle == b->admission_cycle)),
+                "cached decoder changed an admission");
+            require(reference.statistics() == replay.statistics() &&
+                reference.done() == replay.done() && reference.primed() == replay.primed() &&
+                reference.ddb_occupancy() == replay.ddb_occupancy() &&
+                reference.reservoir_occupancy_bits() == replay.reservoir_occupancy_bits(),
+                "cached decoder changed a counter or HOLD response");
+        }
+        require(hits > 150 && replay.done(), "raw decoder did not exercise a long static wait");
+    }
+}
+
 std::vector<ftlpu::DecodedIcuMacroContext<ftlpu::MemInstruction>>
 decode_mem_image(const std::vector<ftlpu::IcuRawImemWord96>& image)
 {
@@ -139,6 +177,8 @@ void packed_fields()
 
 int main()
 try {
+    compare_waits<1>();
+    compare_waits<8>();
     packed_fields<std::uint32_t>();
     packed_fields<std::uint64_t>();
     using namespace ftlpu;

@@ -447,6 +447,8 @@ public:
         if (active_macro_storage_)
             for (auto& context : *active_macro_storage_) context.reset();
         active_macro_count_ = 0;
+        last_issue_slot_ = MacroContextDepth;
+        release_cache_.reset();
         next_macro_issue_ = no_macro_issue;
         macro_remaining_points_ = 0;
         peak_active_macros_ = 0;
@@ -2078,9 +2080,10 @@ private:
         // decoded in this cycle is written afterwards and becomes visible on
         // the next cycle, matching a one-write-port context RAM without bypass.
         auto result = issue_active_macro();
-        accept_decoded_macro(macro_decoder_->tick(
-            cycle_, active_macro_count_, MacroContextDepth,
-            earliest_active_macro_release_cycle()), true);
+        if (!macro_decoder_->try_tick_stalled(cycle_, active_macro_count_, MacroContextDepth))
+            accept_decoded_macro(macro_decoder_->tick(
+                cycle_, active_macro_count_, MacroContextDepth,
+                earliest_active_macro_release_cycle()), true);
 
         finish_trace();
         queue_controls_.end_cycle();
@@ -2946,6 +2949,8 @@ private:
         *slot = ActiveMacroSlot{
             std::move(payload), pc, admission_cycle};
         next_macro_issue_ = std::min(next_macro_issue_, slot->issue_cycle());
+        competing_issue_ = 0;  // Admission can create a new conflict.
+        release_cache_.reset();
         ++active_macro_count_;
         peak_active_macros_ = std::max(
             peak_active_macros_, active_macro_count_);
@@ -2961,20 +2966,30 @@ private:
         // all valid slots for overlaps and late or illegal issues.
         auto next = no_macro_issue;
         std::optional<std::size_t> selectedSlot;
-        for (std::size_t slot = 0; slot < MacroContextDepth; ++slot) {
-            const auto& active = (*active_macro_storage_)[slot];
-            if (!active.valid()) continue;
-            if (active.issue_cycle() < cycle_)
-                throw StaticScheduleError(
-                    "ICU macro expansion missed an issue cycle");
-            if (active.issue_cycle() != cycle_) {
-                next = std::min(next, active.issue_cycle());
-                continue;
+        // A repeat can own the issue port for many edges. Its competitors
+        // cannot advance while it owns the port. The first possible tie,
+        // a missed cycle, or any new admission forces the full comparison.
+        if (last_issue_slot_ != MacroContextDepth && cycle_ < competing_issue_
+            && (*active_macro_storage_)[last_issue_slot_].issue_cycle() == cycle_) {
+            selectedSlot = last_issue_slot_;
+            next = competing_issue_;
+        } else {
+            for (std::size_t slot = 0; slot < MacroContextDepth; ++slot) {
+                const auto& active = (*active_macro_storage_)[slot];
+                if (!active.valid()) continue;
+                const auto issue = active.issue_cycle();
+                if (issue < cycle_)
+                    throw StaticScheduleError(
+                        "ICU macro expansion missed an issue cycle");
+                if (issue != cycle_) {
+                    next = std::min(next, issue);
+                    continue;
+                }
+                if (selectedSlot.has_value())
+                    throw StaticScheduleError(
+                        "overlapping ICU macros issue on the same queue cycle");
+                selectedSlot = slot;
             }
-            if (selectedSlot.has_value())
-                throw StaticScheduleError(
-                    "overlapping ICU macros issue on the same queue cycle");
-            selectedSlot = slot;
         }
 
         if (!selectedSlot.has_value()) {
@@ -2983,7 +2998,8 @@ private:
             return std::nullopt;
         }
         auto& dueSlot = (*active_macro_storage_)[*selectedSlot];
-        auto due = ActiveMacroCodec::unpack(dueSlot.payload);
+        auto due = *selectedSlot == last_issue_slot_
+            ? last_issue_state_ : ActiveMacroCodec::unpack(dueSlot.payload);
         auto result = due.instruction;
         last_dispatched_ = result;
         last_dispatched_pc_ = dueSlot.pc;
@@ -2995,6 +3011,9 @@ private:
         const bool complete = ActiveMacroCodec::advance_after_issue(due);
         if (!complete) {
             dueSlot.payload = ActiveMacroCodec::pack(due);
+            last_issue_state_ = due;
+            last_issue_slot_ = *selectedSlot;
+            competing_issue_ = next;
             next = std::min(next, dueSlot.issue_cycle());
         } else if (raw_macro_mode_ && static_cast<bool>(macro_decoder_)) {
             macro_decoder_->record_context_completion(
@@ -3002,6 +3021,8 @@ private:
         }
         if (complete) {
             dueSlot.reset();
+            last_issue_slot_ = MacroContextDepth;
+            release_cache_.reset();
             --active_macro_count_;
         }
         next_macro_issue_ = next;
@@ -3013,6 +3034,7 @@ private:
         // Active Context RAM is shallow in hardware; this models the parallel
         // minimum reduction across its statically known release-cycle fields.
         if (active_macro_count_ < MacroContextDepth) return std::nullopt;
+        if (release_cache_) return release_cache_;
         std::optional<std::size_t> result;
         for (const auto& active : *active_macro_storage_) {
             if (!active.valid()) continue;
@@ -3021,6 +3043,7 @@ private:
                 ? std::min(*result, release)
                 : std::optional<std::size_t>{release};
         }
+        release_cache_ = result;
         return result;
     }
 
@@ -3057,6 +3080,12 @@ private:
     static constexpr std::size_t no_macro_issue =
         std::numeric_limits<std::size_t>::max();
     std::size_t next_macro_issue_{no_macro_issue};
+    // Host memoization only. Every issue still updates and validates the
+    // fixed-width packed RAM. Only the address may change on induction.
+    typename ActiveMacroCodec::State last_issue_state_{};
+    std::size_t last_issue_slot_{MacroContextDepth};
+    std::size_t competing_issue_{0};
+    mutable std::optional<std::size_t> release_cache_{};
     std::size_t active_macro_count_{0};
     std::size_t macro_remaining_points_{0};
     std::size_t peak_active_macros_{0};
