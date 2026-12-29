@@ -45,6 +45,24 @@ void check(std::size_t tiles)
             }
             if (bank.busy() != live || bank.busy([](auto&){ return true; }) != live)
                 throw std::logic_error("MEM idle mismatch");
+            std::size_t cursor = 0, callbacks = 0;
+            const auto next = [&] {
+                while (cursor < stages.size() && !stages[cursor].execute) ++cursor;
+            };
+            next();
+            bank.execute(
+                [&](std::size_t tile, const MemInstruction& op) {
+                    if (cursor == stages.size() || cursor % tiles != tile ||
+                        cursor / tiles != op.stream ||
+                        op.routing_transfer != stages[cursor].execute->routing_transfer)
+                        throw std::logic_error("MEM callback order");
+                    ++cursor;
+                    ++callbacks;
+                    next();
+                },
+                [&](auto, const auto&, const auto&) { --callbacks; },
+                [](auto, const auto&, auto) { throw std::logic_error("unissued write"); });
+            if (cursor != stages.size() || callbacks) throw std::logic_error("MEM missing read");
             bool conflict = false;
             for (unsigned ch=0; ch<2; ++ch) {
                 const auto base = ch*tiles;
@@ -130,5 +148,11 @@ void queues()
 int main()
 {
     queues();
-    for (const auto tiles : {1,2,4,7,20,64}) check(tiles);
+    for (const auto tiles : {1,2,4,7,20,63,64}) check(tiles);
+    try {
+        MemArrayModel::Bank invalid(65, 256, 2);
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+    throw std::logic_error("accepted unsupported SRAM geometry");
 }

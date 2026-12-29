@@ -112,13 +112,16 @@ public:
     public:
         Bank() : Bank(hw::kTileRows, hw::kSramDepthRows, 2) {}
         Bank(std::size_t tiles, std::size_t depth, std::size_t channels)
-            : sram(tiles, depth), tiles_(tiles), stages_(tiles * channels) {}
+            : sram(tiles, depth), tiles_(tiles), stages_(tiles * channels),
+              tile_mask_(tiles && tiles <= 64 && channels <= 2 ?
+                         ~std::uint64_t{0} >> (64 - tiles) : 0) {}
 
         void reset_execution_state()
         {
             for (auto& stage : stages_) stage = {};
             in_flight_ = origin_ = phase_ = 0;
             rotating_ = true;
+            occupied_ = {};
             long_hops_ = false;
             addresses_.clear();
         }
@@ -177,6 +180,7 @@ public:
                               is_diagonal_mem_access(instruction.opcode)))
                 materialize();
             stages_[channel * tiles_ + origin_].*slots_[phase_] = instruction;
+            if (rotating_ && tile_mask_) occupied_[phase_][channel] |= 1;
             ++in_flight_;
             return true;
         }
@@ -187,11 +191,7 @@ public:
         void execute(Trace trace, Read read, Write write)
         {
             if (!in_flight_) return;
-            for (std::size_t base = 0; base < stages_.size(); base += tiles_)
-            for (std::size_t tile = 0; tile < tiles_; ++tile) {
-                const auto& slot = stages_[base + physical(tile)].*slots_[phase_];
-                if (!slot) continue;
-                const auto& op = *slot;
+            const auto visit = [&](std::size_t tile, const MemInstruction& op) {
                 trace(tile, op);
                 switch (op.opcode) {
                 case MemOpcode::Read:
@@ -208,6 +208,25 @@ public:
                 case MemOpcode::Scatter:
                     throw std::logic_error("lane-wise Scatter is not implemented");
                 }
+            };
+            const auto slot = slots_[phase_];
+            for (std::size_t base = 0, channel = 0; base < stages_.size();
+                 base += tiles_, ++channel) {
+                if (rotating_ && tile_mask_) {
+                    // A live wave need not be dense (e.g. repeat with II>1).
+                    // Visit the original channel/SL order, never the ring order.
+                    auto mask = occupied_[phase_][channel];
+                    while (mask) {
+                        const auto tile = std::countr_zero(mask);
+                        visit(tile, *(stages_[base + physical(tile)].*slot));
+                        mask &= mask - 1;
+                    }
+                } else {
+                    for (std::size_t tile = 0; tile < tiles_; ++tile) {
+                        const auto& op = stages_[base + physical(tile)].*slot;
+                        if (op) visit(tile, *op);
+                    }
+                }
             }
         }
 
@@ -220,6 +239,13 @@ public:
                     auto& last = stages_[i].*slots_[phase_];
                     in_flight_ -= last.has_value();
                     last.reset();
+                }
+                // Each phase visits one SL per *visit* to that phase. In
+                // delay3 mode the next two edges use their own masks.
+                if (tile_mask_) {
+                    auto& live = occupied_[phase_];
+                    live[0] = (live[0] << 1) & tile_mask_;
+                    live[1] = (live[1] << 1) & tile_mask_;
                 }
                 // The linear order is SL0, d1, d2, SL1, d1, d2, ...
                 // In a long train one edge rotates one slot, not one SL.
@@ -294,12 +320,15 @@ public:
                 }
             }
             origin_ = phase_ = 0;
+            occupied_ = {};
             rotating_ = false;
         }
         std::size_t tiles_, origin_{}, phase_{};
         bool long_hops_{};
         bool rotating_{true};
         std::vector<Stage> stages_;
+        std::uint64_t tile_mask_{};
+        std::array<std::array<std::uint64_t, 2>, 3> occupied_{};
         std::size_t in_flight_{};
         std::deque<Address> addresses_;
     };
