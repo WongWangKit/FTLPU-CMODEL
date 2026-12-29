@@ -146,6 +146,9 @@ public:
     {
         requests_.clear();
         active_.clear();
+        bank_order_.clear();
+        bank_slots_.clear();
+        eligible_.clear();
         payloads_.clear();
         available_.clear();
         read_completions_.clear();
@@ -173,7 +176,7 @@ public:
     std::size_t cycle() const noexcept { return cycle_; }
     bool idle() const noexcept
     {
-        return requests_.empty() && active_.empty() && responses_.empty();
+        return requests_.empty() && active_.empty() && bank_order_.empty() && responses_.empty();
     }
     bool drained() const noexcept {
         return idle() && read_completions_.empty() && write_completions_.empty();
@@ -196,7 +199,7 @@ public:
     }
     bool can_accept_request() const noexcept
     {
-        return requests_.size() + active_.size() + responses_.size()
+        return requests_.size() + active_.size() + bank_order_.size() + responses_.size()
             < config_.request_queue_depth;
     }
     bool can_accept_request(std::size_t lane) const {
@@ -302,17 +305,24 @@ public:
     {
         last_beat_.reset();
         grants_.clear();
-        for (auto& request : requests_)
-            active_.push_back(ActiveRequest{std::move(request), 0, cycle_, cycle_});
-        requests_.clear();
-
         if (config_.bank_timing) {
+            if (bank_slots_.size() < payloads_.size())
+                bank_slots_.resize(payloads_.size());
+            for (auto& request : requests_) {
+                const auto slot = request.payload;
+                bank_slots_[slot] = ActiveRequest{std::move(request), 0, cycle_, cycle_};
+                bank_order_.push_back({slot, 0});
+            }
+            requests_.clear();
             tick_banked();
             accepted_.fill(false);
             ++cycle_;
             return;
         }
 
+        for (auto& request : requests_)
+            active_.push_back(ActiveRequest{std::move(request), 0, cycle_, cycle_});
+        requests_.clear();
         bandwidth_remainder_ += config_.peak_bandwidth_bytes_per_second;
         std::uint64_t byteBudget =
             bandwidth_remainder_ / config_.lpu_clock_hz;
@@ -388,6 +398,17 @@ private:
             return request.transport_lane ? *request.transport_lane / 2 : DdrBankTiming::no_port;
         }
     };
+    // Slot and payload have the same lifetime. Keep admission order
+    // separately so removing a retired request only moves small handles.
+    // Unscheduled commands and all writes are examined every edge. A
+    // scheduled read cannot arbitrate, transfer, or retire before "due".
+    struct Handle {
+        std::size_t slot, wake;
+    };
+    std::vector<Handle> bank_order_;
+    std::vector<ActiveRequest> bank_slots_;
+    std::vector<std::size_t> eligible_;
+
     struct Response {
         std::size_t due, port;
         WriteCompletion reply;
@@ -409,8 +430,12 @@ private:
         const auto edge = cycle_ + 1;
         banks_.begin(edge, config_);
         std::array<bool, Timing::ports> writing{};
-        for (std::size_t i = 0; i < active_.size(); ++i) {
-            auto& a = active_[i];
+        eligible_.clear();
+        for (std::size_t i = 0; i < bank_order_.size(); ++i) {
+            const auto& handle = bank_order_[i];
+            if (handle.wake > cycle_) continue;
+            eligible_.push_back(handle.slot);
+            auto& a = bank_slots_[handle.slot];
             // W data stays ordered even when an older vector spans stripes.
             if (a.write() && a.port() != Timing::no_port) {
                 if (writing[a.port()]) {
@@ -425,7 +450,8 @@ private:
         }
         for (const auto& w : banks_.winners) {
             if (!w.valid) continue;
-            auto& a = active_[w.index];
+            auto& handle = bank_order_[w.index];
+            auto& a = bank_slots_[handle.slot];
             const auto addr = Timing::decode(a.address());
             const auto cost = config_.row_penalty[w.hit];
             if (config_.refresh_cycles && cost >= banks_.until_refresh[addr.channel])
@@ -437,6 +463,7 @@ private:
             a.due = cycle_ + cost + config_.route_penalty[a.distance];
             if (!a.write() && !a.bytes_transferred) a.due += registered_delay(a.request);
             a.scheduled = true;
+            if (!a.write()) handle.wake = a.due;
         }
     }
 
@@ -465,7 +492,8 @@ private:
         // eligibility after every grant since unrelated ports share each bus.
         std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
             kTransportLaneCount> choices{};
-        for (auto& a : active_) {
+        for (const auto slot : eligible_) {
+            auto& a = bank_slots_[slot];
             if (!a.scheduled || a.due > cycle_ || !a.request.transport_lane ||
                 !banks_.capacity[channel(a.address())]) continue;
             const auto lane = *a.request.transport_lane;
@@ -489,14 +517,23 @@ private:
                 --left;
             }
         }
-        for (auto& a : active_) {
+        for (const auto slot : eligible_) {
             if (!left) break;
+            auto& a = bank_slots_[slot];
             if (a.request.transport_lane || !a.scheduled || a.due > cycle_ ||
                 !banks_.capacity[channel(a.address())]) continue;
             serve_stripe(a);
             --left;
         }
-        std::erase_if(active_, [&](ActiveRequest& a) {
+        if (std::any_of(grants_.begin(), grants_.end(), [](const Grant& g) { return g.tail; }))
+            retire_vectors();
+        if (!responses_.empty()) acknowledge_writes();
+    }
+
+    void retire_vectors() {
+        std::erase_if(bank_order_, [&](const Handle& handle) {
+            if (handle.wake > cycle_) return false;
+            auto& a = bank_slots_[handle.slot];
             if (a.bytes_transferred != hw::kPhysicalVectorBytes) return false;
             auto& r = a.request;
             if (a.write())
@@ -506,6 +543,9 @@ private:
             available_.push_back(r.payload);
             return true;
         });
+    }
+
+    void acknowledge_writes() {
         std::array<bool, DdrBankTiming::ports> acknowledged{};
         std::erase_if(responses_, [&](const Response& b) {
             if (b.due > cycle_) return false;
