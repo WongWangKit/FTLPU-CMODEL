@@ -61,9 +61,11 @@ public:
       buffer = w->buffer;
     }
   };
-  struct Register {
-    std::uint32_t bits[16]{};
+  struct Status {
     std::uint16_t mask{}, tag{}, lost{};
+  };
+  struct Register : Status {
+    const std::uint32_t* bits{};
   };
   struct alignas(64) Bank {
     // Keep the hot coefficient tile on cache-line boundaries. No decoded
@@ -73,29 +75,29 @@ public:
     fp::NarrowWeights decoded{};
     unsigned head{}, count{};
     void clear() { count = head = 0; decoded.prepared = false; }
-    __attribute__((always_inline)) void compute(const ActivationPort& a, Register& d) {
+    __attribute__((always_inline)) void compute(const ActivationPort& a, Status& d, std::uint32_t* bits) {
       d.mask = std::uint16_t((1u << count) - 1);
       d.tag = a.tag;
       d.lost = 0;
       if (count==16) {
         if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head);
-        if (fp::narrow_dot(a.packed,decoded,d.bits)) return;
+        if (fp::narrow_dot(a.packed,decoded,bits)) return;
       }
-      compute_reference(a,d);
+      compute_reference(a,d,bits);
     }
     // Keep the arbitrary-exponent fallback out of the native vector loop.
-    __attribute__((noinline)) void compute_reference(const ActivationPort& a, Register& d) const {
+    __attribute__((noinline)) void compute_reference(const ActivationPort& a, Status& d, std::uint32_t* bits) const {
       for (unsigned i=0; i<count; ++i) {
         const auto* row = data.data() + 16*((head+i)&15);
         const auto v = fp::dot(a.words,{row,16});
-        d.bits[i] = v.bits;
+        bits[i] = v.bits;
         if (v.alignment_lost) d.lost |= std::uint16_t(1u<<i);
       }
     }
   };
   using Banks = std::array<Bank,Config::weight_buffers>;
-  const Register& partial() const { return adds_[add_]; }
-  const Register& dot() const { return dots_[dot_]; }
+  Register partial() const { return {adds_[add_], sums_[add_]}; }
+  Register dot() const { return {dots_[dot_], products_[dot_]}; }
   bool idle() const { return !activation_valid && !weight.valid && !live_; }
   void reset(Banks& banks) {
     activation_valid = weight.valid = fault = false;
@@ -110,22 +112,22 @@ public:
 
   __attribute__((always_inline))
   void tick(Banks& banks, const ActivationPort& a, const WeightPort& w,
-            const Register* below, bool last, bool host_gradual = fp::gradual_underflow()) {
+            Register below, bool last, bool host_gradual = fp::gradual_underflow()) {
     // The ring phase of an all-invalid pipeline is unobservable. Still
     // sample the vertical port, since an unmatched partial is a fault.
-    if (!a.valid && !w.valid && idle() && !(below && below->mask)) return;
+    if (!a.valid && !w.valid && idle() && !below.mask) return;
     // Read the old last stage before it becomes this cycle's insertion
     // slot. The next index is the post-edge output (also for depth one).
     auto& d = dots_[dot_];
     auto& p = adds_[add_];
     p.tag = d.tag;
     p.mask = d.mask;
-    if (below) {
-      const bool wrong = d.mask && below->mask && d.tag!=below->tag;
-      fault |= d.mask!=below->mask || wrong;
-      p.mask = wrong ? 0 : std::uint16_t(d.mask & below->mask);
+    if (below.bits) {
+      const bool wrong = d.mask && below.mask && d.tag!=below.tag;
+      fault |= d.mask!=below.mask || wrong;
+      p.mask = wrong ? 0 : std::uint16_t(d.mask & below.mask);
     }
-    if (p.mask) fp::add_packet(d.bits,below ? below->bits : nullptr,p.bits,host_gradual);
+    if (p.mask) fp::add_packet(products_[dot_],below.bits,sums_[add_],host_gradual);
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
 
@@ -133,7 +135,7 @@ public:
     if (a.valid) {
       auto& bank = banks[a.buffer];
       fault |= bank.count!=16;
-      bank.compute(a,d);
+      bank.compute(a,d,products_[dot_]);
       if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
     } else {
       d.mask = 0;
@@ -162,9 +164,13 @@ public:
   }
 
 private:
-  std::array<Register,Config::dot_stages> dots_{};
-  std::array<Register,Config::partial_add_stages> adds_{};
+  std::array<Status,Config::dot_stages> dots_{};
+  std::array<Status,Config::partial_add_stages> adds_{};
   unsigned dot_{}, add_{}, live_{};
+  // A row of 16 FP32 bits fits one host cache line. Metadata stays hot
+  // while an idle cycle leaves the physically invalid payload untouched.
+  alignas(64) std::uint32_t products_[Config::dot_stages][16]{};
+  alignas(64) std::uint32_t sums_[Config::partial_add_stages][16]{};
 };
 
 // A single-cell owner for differential testing. The core lays out vertical
@@ -174,7 +180,7 @@ class PacketCell : public PacketPipe {
 public:
   void reset() { PacketPipe::reset(weights_); }
   void tick(const ActivationPort& a, const WeightPort& w,
-            const Register* below, bool last) {
+            Register below, bool last) {
     PacketPipe::tick(weights_, a, w, below, last);
   }
 };

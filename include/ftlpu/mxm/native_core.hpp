@@ -473,7 +473,7 @@ private:
       auto& cell = row[col];
       cell.tick(weights[col], line.at(col),
                 col ? row[col-1].weight : load,
-                r ? &(row-c_.columns)[col].partial() : nullptr,
+                r ? (row-c_.columns)[col].partial() : PacketPipe::Register{},
                 col == c_.columns-1, gradual);
       out_.fault |= cell.fault;
       if (r == c_.rows-1) {

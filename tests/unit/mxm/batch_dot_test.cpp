@@ -197,7 +197,7 @@ static void check_cells() {
             !std::equal(expected.weight->values.begin(),expected.weight->values.end(),
                         fast.weight.words.begin()))) throw std::logic_error("weight forwarding");
         for (unsigned n=0;n<16;++n) {
-            auto match = [n](auto& opt, auto& reg) {
+            auto match = [n](auto& opt, const auto& reg) {
                 return bool(opt)==bool(reg.mask&(1u<<n)) &&
                     (!opt || (opt->bits==reg.bits[n] && opt->tag==reg.tag &&
                               opt->alignment_lost==bool(reg.lost&(1u<<n))));
@@ -233,9 +233,9 @@ static void check_cells() {
             w.assign(in.weight);
             // The second row intentionally sees mistagged and missing operands.
             top.tick_ports(in.activation,in.weight,bottom.output().partial);
-            q.tick(a,w,&p.partial(),true);
+            q.tick(a,w,p.partial(),true);
             bottom.tick(in);
-            p.tick(a,w,nullptr,false);
+            p.tick(a,w,{},false);
             check(bottom,p);check(top,q);
             applications+=2;
         }
