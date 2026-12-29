@@ -101,9 +101,8 @@ public:
     // has one issue slot at SL0 and two relay slots per boundary. The fabric
     // services its read channel before write. A raw column has one channel.
     class Bank {
-        struct Stage {
-            InstructionSlot execute, d1, d2;
-        };
+        // Phase-major storage keeps each executing channel's vertical wave
+        // contiguous. The two relay planes remain distinct physical state.
         struct Address {
             std::size_t row;
             std::uint64_t owner, tag;
@@ -112,7 +111,7 @@ public:
     public:
         Bank() : Bank(hw::kTileRows, hw::kSramDepthRows, 2) {}
         Bank(std::size_t tiles, std::size_t depth, std::size_t channels)
-            : sram(tiles, depth), tiles_(tiles), stages_(tiles * channels),
+            : sram(tiles, depth), tiles_(tiles), slots_(tiles * channels), stages_(3 * slots_),
               tile_mask_(tiles && tiles <= 64 && channels <= 2 ?
                          ~std::uint64_t{0} >> (64 - tiles) : 0) {}
 
@@ -129,17 +128,18 @@ public:
         const InstructionSlot& instruction(std::size_t channel, std::size_t tile) const
         {
             if (tile >= tiles_) throw std::out_of_range("MEM tile out of range");
-            return stages_.at(channel * tiles_ + physical(tile)).*slots_[phase_];
+            return phase_slot(channel * tiles_ + physical(tile));
         }
 
         template<class Predicate>
         bool busy(Predicate match) const
         {
             if (!in_flight_) return false;
-            for (const auto& stage : stages_)
-                if ((stage.execute && match(*stage.execute)) ||
-                    (stage.d1 && match(*stage.d1)) || (stage.d2 && match(*stage.d2)))
-                    return true;
+            for (std::size_t i = 0; i < slots_; ++i)
+                for (std::size_t phase = 0; phase < 3; ++phase) {
+                    const auto& op = stages_[phase * slots_ + i];
+                    if (op && match(*op)) return true;
+                }
             return false;
         }
 
@@ -158,7 +158,7 @@ public:
         // No address means the queue retains its Gather until a later edge.
         bool issue(std::size_t channel, MemInstruction instruction)
         {
-            if (stages_.at(channel * tiles_ + origin_).*slots_[phase_]) return false;
+            if (phase_slot(channel * tiles_ + origin_)) return false;
             if (is_diagonal_mem_access(instruction.opcode)) {
                 check_diagonal_row_group(instruction.address, sram.active_rows(), tiles_);
                 instruction.diagonal_phase = instruction.address % tiles_;
@@ -179,7 +179,7 @@ public:
             if (rotating_ && (long_hops_ != instruction.delay3 ||
                               is_diagonal_mem_access(instruction.opcode)))
                 materialize();
-            stages_[channel * tiles_ + origin_].*slots_[phase_] = instruction;
+            stages_[phase_ * slots_ + channel * tiles_ + origin_] = instruction;
             if (rotating_ && tile_mask_) occupied_[phase_][channel] |= 1;
             ++in_flight_;
             return true;
@@ -209,8 +209,8 @@ public:
                     throw std::logic_error("lane-wise Scatter is not implemented");
                 }
             };
-            const auto slot = slots_[phase_];
-            for (std::size_t base = 0, channel = 0; base < stages_.size();
+            const auto* wave = stages_.data() + phase_ * slots_;
+            for (std::size_t base = 0, channel = 0; base < slots_;
                  base += tiles_, ++channel) {
                 if (rotating_ && tile_mask_) {
                     // A live wave need not be dense (e.g. repeat with II>1).
@@ -218,12 +218,12 @@ public:
                     auto mask = occupied_[phase_][channel];
                     while (mask) {
                         const auto tile = std::countr_zero(mask);
-                        visit(tile, *(stages_[base + physical(tile)].*slot));
+                        visit(tile, *wave[base + physical(tile)]);
                         mask &= mask - 1;
                     }
                 } else {
                     for (std::size_t tile = 0; tile < tiles_; ++tile) {
-                        const auto& op = stages_[base + physical(tile)].*slot;
+                        const auto& op = wave[base + physical(tile)];
                         if (op) visit(tile, *op);
                     }
                 }
@@ -235,8 +235,8 @@ public:
             if (!in_flight_) return;
             if (rotating_) {
                 const auto tail = origin_ ? origin_ - 1 : tiles_ - 1;
-                for (std::size_t i = tail; i < stages_.size(); i += tiles_) {
-                    auto& last = stages_[i].*slots_[phase_];
+                for (std::size_t i = tail; i < slots_; i += tiles_) {
+                    auto& last = stages_[phase_ * slots_ + i];
                     in_flight_ -= last.has_value();
                     last.reset();
                 }
@@ -261,12 +261,14 @@ public:
             // An issued op occupies exactly one of execute/d1/d2 until it
             // exits the last tile. Gather addresses are separate state.
             std::size_t retired = 0;
-            for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
-                retired += stages_[base + tiles_ - 1].execute.has_value();
+            for (std::size_t base = 0; base < slots_; base += tiles_) {
+                retired += stages_[base + tiles_ - 1].has_value();
                 for (std::size_t t = tiles_ - 1; t > 0; --t) {
-                    auto& stage = stages_[base + t];
-                    auto incoming = stages_[base + t - 1].execute;
-                    if (incoming && !incoming->delay3 && (stage.d1 || stage.d2))
+                    auto& execute = stages_[base + t];
+                    auto& d1 = stages_[slots_ + base + t];
+                    auto& d2 = stages_[2 * slots_ + base + t];
+                    auto incoming = stages_[base + t - 1];
+                    if (incoming && !incoming->delay3 && (d1 || d2))
                         throw StaticScheduleError("unsafe MEM 3-to-1 schedule: pending long instruction");
                     // Only crossings advance the phase, never relay cycles.
                     if (incoming && is_diagonal_mem_access(incoming->opcode)) {
@@ -277,15 +279,15 @@ public:
                             ++incoming->address;
                         }
                     }
-                    stage.execute = stage.d2;
-                    stage.d2 = stage.d1;
-                    stage.d1.reset();
+                    execute = d2;
+                    d2 = d1;
+                    d1.reset();
                     if (incoming) {
-                        if (incoming->delay3) stage.d1 = incoming;
-                        else stage.execute = incoming;
+                        if (incoming->delay3) d1 = incoming;
+                        else execute = incoming;
                     }
                 }
-                stages_[base].execute.reset();
+                stages_[base].reset();
             }
             in_flight_ -= retired;
             if (!in_flight_) rotating_ = true;
@@ -298,24 +300,33 @@ public:
             auto index = tile + origin_;
             return index < tiles_ ? index : index - tiles_;
         }
-        inline static constexpr std::array<InstructionSlot Stage::*, 3> slots_{
-            &Stage::execute, &Stage::d1, &Stage::d2};
+        const InstructionSlot& phase_slot(std::size_t index) const {
+            if (index >= slots_) throw std::out_of_range("MEM channel out of range");
+            return stages_[phase_ * slots_ + index];
+        }
         // Re-establish stage-local execute/d1/d2 on a change in hop mode.
         // After aligning the head tile, each missing relay is either in the
         // same tile or its predecessor. Descending order preserves both.
         void materialize()
         {
-            for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
-                auto first = stages_.begin() + base;
-                if (origin_) std::rotate(first, first + origin_, first + tiles_);
+            for (std::size_t base = 0; base < slots_; base += tiles_) {
+                if (origin_) {
+                    for (unsigned p = 0; p < 3; ++p) {
+                        auto first = stages_.begin() + p * slots_ + base;
+                        std::rotate(first, first + origin_, first + tiles_);
+                    }
+                }
                 if (long_hops_) {
                     for (std::size_t t = tiles_; t--;) {
                         const auto read = [&](unsigned delay) -> InstructionSlot {
                             if (!t && delay) return {};
                             const auto offset = 3*t + phase_ - delay;
-                            return first[offset/3].*slots_[offset%3];
+                            return stages_[(offset%3)*slots_ + base + offset/3];
                         };
-                        first[t] = Stage{read(0), read(2), read(1)};
+                        const auto execute = read(0), d1 = read(2), d2 = read(1);
+                        stages_[base + t] = execute;
+                        stages_[slots_ + base + t] = d1;
+                        stages_[2 * slots_ + base + t] = d2;
                     }
                 }
             }
@@ -326,7 +337,8 @@ public:
         std::size_t tiles_, origin_{}, phase_{};
         bool long_hops_{};
         bool rotating_{true};
-        std::vector<Stage> stages_;
+        std::size_t slots_;
+        std::vector<InstructionSlot> stages_;
         std::uint64_t tile_mask_{};
         std::array<std::array<std::uint64_t, 2>, 3> occupied_{};
         std::size_t in_flight_{};
