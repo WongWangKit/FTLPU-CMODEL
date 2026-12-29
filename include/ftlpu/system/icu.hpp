@@ -469,14 +469,33 @@ public:
             else configure_common_barriers(image.generation,committed_barriers_,bindings);
         }
     }
+private:
+    // The same ordered inventory serves both queries and clocked updates.
+    // A query can stop on the first counterexample. No result is cached:
+    // admission, notification and HOLD can change it on any physical edge.
+    template<class Self, class Predicate>
+    static bool all_program_queues(Self& self, Predicate test)
+    {
+        const auto group = [&](auto& queues) {
+            for (auto& queue : queues)
+                if (!test(queue)) return false;
+            return true;
+        };
+        return test(self.routing_queue_)
+            && group(self.mem_queues_) && group(self.mem_transport_queues_)
+            && group(self.vxm_queues_)
+            && group(self.quant_queues_) && group(self.quant_scale_queues_)
+            && group(self.sxm_transpose_queues_) && group(self.sxm_permute_queues_)
+            && group(self.c2c_dma_queues_) && group(self.c2c_tx_queues_)
+            && group(self.c2c_rx_queues_);
+    }
+
+public:
     template<class Fn> void for_each_program_queue(Fn&& fn) {
-        fn(routing_queue_);
-        for(auto& q:mem_queues_)fn(q);for(auto& q:mem_transport_queues_)fn(q);
-        for(auto& q:vxm_queues_)fn(q);
-        for(auto& q:quant_queues_)fn(q);
-        for(auto& q:quant_scale_queues_)fn(q);
-        for(auto& q:sxm_transpose_queues_)fn(q);for(auto& q:sxm_permute_queues_)fn(q);
-        for(auto& q:c2c_dma_queues_)fn(q);for(auto& q:c2c_tx_queues_)fn(q);for(auto& q:c2c_rx_queues_)fn(q);
+        all_program_queues(*this, [&](auto& queue) {
+            fn(queue);
+            return true;
+        });
     }
     VxmProgramQueue& native_vxm_iq() { return native_vxm_queue_; }
     const VxmProgramQueue& native_vxm_iq() const { return native_vxm_queue_; }
@@ -491,11 +510,13 @@ public:
         native_mxm_iq(unit).launch(); native_mxm_configure_.at(unit) = true;
     }
     bool program_queues_done() const {
-        bool done=common_barriers_.done() && native_vxm_queue_.done();
-        for (const auto& q : native_mxm_queues_) done &= q.done();
-        const_cast<InstructionControlUnit*>(this)->for_each_program_queue([&](const auto& q){done &= q.done();});
-        for(const auto& packet:pending_c2c_dma_raw_words_) done &= !packet.has_value();
-        return done;
+        if (!common_barriers_.done() || !native_vxm_queue_.done()) return false;
+        for (const auto& q : native_mxm_queues_)
+            if (!q.done()) return false;
+        if (!all_program_queues(*this, [](const auto& q) { return q.done(); })) return false;
+        for (const auto& packet : pending_c2c_dma_raw_words_)
+            if (packet) return false;
+        return true;
     }
     void tick_program_frontends() {
         queue_control_pool_.begin_cycle();
@@ -503,7 +524,9 @@ public:
         queue_control_pool_.end_cycle(true);
     }
     bool program_frontends_ready() {
-        bool ready=true;for_each_program_queue([&](auto& q){ready &= q.imem_occupancy()==0 || q.frontend_ready();});return ready;
+        return all_program_queues(*this, [](const auto& q) {
+            return q.imem_occupancy() == 0 || q.frontend_ready();
+        });
     }
     void reset_program() {
         const auto physical=cycle_;
