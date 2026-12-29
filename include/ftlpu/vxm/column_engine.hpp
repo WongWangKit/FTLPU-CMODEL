@@ -6,16 +6,17 @@
 
 namespace ftlpu::rtl {
 
-// One NVX2 lane. A request reserves one fixed edge on the column's single
-// retirement port. Each mask bit is a distinct multiplier at that stage,
-// not repeated use of one multiplier. LUT ports are reserved at issue.
-class VxmColumnAlu {
+// The column issues all its lanes on the same edge, with the same opcode,
+// tag, result latency and multiplier reservations. Clock that control once.
+// The scalar test port and the whole-column engine use the same checks.
+// Data, LUT access decisions and arithmetic faults remain lane-local.
+template<class Result> class VxmColumnPipe {
   static constexpr unsigned depth = hw::config::kVxmSpecialCycles;
   static_assert(depth == 8 && hw::config::kVxmBasicCycles == 1 &&
                 hw::config::kVxmMultiplyCycles == 2);
   unsigned column_, head_{}, pending_{};
   struct Slot {
-    std::optional<VxmAlu::Result> result;
+    std::optional<Result> result;
     unsigned multipliers{};
   };
   std::array<Slot, depth> pipe_{};
@@ -35,49 +36,29 @@ class VxmColumnAlu {
   }
 
 public:
-  explicit VxmColumnAlu(unsigned column) : column_(column) {
+  explicit VxmColumnPipe(unsigned column) : column_(column) {
     if (column >= 16)
       throw std::invalid_argument("VXM physical column");
   }
   bool idle() const { return !pending_; }
   unsigned multiplier_stages() const { return occupied_; }
-  template <class Banks>
-  std::optional<VxmAlu::Result> tick(std::optional<VxmAlu::Request> request,
-                                     const Banks &luts,
-                                     unsigned selector = VxmColumn::implicit_function) {
-    if (request) {
-      const auto &r = *request;
+
+  template<class Evaluate>
+  std::optional<Result> advance(bool issue, VxmOperation op, unsigned selector,
+                                Evaluate evaluate) {
+    if (issue) {
       const bool explicit_function = selector != VxmColumn::implicit_function;
       if (explicit_function && (!kVxmAllColumnSpecial ||
-          selector >= hw::config::kVxmLutFunctions || r.operation != VxmOperation::Special0))
+          selector >= hw::config::kVxmLutFunctions || op != VxmOperation::Special0))
         throw std::invalid_argument("NVX2 column ALU function");
-      const auto function = explicit_function ? selector : vxm_column_lut(column_, r.operation);
-      const unsigned age = vxm_operation_cycles(request->operation) - 1;
+      const auto function = explicit_function ? selector : vxm_column_lut(column_, op);
+      const unsigned age = vxm_operation_cycles(op) - 1;
       auto &slot = pipe_[(head_ + age) % depth];
       if (slot.result)
         throw std::logic_error("VXM column result port collision");
-      if (!explicit_function) {
-        slot.result = VxmAlu::evaluate(column_, r, luts);
-      } else {
-        VxmAlu::Result y{0, r.tag, false};
-        const auto &bank = luts[function];
-        switch (function) {
-        case 0:
-          y.bits = VxmArithmetic::exp(r.format, r.lhs, bank, y.fault);
-          break;
-        case 1:
-        case 2:
-          y.bits = VxmArithmetic::reciprocal_or_rsqrt(function == 2, r.format, r.lhs,
-                                                     bank, y.fault);
-          break;
-        case 3:
-          y.bits = VxmArithmetic::log(r.format, r.lhs, bank, y.fault);
-          break;
-        }
-        slot.result = y;
-      }
+      slot.result = evaluate(column_, function, explicit_function);
       ++pending_;
-      for (unsigned mask = multiply_mask(request->operation, function); mask; mask &= mask - 1) {
+      for (unsigned mask = multiply_mask(op, function); mask; mask &= mask - 1) {
         const auto bit = mask & (0u - mask);
         auto &reservation = pipe_[(head_ + std::countr_zero(bit)) % depth];
         if (reservation.multipliers & bit)
@@ -88,11 +69,48 @@ public:
     auto &now = pipe_[head_];
     auto result = now.result;
     occupied_ = now.multipliers;
-    now = {};
+    now.result.reset();
+    now.multipliers = 0;
     head_ = (head_ + 1) % depth;
     if (result)
       --pending_;
     return result;
+  }
+};
+
+class VxmColumnAlu : public VxmColumnPipe<VxmAlu::Result> {
+public:
+  using VxmColumnPipe<VxmAlu::Result>::VxmColumnPipe;
+
+  template<class Banks>
+  static VxmAlu::Result evaluate(unsigned column, const VxmAlu::Request& r, const Banks& luts,
+                                 unsigned function, bool explicit_function) {
+    if (!explicit_function) return VxmAlu::evaluate(column, r, luts);
+    VxmAlu::Result y{0, r.tag, false};
+    const auto &bank = luts[function];
+    switch (function) {
+    case 0:
+      y.bits = VxmArithmetic::exp(r.format, r.lhs, bank, y.fault);
+      break;
+    case 1:
+    case 2:
+      y.bits = VxmArithmetic::reciprocal_or_rsqrt(function == 2, r.format, r.lhs,
+                                                 bank, y.fault);
+      break;
+    case 3:
+      y.bits = VxmArithmetic::log(r.format, r.lhs, bank, y.fault);
+      break;
+    }
+    return y;
+  }
+  template <class Banks>
+  std::optional<VxmAlu::Result> tick(std::optional<VxmAlu::Request> request,
+                                     const Banks &luts,
+                                     unsigned selector = VxmColumn::implicit_function) {
+    return advance(bool(request), request ? request->operation : VxmOperation::Bypass, selector,
+                   [&](unsigned s, unsigned f, bool specified) {
+                     return evaluate(s, *request, luts, f, specified);
+                   });
   }
 };
 
@@ -132,7 +150,12 @@ class VxmColumnEngine {
   std::array<unsigned, 16> samples_{}, widths_{};
   std::array<Vector, 16> feedback_{};
   std::array<unsigned, 16> pending_{};
-  std::vector<VxmColumnAlu> alu_;
+  struct ColumnResult {
+    Vector values;
+    std::uint16_t tag;
+    bool fault;
+  };
+  std::vector<VxmColumnPipe<ColumnResult>> alu_;
   VxmTile::Output out_{};
   unsigned count_{}, interval_{}, expected_{}, launches_{};
   bool configured_{};
@@ -148,10 +171,9 @@ class VxmColumnEngine {
       throw std::logic_error("VXM column reload before drain");
     validate_vxm_columns(p, cmd.count, cmd.interval);
     if (alu_.empty()) {
-      alu_.reserve(16 * lanes);
+      alu_.reserve(16);
       for (unsigned s = 0; s < 16; ++s)
-        for (unsigned l = 0; l < lanes; ++l)
-          alu_.emplace_back(s);
+        alu_.emplace_back(s);
     }
     count_ = cmd.count;
     interval_ = cmd.interval;
@@ -264,31 +286,38 @@ public:
       const auto result_edge = vxm_column_result(c);
       const bool complete = due(edge, result_edge);
       const unsigned tag = complete ? (edge - result_edge) / interval_ : 0;
-      for (unsigned l = 0; l < lanes; ++l) {
-        const auto luts = tile.column_luts(l, s);
-        std::optional<VxmAlu::Request> request;
-        if (issue) {
-          if (c.op >= VxmOperation::Special0) {
-            const auto f = vxm_column_lut(s, c);
-            if (luts[f].configured &&
-                VxmArithmetic::requires_lut(f, Format::Fp32, a[l])) {
-              const auto port = vxm_column_lut_port(s, f);
-              if (ports[port][l])
-                throw std::logic_error("VXM superlane LUT collision");
-              ports[port][l] = true;
+      const auto retired = alu_[s].advance(issue, c.op, c.special_function,
+          [&](unsigned column, unsigned f, bool specified) {
+            ColumnResult y{{}, std::uint16_t(row), false};
+            if (c.op < VxmOperation::Special0) {
+              for (unsigned l = 0; l < lanes; ++l)
+                y.values[l] = vxmath::basic(c.op, Format::Fp32, a[l], b[l]);
+              return y;
             }
-          }
-          request = VxmAlu::Request{c.op, Format::Fp32, a[l], b[l], std::uint16_t(row)};
-        }
-        auto y = alu_[s * lanes + l].tick(request, luts, c.special_function);
-        if (bool(y) != complete || (y && (y->fault || y->tag != tag)))
-          throw std::logic_error("VXM column ALU retirement fault");
-        if (y)
-          result[l] = c.output == Format::Fp32 ? y->bits :
-              vxmath::convert(true, Format::Fp32, c.output, y->bits).bits;
-      }
+            for (unsigned l = 0; l < lanes; ++l) {
+              const auto luts = tile.column_luts(l, column);
+              if (luts[f].configured &&
+                  VxmArithmetic::requires_lut(f, Format::Fp32, a[l])) {
+                const auto port = vxm_column_lut_port(column, f);
+                if (ports[port][l])
+                  throw std::logic_error("VXM superlane LUT collision");
+                ports[port][l] = true;
+              }
+              const auto lane = VxmColumnAlu::evaluate(column,
+                  {c.op, Format::Fp32, a[l], b[l], y.tag}, luts, f, specified);
+              y.values[l] = lane.bits;
+              y.fault |= lane.fault;
+            }
+            return y;
+          });
+      if (bool(retired) != complete || (retired && (retired->fault || retired->tag != tag)))
+        throw std::logic_error("VXM column ALU retirement fault");
       if (!complete)
         continue;
+      result = retired->values;
+      if (c.output != Format::Fp32)
+        for (auto& bits : result)
+          bits = vxmath::convert(true, Format::Fp32, c.output, bits).bits;
       if (!pending_[s])
         throw std::logic_error("VXM column retirement without issue");
       --pending_[s];
