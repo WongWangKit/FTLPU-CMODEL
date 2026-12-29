@@ -2,6 +2,7 @@
 #include "ftlpu/mxm/native_instruction.hpp"
 #include "ftlpu/mxm/native_dequant.hpp"
 #include "ftlpu/core/pipeline.hpp"
+#include "ftlpu/core/batch_dot.hpp"
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -41,6 +42,9 @@ public:
       : c_(c), bottom_(bottom), last_(last) {
     c_.validate();
     for (auto &b : weights_) b.resize(c.outputs * c.terms);
+    batch_ = fp::batch_dot(c.terms, c.outputs);
+    if (batch_)
+      for (auto &b : transposed_) b.resize(c.outputs * c.terms);
     out_.dot.resize(c.outputs);
     out_.partial.resize(c.outputs);
     for (auto &p : dots_) p.resize(c.outputs);
@@ -73,6 +77,9 @@ public:
     out_.weight_accepted = false;
     const bool ab = activation && activation->buffer;
     std::size_t pos = head_[ab];
+    std::array<fp::Dot, 16> parallel;
+    const bool batched = batch_ && activation && count_[ab] == c_.outputs &&
+        batch_(activation->values.data(), transposed_[ab].data(), parallel.data());
     bool dot_valid = false, add_valid = false;
     for (std::size_t n = 0; n < c_.outputs; ++n) {
       auto& d = out_.dot[n];
@@ -88,7 +95,7 @@ public:
         merged.reset();
       }
       if (activation && n < count_[ab]) {
-        const auto v = fp::dot(activation->values,
+        const auto v = batched ? parallel[pos] : fp::dot(activation->values,
             {weights_[ab].data() + pos * c_.terms, c_.terms});
         d = Value{v.bits, activation->tag, v.alignment_lost};
         dot_valid = true;
@@ -116,6 +123,9 @@ public:
         out_.weight.reset();
       }
       std::copy_n(weight->values.data(), c_.terms, row);
+      if (batch_)
+        for (std::size_t j = 0; j < c_.terms; ++j)
+          transposed_[b][j*c_.outputs + head] = row[j];
       if (count_[b] < c_.outputs) ++count_[b];
       out_.ready[b] = count_[b] == c_.outputs;
     } else {
@@ -140,6 +150,8 @@ private:
   Config c_;
   bool bottom_, last_;
   std::array<std::vector<std::uint16_t>, Config::weight_buffers> weights_;
+  std::array<std::vector<std::uint16_t>, Config::weight_buffers> transposed_;
+  fp::BatchDot batch_ = nullptr;
   std::array<std::size_t, Config::weight_buffers> count_{}, head_{};
   std::array<Lanes, Config::dot_stages - 1> dots_;
   std::array<Lanes, Config::partial_add_stages - 1> adds_;
