@@ -15,9 +15,9 @@ namespace ftlpu::rtl::fp {
 // Fail closed to the original aligned path for every other exponent set.
 struct NarrowOperand {
   std::int32_t coeff[16];
-  std::int32_t pairs[8];
+  std::int32_t pairs[8], upper[8];
   std::uint64_t magnitude_sum = 0;
-  bool compact = false;
+  bool compact = false, split = false;
   int base = 0;
 };
 
@@ -53,7 +53,7 @@ inline std::int32_t pair16(int x, int y) {
 }
 inline void prepare_operand(NarrowOperand& out, const std::uint16_t* data) {
   out.base = narrow_base<16>(data);
-  out.compact = false;
+  out.compact = out.split = false;
   if (!out.base) return;
   out.magnitude_sum = 0;
   unsigned largest = 0;
@@ -64,8 +64,19 @@ inline void prepare_operand(NarrowOperand& out, const std::uint16_t* data) {
     out.magnitude_sum += v;
   }
   out.compact = largest <= 32767;
-  if (out.compact)
+  if (out.compact) {
     for (unsigned i=0; i<8; ++i) out.pairs[i] = pair16(out.coeff[i*2],out.coeff[i*2+1]);
+  } else if (largest < (1u<<28)-4096) {
+    // Exact balanced radix 8192. The signed upper limb fits in 16 bits.
+    // The lower limb is in [-4096,4095] even for negative inputs.
+    out.split = true;
+    for (unsigned i=0; i<8; ++i) {
+      const auto x = out.coeff[2*i], y = out.coeff[2*i+1];
+      const auto hx = (x+4096)>>13, hy = (y+4096)>>13;
+      out.pairs[i] = pair16(x-hx*8192,y-hy*8192);
+      out.upper[i] = pair16(hx,hy);
+    }
+  }
 }
 inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, unsigned head) {
   out.prepared = true;
@@ -102,6 +113,13 @@ inline bool fits_signed_dot(const NarrowOperand& a, const NarrowWeights& b) {
   return a.compact && b.compact && a.magnitude_sum * b.largest <= 0x7fffffffu;
 }
 
+// For any subset the low sum is bounded by 16*4096*32767 < INT32_MAX.
+// Rounding each coefficient to its high limb adds at most half a unit.
+// A failed proof keeps the wide integer path, including exact cancellation.
+inline bool fits_split_dot(const NarrowOperand& a, const NarrowWeights& b) {
+  return a.split && b.compact && ((a.magnitude_sum >> 13) + 8) * b.largest <= 0x7fffffffu;
+}
+
 #ifdef FTLPU_X86_DOT
 __attribute__((target("avx512f,avx512vnni")))
 inline __m512i dot_pairs(const NarrowOperand& a, const NarrowWeights& b) {
@@ -111,6 +129,29 @@ inline __m512i dot_pairs(const NarrowOperand& a, const NarrowWeights& b) {
     hi = _mm512_dpwssd_epi32(hi,_mm512_set1_epi32(a.pairs[i+1]),_mm512_loadu_si512(b.coeff[i+1]));
   }
   return _mm512_add_epi32(lo,hi);
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vnni")))
+inline __m512i dot_split(const NarrowOperand& a, const NarrowWeights& b) {
+  auto l0 = _mm512_setzero_si512(), l1 = l0, h0 = l0, h1 = l0;
+  for (unsigned i=0; i<8; i+=2) {
+    auto x = _mm512_loadu_si512(b.coeff[i]);
+    auto y = _mm512_loadu_si512(b.coeff[i+1]);
+    l0 = _mm512_dpwssd_epi32(l0,_mm512_set1_epi32(a.pairs[i]),x);
+    h0 = _mm512_dpwssd_epi32(h0,_mm512_set1_epi32(a.upper[i]),x);
+    l1 = _mm512_dpwssd_epi32(l1,_mm512_set1_epi32(a.pairs[i+1]),y);
+    h1 = _mm512_dpwssd_epi32(h1,_mm512_set1_epi32(a.upper[i+1]),y);
+  }
+  // Sign extend both halves before reconstructing. Round only the sum.
+  const auto low = _mm512_add_epi32(l0,l1), high = _mm512_add_epi32(h0,h1);
+  const auto x = _mm512_add_epi64(_mm512_cvtepi32_epi64(_mm512_castsi512_si256(low)),
+      _mm512_slli_epi64(_mm512_cvtepi32_epi64(_mm512_castsi512_si256(high)),13));
+  const auto y = _mm512_add_epi64(_mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(low,1)),
+      _mm512_slli_epi64(_mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(high,1)),13));
+  constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  return _mm512_castps_si512(_mm512_insertf32x8(
+      _mm512_castps256_ps512(_mm512_cvt_roundepi64_ps(x,rn)),
+      _mm512_cvt_roundepi64_ps(y,rn),1));
 }
 
 template<bool Compact>
@@ -146,6 +187,7 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
   const auto interleaved = fits_signed_dot(a,b)
       ? _mm512_castps_si512(_mm512_cvt_roundepi32_ps(dot_pairs(a,b),rn))
+      : fits_split_dot(a,b) ? dot_split(a,b)
       : b.compact ? dot_wide<true>(a,b) : dot_wide<false>(a,b);
   const auto valid = _mm512_cmpneq_epi32_mask(interleaved,_mm512_setzero_si512());
   _mm512_storeu_si512(dst,_mm512_maskz_add_epi32(valid,interleaved,

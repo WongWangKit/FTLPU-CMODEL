@@ -67,7 +67,7 @@ void check_dot(BatchDot fn, const char* name) {
 static void check_packed_terms() {
     if (!narrow_available()) return;
     std::mt19937 rng(35271);
-    unsigned small=0, expanded=0, wide=0;
+    unsigned small=0, expanded=0, wide=0, split=0;
     std::array<std::uint16_t, 256> weights{};
     std::array<std::uint16_t, 16> input{};
     std::uint32_t out[16];
@@ -83,10 +83,18 @@ static void check_packed_terms() {
             a.front()=111u<<7;
             a.back()=((111+span)<<7)|127;
         };
-        fill(input,t%6 == 1 ? 21 : t%6 == 2 ? 7 : rng()%6);
+        fill(input,t%6 == 1 ? 21 : t%6 == 2 ? 7 : t%6 == 4 ? 8 + rng()%13 : rng()%6);
         fill(weights,t%6 == 3 ? 21 : t%6 == 2 ? 7 : rng()%7);
         if (t%6==2)
             std::fill(input.begin()+1,input.end(),std::uint16_t((118u<<7)|127u));
+        if (t%6==4 && (t/6)%5==0) {
+            // Exact cancellation across signed 13-bit limb boundaries.
+            input[0] = 111u<<7;
+            input[2] = 116u<<7; // rebased coefficient 4096
+            input[4] = 122u<<7;
+            for (unsigned i=1; i<16; i+=2) input[i] = input[i-1]^0x8000u;
+            for (unsigned i=1; i<256; i+=2) weights[i] = weights[i-1];
+        }
         if (t%6==0) {
             for (unsigned i=1;i<16;i+=2) input[i] = input[i-1]^0x8000u;
             for (unsigned i=1;i<256;i+=2) weights[i] = weights[i-1];
@@ -97,6 +105,7 @@ static void check_packed_terms() {
         prepare_operand(a,input.data());
         if (!narrow_dot(a,w,out)) throw std::logic_error("finite narrow terms rejected");
         if (fits_signed_dot(a,w)) ++small;
+        else if (fits_split_dot(a,w)) ++split;
         else if (w.compact) ++expanded;
         else ++wide;
         for (unsigned i=0;i<16;++i) {
@@ -106,10 +115,10 @@ static void check_packed_terms() {
         }
     }
     _mm_setcsr(saved);
-    if (!wide || (__builtin_cpu_supports("avx512vnni") && (!small || !expanded)))
+    if (!wide || (__builtin_cpu_supports("avx512vnni") && (!small || !expanded || !split)))
         throw std::logic_error("missing narrow path coverage");
     std::cout << "pair batches=" << small << " wide batches=" << wide
-              << " re-expanded=" << expanded << '\n';
+              << " split=" << split << " re-expanded=" << expanded << '\n';
 }
 
 static void check_add_packet() {
