@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -63,13 +64,19 @@ class MxmDispatch {
         }
         void loop() {
             for (;;) {
-                for (unsigned i = 0; i < 4096 &&
-                     state_.load(std::memory_order_acquire) == Idle; ++i)
+                // Avoid a locked operation on the handoff path. A worker
+                // observes either this publication or the transition to
+                // Parked that forces the sender to notify it.
+                unsigned state = state_.load(std::memory_order_acquire);
+                for (unsigned i = 0; i < 16384 && state == Idle; ++i) {
                     relax();
-                unsigned expected = Idle;
-                if (state_.compare_exchange_strong(expected, Parked))
+                    state = state_.load(std::memory_order_acquire);
+                }
+                if (state == Idle && state_.compare_exchange_strong(state, Parked)) {
                     state_.wait(Parked, std::memory_order_acquire);
-                if (state_.load(std::memory_order_acquire) == Stop) return;
+                    state = state_.load(std::memory_order_acquire);
+                }
+                if (state == Stop) return;
                 batch_->run();
                 state_.store(Idle, std::memory_order_release);
             }
@@ -119,12 +126,12 @@ public:
     void tick(std::array<Mxm, units>& mxms, FabricFor fabric, Report report,
               std::size_t activation_col, std::size_t weight_col,
               StreamDirection weight_dir, std::size_t result_col, std::size_t cycle) {
-        std::array<Job, units> tasks;
+        std::array<std::optional<Job>, units> tasks;
         std::array<Batch, units> batches;
         unsigned count = 0;
         for (std::size_t m = 0; m < units; ++m) {
             if (!mxms[m].needs_edge()) continue;
-            auto& task = tasks[m];
+            auto& task = tasks[m].emplace();
             task.mxm = &mxms[m];
             try {
                 task.mxm->sample(fabric(m), activation_col, weight_col, weight_dir, task.edge);
@@ -147,10 +154,11 @@ public:
             workers_[i-1]->finish();
 
         for (std::size_t m = 0; m < units; ++m) {
-            auto& task = tasks[m];
             try {
-                if (task.error) std::rethrow_exception(task.error);
-                if (task.mxm) task.mxm->publish(fabric(m), weight_col, weight_dir, result_col);
+                if (auto& task = tasks[m]) {
+                    if (task->error) std::rethrow_exception(task->error);
+                    task->mxm->publish(fabric(m), weight_col, weight_dir, result_col);
+                }
             } catch (const std::exception& e) {
                 throw std::logic_error("MXM" + std::to_string(m) + " at cycle " +
                     std::to_string(cycle) + ": " + e.what());
