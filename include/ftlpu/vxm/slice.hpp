@@ -51,6 +51,7 @@ public:
     output_destinations_.fill(Hemisphere::East);
     owner_ = cycle_ = command_cycle_ = 0;
     active_ = false;
+    settled_ = false;
     topk_ = {};
     weights_ = {};
   }
@@ -73,6 +74,7 @@ public:
       columns_.resize(kTileCount);
 #endif
     active_ = true;
+    settled_ = false;
     command_cycle_ = cycle_;
     finished_.fill(false);
     launched_ = {};
@@ -175,6 +177,15 @@ public:
     const auto r = tile_required(t);
     return std::ranges::any_of(r, [](bool b) { return b; });
   }
+  // Only the system adapter calls this, before sampling any inputs. An
+  // ordinary empty edge must have cleared the last output, done pulse,
+  // consume mask and controller state. Always observe external buffers,
+  // Top-K and route weights, even after a long inactive interval.
+  bool advance_if_settled() {
+    if (!settled_ || !idle()) return false;
+    ++cycle_;
+    return true;
+  }
   void prepare_cycle() {
     for (unsigned t = 0; t < kTileCount; ++t) {
       required_[t].reset();
@@ -197,14 +208,16 @@ public:
                     std::size_t column, StreamDirection direction) {
     for (unsigned t = 0; t < kTileCount; ++t)
       for (unsigned s = 0; s < 32; ++s) {
-        StreamInputPort port(
-            fabric[hemisphere_index(input_group_source(s / 2))], column,
-            direction, "native VXM input");
-        if (!port.segment_valid(t, s))
-          continue;
-        const auto cells = port.peek_segment(t, s);
-        for (unsigned l = 0; l < kLanes; ++l)
-          input_[t].stream[s][l] = cells[l].data;
+        const auto& f = fabric[hemisphere_index(input_group_source(s / 2))];
+        const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+        if (const auto* packed = f.packed_view(column, t, id)) {
+          for (unsigned l = 0; l < kLanes; ++l)
+            input_[t].stream[s][l] = packed->bytes[l];
+        } else if (f.segment_valid(column, t, id)) {
+          const auto& cells = f.segment_view(column, t, id);
+          for (unsigned l = 0; l < kLanes; ++l)
+            input_[t].stream[s][l] = cells[l].data;
+        }
       }
   }
   void
@@ -215,16 +228,17 @@ public:
     for (unsigned t = 0; t < kTileCount; ++t)
       for (unsigned s = 0; s < 32; ++s)
         if (tile_output(t).consume[s]) {
-          StreamInputPort port(
-              fabric[hemisphere_index(input_group_source(s / 2))], column,
-              direction, "native VXM input");
-          port.consume_segment(t, s);
+          auto& f = fabric[hemisphere_index(input_group_source(s / 2))];
+          const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+          f.consume_segment(column, t, id, "native VXM input");
         }
   }
   std::uint16_t issued_stages(std::size_t sl) const { return issued_stages_.at(sl); }
   std::uint16_t arithmetic_stages(std::size_t sl) const { return arithmetic_stages_.at(sl); }
   void tick(std::ostream *os = nullptr,
             std::optional<std::size_t> log_tile = {}) {
+    const bool clearing_edge = idle();
+    settled_ = false;
     for (auto &v : outputs_)
       v.clear();
     issued_stages_ = {};
@@ -301,6 +315,7 @@ public:
     if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
         std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
       active_ = false;
+    settled_ = clearing_edge;
     ++cycle_;
   }
 
@@ -357,6 +372,6 @@ private:
   VxmRouteWeightArithmetic weights_;
   VxmCommand command_;
   std::uint64_t owner_{}, cycle_{}, command_cycle_{};
-  bool active_{}, topk_was_active_{};
+  bool active_{}, topk_was_active_{}, settled_{};
 };
 } // namespace ftlpu

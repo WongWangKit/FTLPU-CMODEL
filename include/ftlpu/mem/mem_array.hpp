@@ -338,6 +338,7 @@ public:
         executed_mem_.clear();
         executed_instructions_.clear();
         transport_commits_.clear();
+        transport_hint_ = {};
         read_responses_.clear();
         staged_read_responses_.clear();
         consumed_mem_.clear();
@@ -419,6 +420,7 @@ public:
     {
         if (!idle()) throw std::logic_error("MEM program has not drained");
         transport_commits_.clear();
+        transport_hint_ = {};
     }
 
     void configure_transport_commit(std::uint64_t generation, std::uint32_t launch,
@@ -1101,13 +1103,24 @@ private:
             else ++it->count;
         }
         if (instruction.transport_generation) {
-            auto found = std::find_if(transport_commits_.begin(), transport_commits_.end(),
-                [&](const auto& s) { return s.generation == instruction.transport_generation
+            // A launch normally commits many consecutive segments on this
+            // bank. Cache the index, never an address into the growable list.
+            auto& hint = transport_hint_[mem_slice][bank];
+            const auto matches = [&](const auto& s) {
+                return s.generation == instruction.transport_generation
                     && s.launch == instruction.transport_launch
-                    && s.slice == mem_slice && s.bank == bank; });
-            if (found == transport_commits_.end() || found->committed >= found->expected)
+                    && s.slice == mem_slice && s.bank == bank;
+            };
+            if (hint >= transport_commits_.size() || !matches(transport_commits_[hint])) {
+                auto it = std::find_if(transport_commits_.begin(), transport_commits_.end(), matches);
+                if (it == transport_commits_.end())
+                    throw std::logic_error("unbound or duplicate transport SRAM commit");
+                hint = std::size_t(it - transport_commits_.begin());
+            }
+            auto& entry = transport_commits_[hint];
+            if (entry.committed >= entry.expected)
                 throw std::logic_error("unbound or duplicate transport SRAM commit");
-            ++found->committed;
+            ++entry.committed;
             ++last_transport_commit_segments_;
         }
         if (capture_trace_) {
@@ -1220,6 +1233,8 @@ private:
         std::uint64_t expected, committed;
     };
     std::vector<TransportCommitState> transport_commits_{};
+    std::array<std::array<std::size_t, hw::kMemBanksPerSlice>,
+               hw::kMemSliceColumns> transport_hint_{};
     std::size_t last_transport_commit_segments_{0};
     std::uint64_t expert_output_generation_{},expert_output_task_{},expert_output_segments_{};
     struct ControlPending {std::size_t slice,bank,tile,row,remaining;bool write;StreamPayloadTileSegment bytes;};

@@ -728,11 +728,14 @@ private:
     void vxm_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::MxmEvaluated, "evaluating VXM");
-        vxm_.prepare_cycle();
-        transfer_mem_edges_to_vxm(sinks);
-        vxm_.tick(sinks.vxm, sinks.vxm_log_tile);
-        vxm_.consume_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
-        transfer_vxm_to_mem_edges(sinks);
+        if (!vxm_.advance_if_settled()) {
+            vxm_.prepare_cycle();
+            transfer_mem_edges_to_vxm(sinks);
+            vxm_.tick(sinks.vxm, sinks.vxm_log_tile);
+            vxm_.consume_streams(streams_, stream_layout_.vxm_input.column,
+                                 stream_layout_.vxm_input.direction);
+            transfer_vxm_to_mem_edges(sinks);
+        }
         for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
             auto& iq = icu_.quantize_iq(static_cast<Hemisphere>(h));
             auto command = icu_.compute_enabled() ? iq.dispatch_next() : std::nullopt;
@@ -1103,12 +1106,14 @@ private:
             const auto source_index = transfer.source_fabric;
             const auto destination_index = transfer.destination_fabric;
             const auto source = static_cast<Hemisphere>(source_index);
+            const auto& source_fabric = streams_[source_index];
+            if (!source_fabric.has_live_port(transfer.source.column, transfer.source.direction))
+                continue;
             auto destination = StreamOutputPort(
                 streams_[destination_index],
                 transfer.destination.column,
                 transfer.destination.direction,
                 transfer.name);
-            const auto& source_fabric = streams_[source_index];
             for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
                 for (std::size_t stream = 0;
                      stream < hw::kStreamsPerDirection; ++stream) {
@@ -1145,12 +1150,15 @@ private:
                     if (!source_fabric.segment_available_for_forwarding(
                             transfer.source.column, tile, stream_id)) continue;
 
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        const auto& cell = source_fabric.cell(
-                            transfer.source.column,
-                            tile, lane, stream_id);
-                        destination.write_cell(tile, lane, stream, cell);
-                    }
+                    // A bridge forwards provenance, but is not a new
+                    // transport ingress. Preserve per-lane metadata on
+                    // mixed, initialised and C2C-originating segments.
+                    const auto* p = source_fabric.packed_view(transfer.source.column, tile, stream_id);
+                    if (p && !p->transport && !p->last_all)
+                        destination.write_payload_segment(tile, stream, p->bytes, p->tag);
+                    else
+                        destination.write_segment(tile, stream, source_fabric.segment_view(
+                            transfer.source.column, tile, stream_id));
                     ++passive_bridge_transfer_counts_[source_index][stream];
                     last_passive_bridge_cycles_[source_index][stream] = cycle_ + 1;
                     if (sinks.system != nullptr) {
@@ -1190,13 +1198,10 @@ private:
                     "VXM output");
                 for (std::size_t byte = 0; byte < output.byte_count; ++byte) {
                     const auto stream = output.stream + byte;
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        stream_output.write_cell(
-                            tile, lane, stream,
-                            StreamCell::Valid(
-                                output.byte_values[lane][byte],
-                                lane + 1 == hw::kLanesPerTile));
-                    }
+                    StreamPayloadTileSegment data;
+                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                        data[lane] = output.byte_values[lane][byte];
+                    stream_output.write_payload_segment(tile, stream, data);
                 }
                 if (sinks.mem != nullptr && (!sinks.mem_log_tile.has_value() || tile == *sinks.mem_log_tile)) {
                     *sinks.mem << "  VXM -> MEM." << hemisphere_short_name(destination)

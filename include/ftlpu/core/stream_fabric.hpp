@@ -319,6 +319,11 @@ public:
         }
     }
 
+    bool has_live_port(std::size_t column, StreamDirection direction) const {
+        check_column(column);
+        return !current_.groups[2 * column + (direction == StreamDirection::West)].empty();
+    }
+
     // One physical hop per call. The read set never includes next_.
     void stage_link(const Link& link)
     {

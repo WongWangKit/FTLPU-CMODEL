@@ -238,7 +238,36 @@ void expert_tasks() {
     assignment+=tokens; ++task_id;
   }
 }
+void progression_checks() {
+  // Compare the fast rejection guard against explicit edge enumeration,
+  // including reversed order, unequal intervals and per-token expansion.
+  MxmProgram p;
+  p.runs.resize(2);
+  for (unsigned a=1; a<12; ++a)
+    for (unsigned b=1; b<12; ++b)
+      for (unsigned offset=0; offset<30; ++offset) {
+        for (unsigned reverse=0; reverse<2; ++reverse) {
+          p.runs[reverse] = {MxmStream::Compute, 7, 4, a, 0, 0, true};
+          p.runs[1-reverse] = {MxmStream::Compute, offset+1, 5, b, 0};
+          bool conflict = false;
+          for (unsigned i=0; i<8; ++i)
+            for (unsigned j=0; j<5; ++j)
+              conflict |= (7+i*a == offset+1+j*b);
+          bool rejected = false;
+          try { validate_mxm_program(p,2); }
+          catch (const std::invalid_argument&) { rejected = true; }
+          check(rejected == conflict, "wrong overlapping macro decision");
+        }
+      }
+  p.runs[0] = {MxmStream::Compute, UINT32_MAX-1, 2, 1, 0};
+  p.runs[1] = {MxmStream::Compute, UINT32_MAX, 1, UINT32_MAX, 0};
+  rejects([&]{validate_mxm_program(p);},"UINT32_MAX issue overlap was accepted");
+  p.runs[1].start = 1;
+  validate_mxm_program(p);
+}
+
 int main() try {
+  progression_checks();
   auto system = std::make_unique<TspSliceSystem>();
   for (unsigned t = 0; t < 4; ++t) system->tick({});
   check(system->mxm_unit(0).idle(), "empty native MXM drains");

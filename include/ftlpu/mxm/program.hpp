@@ -101,7 +101,10 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
   // Reject two commands on the same queue/edge at installation, not after
-  // modifying the hardware. Runs may interleave, so compare progressions.
+  // modifying the hardware. Most descriptors are chronological on their
+  // own queue. A start after that queue's greatest end cannot collide.
+  // For interleaving/unsorted descriptors check the exact common interval.
+  std::array<std::uint64_t,5> last{};
   for (std::size_t n = 0; n < p.runs.size(); ++n) {
     const auto &r = p.runs[n];
     const std::uint64_t count =
@@ -112,15 +115,28 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
       throw std::invalid_argument("native MXM run range");
     mxm_run_word(r, 0, buffer, c);
     mxm_run_word(r, static_cast<std::uint32_t>(count - 1), buffer, c);
+    const auto end = std::uint64_t(r.start) + (count - 1) * r.interval;
+    auto& through = last.at(static_cast<unsigned>(r.stream));
+    if (r.start > through) {
+      through = end;
+      continue;
+    }
+    through = std::max(through, end);
     for (std::size_t j = 0; j < n; ++j) {
       const auto &q = p.runs[j];
       if (q.stream != r.stream)
         continue;
       const auto qcount = std::uint64_t(q.count) * (q.per_token ? rows : 1);
       const auto qend = std::uint64_t(q.start) + (qcount - 1) * q.interval;
-      for (std::uint64_t i = 0; i < count; ++i) {
-        const auto t = std::uint64_t(r.start) + i * r.interval;
-        if (t >= q.start && t <= qend && (t - q.start) % q.interval == 0)
+      if (q.start > end || r.start > qend) continue;
+      // Both descriptors have already passed range and nonzero-II checks.
+      const auto lo = std::uint64_t(std::max(q.start, r.start));
+      const auto hi = std::min(qend, end);
+      const auto stride = std::gcd(r.interval, q.interval);
+      if ((lo - std::min(q.start, r.start)) % stride) continue;
+      const auto skip = (lo - r.start + r.interval - 1) / r.interval;
+      for (auto t = std::uint64_t(r.start) + skip*r.interval; t <= hi; t += r.interval) {
+        if ((t - q.start) % q.interval == 0)
           throw std::invalid_argument("overlapping native MXM command runs");
       }
     }
@@ -194,6 +210,7 @@ public:
       append_mxm_macro(ram, p.runs[index]);
     macro_words_ = std::move(ram);
     program_ = std::move(p);
+    config_ = mxm_program_config(program_);
     rows_ = rows;
     buffer_ = buffer;
     ready_ = true;
@@ -231,7 +248,7 @@ public:
         throw std::logic_error("MXM active context overflow");
       *it = {run, edge, 0, run.count * (run.per_token ? rows_ : 1)};
     }
-    const auto c = mxm_program_config(program_);
+    const auto& c = config_;
     bool live = false;
     for (auto &slots : contexts_)
       for (auto &ctx : slots) {
@@ -278,6 +295,7 @@ private:
   };
   std::array<std::array<Context, hw::kIcuMxmMacroContextDepth>, 5> contexts_{};
   std::array<bool, 5> launch_{};
+  rtl::Config config_;
   std::vector<std::uint32_t> macro_words_;
   std::size_t cursor_{}, decoded_{};
   MxmProgram program_;
