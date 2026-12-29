@@ -93,6 +93,12 @@ target_link_libraries(native_mxm_system_test PRIVATE ftlpu_cmodel)
 add_test(NAME subsystem.mxm.native COMMAND native_mxm_system_test)
 set_tests_properties(subsystem.mxm.native PROPERTIES LABELS "subsystem;mxm;moe;mem;fast")
 
+add_executable(side_dispatch_test tests/subsystem/system/side_dispatch_test.cpp)
+target_link_libraries(side_dispatch_test PRIVATE ftlpu_cmodel)
+add_test(NAME subsystem.system.side_dispatch COMMAND side_dispatch_test)
+set_tests_properties(subsystem.system.side_dispatch PROPERTIES
+    ENVIRONMENT "FTLPU_SIM_MXM_THREADS=2" TIMEOUT 30 LABELS "subsystem;mxm;mem;fast")
+
 
 add_executable(native_vxm_system_test tests/subsystem/system/native_vxm_test.cpp)
 target_link_libraries(native_vxm_system_test PRIVATE ftlpu_cmodel)

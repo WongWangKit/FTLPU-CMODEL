@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <vector>
 #include <bit>
 #include <cstddef>
 
@@ -30,7 +31,11 @@ struct Digest {
     }
 };
 inline Digest ddr, mem, mxm, vxm, system_edge;
-inline U side;
+inline thread_local U side;
+// Keep the historical east-then-west digest order even with concurrent
+// private MEM engines. Only the west task writes this scratch and the main
+// thread drains it after the edge barrier, before either side can issue again.
+inline std::vector<std::array<U,17>> west;
 struct Sink {
     std::FILE *out=nullptr;
     Sink() {
@@ -41,6 +46,13 @@ struct Sink {
 };
 template<class Mem>
 inline void issue(U s, U b, U t, const Mem& op) {
+    if (side == 1) {
+        west.push_back({side,s,b,t,op.address,op.stream,U(op.opcode),op.map_stream,
+            op.preserve_stream,op.transport_generation,op.transport_launch,
+            op.diagonal_phase,op.routing_owner,op.routing_transfer,
+            op.expert_task_generation,op.expert_task_id,op.delay3});
+        return;
+    }
     mem(side,s,b,t,op.address,op.stream,op.opcode,op.map_stream,
         op.preserve_stream,op.transport_generation,op.transport_launch,
         op.diagonal_phase,op.routing_owner,op.routing_transfer,
@@ -48,6 +60,8 @@ inline void issue(U s, U b, U t, const Mem& op) {
 }
 template<class Units, class Vector, class Fabrics, class Switches>
 inline void observe(const Units& units, const Vector& vec, const Fabrics& sr, const Switches& sxm) {
+    for (const auto& insn : west) mem.list(insn);
+    west.clear();
     for (auto& unit:units) {
         const auto& o=unit.core().output();
         mxm(o.fault);

@@ -79,6 +79,17 @@ def instrument(cm, rt):
     route = ("                stage_selected_links(hemisphere, fabric);"
              if "stage_selected_links(" in system.read_text()
              else "                stream_layout_.topology.stage_active_routes(")
+    # Parallel sides overlap. Time the single enclosing scope on the parent,
+    # never accumulate worker-thread seconds into exclusive wall time.
+    parallel = "tick_sides(" in system.read_text()
+    memory = [("        mem_sxm_commit_phase(sinks);", "Commit")] if parallel else [
+        ("                    mems_[hemisphere].evaluate(fabric, trace);", "Mem"),
+        ("                    mems_[hemisphere].evaluate_transport_only(fabric, trace);", "Mem"),
+        ("                if (c2cs_[hemisphere].has_value()) {\n                    evaluate_c2c", "@simtime::stats.stop(simtime::Sxm);"),
+        (route, "@simtime::stats.stop(simtime::C2c);"),
+        ("                fabric.commit_cycle();", "@simtime::stats.stop(simtime::Links);"),
+        ("                fabric.commit_cycle();", "Commit"),
+    ]
     patch(system, [
         ("        dispatch_phase(sinks);", "Dispatch"),
         ("        if (compute_frozen_) {\n            // Leave command",
@@ -90,12 +101,7 @@ def instrument(cm, rt):
         ("            transfer_vxm_to_mem_edges(sinks);", "VxmOut"),
         ("        transfer_unconsumed_streams_across_vxm(sinks);", "@simtime::stats.stop(simtime::Quant);"),
         ("            vxm_phase(sinks);", "Bridge"),
-        ("                    mems_[hemisphere].evaluate(fabric, trace);", "Mem"),
-        ("                    mems_[hemisphere].evaluate_transport_only(fabric, trace);", "Mem"),
-        ("                if (c2cs_[hemisphere].has_value()) {\n                    evaluate_c2c", "@simtime::stats.stop(simtime::Sxm);"),
-        (route, "@simtime::stats.stop(simtime::C2c);"),
-        ("                fabric.commit_cycle();", "@simtime::stats.stop(simtime::Links);"),
-        ("                fabric.commit_cycle();", "Commit"),
+        *memory,
         ("        end_cycle_phase();", "Dma"),
     ])
     patch(folder/"vxm/slice.hpp", [

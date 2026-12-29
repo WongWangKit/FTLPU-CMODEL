@@ -769,7 +769,11 @@ private:
     void mem_sxm_commit_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::VxmEvaluated, "committing MEM and SXM");
-        for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
+        // Text sinks may alias and must see complete records in source order.
+        // External chip links can also be shared by the system harness.
+        const bool serial = sinks.mem || sinks.sxm ||
+            std::ranges::any_of(c2c_inbound_links_, [](auto* link) { return link != nullptr; });
+        mxm_dispatch_.tick_sides(serial, [&](std::size_t hemisphere, MxmDispatch::TransportOrder* order) {
             try {
                 auto& fabric = streams_[hemisphere];
                 if (sinks.mem != nullptr) {
@@ -784,9 +788,11 @@ private:
                     mems_[hemisphere].evaluate(fabric, trace);
                     sxms_[hemisphere].evaluate(fabric);
                 }
+                if (order && hemisphere == 1 && !order->wait()) return;
                 if (c2cs_[hemisphere].has_value()) {
                     evaluate_c2c(hemisphere, fabric);
                 }
+                if (order && hemisphere == 0) order->release();
                 stage_selected_links(hemisphere, fabric);
                 fabric.commit_cycle();
 
@@ -809,7 +815,7 @@ private:
                             << " system_cycle " << cycle_ << '\n';
                 sxms_[hemisphere].log_cycle(*sinks.sxm);
             }
-        }
+        });
         phase_ = CyclePhase::MemSxmCommitted;
     }
 
