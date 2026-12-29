@@ -64,6 +64,13 @@ void run(Ddr4Model& m, unsigned trial) {
     c.write_latency_cycles = trial * 3;
     c.latency_random_seed = random();
     c.read_latency_jitter_cycles = c.write_latency_jitter_cycles = trial % 2 ? 11 : 0;
+    if (trial >= 24) {
+        // Reads on the wheel boundary and over multiple rotations. Keep
+        // jitter, simultaneous write traffic and resets in the replay.
+        c.bank_timing = true;
+        c.read_latency_cycles = std::array<unsigned,4>{255,256,257,1030}[trial%4];
+        c.request_queue_depth = 256;
+    }
     m.configure(c);
     log('T', trial, m.cycle(), hw::kPhysicalVectorBytes, c.bank_timing, c.request_queue_depth);
     for (const auto addr : origins) m.initialize_vector(addr, vector());
@@ -126,6 +133,6 @@ void run(Ddr4Model& m, unsigned trial) {
 int main() {
     std::ios_base::sync_with_stdio(false);
     Ddr4Model d;
-    for (unsigned i=0; i<24; ++i) run(d, i);
+    for (unsigned i=0; i<32; ++i) run(d, i);
     return 0;
 }

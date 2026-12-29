@@ -148,7 +148,8 @@ public:
         active_.clear();
         bank_order_.clear();
         bank_slots_.clear();
-        eligible_.clear();
+        for (auto& bucket : wake_) bucket.clear();
+        sleeping_ = 0;
         payloads_.clear();
         available_.clear();
         read_completions_.clear();
@@ -176,7 +177,8 @@ public:
     std::size_t cycle() const noexcept { return cycle_; }
     bool idle() const noexcept
     {
-        return requests_.empty() && active_.empty() && bank_order_.empty() && responses_.empty();
+        return requests_.empty() && active_.empty() && bank_order_.empty() && !sleeping_ &&
+            responses_.empty();
     }
     bool drained() const noexcept {
         return idle() && read_completions_.empty() && write_completions_.empty();
@@ -199,7 +201,7 @@ public:
     }
     bool can_accept_request() const noexcept
     {
-        return requests_.size() + active_.size() + bank_order_.size() + responses_.size()
+        return requests_.size() + active_.size() + bank_order_.size() + sleeping_ + responses_.size()
             < config_.request_queue_depth;
     }
     bool can_accept_request(std::size_t lane) const {
@@ -311,7 +313,7 @@ public:
             for (auto& request : requests_) {
                 const auto slot = request.payload;
                 bank_slots_[slot] = ActiveRequest{std::move(request), 0, cycle_, cycle_};
-                bank_order_.push_back({slot, 0});
+                bank_order_.push_back(slot);
             }
             requests_.clear();
             tick_banked();
@@ -402,12 +404,31 @@ private:
     // separately so removing a retired request only moves small handles.
     // Unscheduled commands and all writes are examined every edge. A
     // scheduled read cannot arbitrate, transfer, or retire before "due".
-    struct Handle {
-        std::size_t slot, wake;
-    };
-    std::vector<Handle> bank_order_;
+    std::vector<std::size_t> bank_order_;
     std::vector<ActiveRequest> bank_slots_;
-    std::vector<std::size_t> eligible_;
+    // An implementation detail, independent of the simulated queue depth
+    // and latency. A delay covering several revolutions is checked against
+    // its absolute due edge. It never releases its physical queue credit.
+    static constexpr std::size_t wheel_size = 256;
+    std::array<std::vector<std::size_t>, wheel_size> wake_;
+    std::size_t sleeping_{};
+
+    void wake_reads() {
+        auto& bucket = wake_[cycle_ % wheel_size];
+        // Preserve the original request order for every arbitration tie,
+        // per-lane selection and completion, even across different stripes.
+        std::erase_if(bucket, [&](std::size_t slot) {
+            const auto& a = bank_slots_[slot];
+            if (a.due > cycle_) return false;
+            const auto where = std::lower_bound(bank_order_.begin(), bank_order_.end(),
+                a.request.id, [&](std::size_t active, RequestId id) {
+                    return bank_slots_[active].request.id < id;
+                });
+            bank_order_.insert(where, slot);
+            --sleeping_;
+            return true;
+        });
+    }
 
     struct Response {
         std::size_t due, port;
@@ -425,17 +446,15 @@ private:
         return r.remaining_latency ? r.remaining_latency - 1 : 0;
     }
 
-    void schedule_commands() {
+    bool schedule_commands() {
         using Timing = DdrBankTiming;
         const auto edge = cycle_ + 1;
         banks_.begin(edge, config_);
         std::array<bool, Timing::ports> writing{};
-        eligible_.clear();
+        if (sleeping_) wake_reads();
+        bool delay = false;
         for (std::size_t i = 0; i < bank_order_.size(); ++i) {
-            const auto& handle = bank_order_[i];
-            if (handle.wake > cycle_) continue;
-            eligible_.push_back(handle.slot);
-            auto& a = bank_slots_[handle.slot];
+            auto& a = bank_slots_[bank_order_[i]];
             // W data stays ordered even when an older vector spans stripes.
             if (a.write() && a.port() != Timing::no_port) {
                 if (writing[a.port()]) {
@@ -450,8 +469,7 @@ private:
         }
         for (const auto& w : banks_.winners) {
             if (!w.valid) continue;
-            auto& handle = bank_order_[w.index];
-            auto& a = bank_slots_[handle.slot];
+            auto& a = bank_slots_[bank_order_[w.index]];
             const auto addr = Timing::decode(a.address());
             const auto cost = config_.row_penalty[w.hit];
             if (config_.refresh_cycles && cost >= banks_.until_refresh[addr.channel])
@@ -463,8 +481,9 @@ private:
             a.due = cycle_ + cost + config_.route_penalty[a.distance];
             if (!a.write() && !a.bytes_transferred) a.due += registered_delay(a.request);
             a.scheduled = true;
-            if (!a.write()) handle.wake = a.due;
+            delay |= !a.write() && a.due > cycle_;
         }
+        return delay;
     }
 
     void serve_stripe(ActiveRequest& a) {
@@ -487,12 +506,12 @@ private:
     }
 
     void tick_banked() {
-        schedule_commands();
+        const bool delayed_reads = schedule_commands();
         // Each active vector owns exactly one request credit. Re-evaluate
         // eligibility after every grant since unrelated ports share each bus.
         std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
             kTransportLaneCount> choices{};
-        for (const auto slot : eligible_) {
+        for (const auto slot : bank_order_) {
             auto& a = bank_slots_[slot];
             if (!a.scheduled || a.due > cycle_ || !a.request.transport_lane ||
                 !banks_.capacity[channel(a.address())]) continue;
@@ -517,7 +536,7 @@ private:
                 --left;
             }
         }
-        for (const auto slot : eligible_) {
+        for (const auto slot : bank_order_) {
             if (!left) break;
             auto& a = bank_slots_[slot];
             if (a.request.transport_lane || !a.scheduled || a.due > cycle_ ||
@@ -525,15 +544,20 @@ private:
             serve_stripe(a);
             --left;
         }
-        if (std::any_of(grants_.begin(), grants_.end(), [](const Grant& g) { return g.tail; }))
-            retire_vectors();
+        if (delayed_reads || std::any_of(grants_.begin(), grants_.end(),
+                                         [](const Grant& g) { return g.tail; }))
+            retire_or_park();
         if (!responses_.empty()) acknowledge_writes();
     }
 
-    void retire_vectors() {
-        std::erase_if(bank_order_, [&](const Handle& handle) {
-            if (handle.wake > cycle_) return false;
-            auto& a = bank_slots_[handle.slot];
+    void retire_or_park() {
+        std::erase_if(bank_order_, [&](std::size_t slot) {
+            auto& a = bank_slots_[slot];
+            if (!a.write() && a.scheduled && a.due > cycle_) {
+                wake_[a.due % wheel_size].push_back(slot);
+                ++sleeping_;
+                return true;
+            }
             if (a.bytes_transferred != hw::kPhysicalVectorBytes) return false;
             auto& r = a.request;
             if (a.write())
