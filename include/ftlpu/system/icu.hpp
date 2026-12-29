@@ -1506,9 +1506,9 @@ public:
                 if(!mem_transport_queues_.empty())mem_transport_queues_[queue].hold_and_prefetch_cycle();
                 continue;
             }
-            auto instruction = std::optional<MemInstruction>{};
+            std::optional<MemInstruction> instruction;
             if (compute_enabled_)
-                instruction = mem_queues_[queue].dispatch_next();
+                mem_queues_[queue].dispatch_into(instruction);
             else if (program_loading_) {} // No fetch/auto-launch while i-MEM is being written.
             else if (common_barriers_.configured())
                 mem_queues_[queue].hold_compute_cycle();
@@ -1525,9 +1525,9 @@ public:
             }
             if (!program_loading_ && queue_control_transport_enabled_[queue] && !queue_control_transport_ticked_[queue])
                 mem_transport_queues_[queue].prefetch_transport_cycle();
-            auto transport = program_loading_ || mem_transport_queues_.empty() || queue_control_transport_enabled_[queue]
-                ? std::optional<MemInstruction>{}
-                : mem_transport_queues_[queue].dispatch_next();
+            std::optional<MemInstruction> transport;
+            if (!program_loading_ && !mem_transport_queues_.empty() && !queue_control_transport_enabled_[queue])
+                mem_transport_queues_[queue].dispatch_into(transport);
             if (instruction && transport)
                 throw StaticScheduleError("MEM transport and compute contend for the shared bank issue port");
             if (transport) {

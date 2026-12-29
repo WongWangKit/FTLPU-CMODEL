@@ -1055,6 +1055,18 @@ public:
         return result;
     }
 
+    // The distributed MEM array polls two stores per physical bank. In
+    // a quiet slot no large instruction temporary has to cross the call
+    // boundary. The same local RUN transition still updates the trace.
+    void dispatch_into(std::optional<FuncInstruction>& result)
+    {
+        if (!task_owned_ && advance_quiet_run()) {
+            result.reset();
+            return;
+        }
+        result = dispatch_next();
+    }
+
     // Physical response capture remains live while all execution coordinates,
     // decoder FSMs, loop state and logical deadlines are held.
     void hold_compute_cycle()
@@ -1153,29 +1165,7 @@ public:
 
     std::optional<FuncInstruction> tick()
     {
-        if (drained_native_ && configured_) {
-            // Only the public RUN clock changes. A previously paused queue
-            // must clear the hold record on the first resumed edge.
-            if (last_trace_.action != IcuQueueAction::Idle)
-                begin_trace(IcuQueueAction::Idle);
-            notify_emitted_ = false;
-            last_trace_.cycle = cycle_++;
-            return std::nullopt;
-        }
-        // A fixed point has no IQ traffic, control boundaries, notifications
-        // or outstanding decoder requests. Keep both clocks and the public
-        // edge trace live, even when there is no issue or admission to test.
-        if (cycle_ < inactive_until_ && configured_ && !statistics_visible_) {
-            if (last_trace_.action != IcuQueueAction::MacroWait) {
-                last_trace_ = IcuQueueCycleTrace{};
-                last_trace_.action = IcuQueueAction::MacroWait;
-            }
-            notify_emitted_ = false;
-            last_trace_.cycle = cycle_++;
-            ++wait_samples_;
-            ++queue_control_physical_cycles_;
-            return std::nullopt;
-        }
+        if (advance_quiet_run()) return std::nullopt;
         ensure_configured();
         if (raw_macro_mode_) return tick_raw_macro();
         notify_emitted_ = false;
@@ -2085,6 +2075,34 @@ private:
             IcuMacroInstruction<FuncInstruction>{
                 decoded->schedule, std::move(decoded->instruction)},
             decoded->record_index, decoded->admission_cycle);
+    }
+
+    bool advance_quiet_run()
+    {
+        if (drained_native_ && configured_) {
+            // Only the public RUN clock changes. A previously paused queue
+            // must clear the hold record on the first resumed edge.
+            if (last_trace_.action != IcuQueueAction::Idle)
+                begin_trace(IcuQueueAction::Idle);
+            notify_emitted_ = false;
+            last_trace_.cycle = cycle_++;
+            return true;
+        }
+        // A fixed point has no IQ traffic, control boundaries, notifications
+        // or outstanding decoder requests. Keep both clocks and the public
+        // edge trace live, even when there is no issue or admission to test.
+        if (cycle_ < inactive_until_ && configured_ && !statistics_visible_) {
+            if (last_trace_.action != IcuQueueAction::MacroWait) {
+                last_trace_ = IcuQueueCycleTrace{};
+                last_trace_.action = IcuQueueAction::MacroWait;
+            }
+            notify_emitted_ = false;
+            last_trace_.cycle = cycle_++;
+            ++wait_samples_;
+            ++queue_control_physical_cycles_;
+            return true;
+        }
+        return false;
     }
 
     void flush_waits() const noexcept

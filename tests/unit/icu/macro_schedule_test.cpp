@@ -47,6 +47,9 @@ try {
     require(firstAfterReset && firstAfterReset->address == 33 && !empty.dispatch_next() &&
             !empty.last_trace().issue_pc && empty.cycle() == 2,
             "empty cache survived replacement or retained issue");
+    empty.dispatch_into(firstAfterReset);
+    require(!firstAfterReset && empty.last_trace().cycle == 2 && empty.cycle() == 3,
+            "quiet native dispatch published a previous instruction");
     Queue queue;
     queue.push_macro(IcuMacroSchedule {
         3, 3, 2, 1, 2, 8, 16,
@@ -56,8 +59,9 @@ try {
     prime(queue);
     std::vector<std::pair<std::size_t, std::size_t>> issues;
     for (std::size_t cycle = 0; cycle < 16; ++cycle) {
-        if (const auto instruction = queue.tick())
-            issues.emplace_back(cycle, instruction->address);
+        std::optional<MemInstruction> instruction;
+        queue.dispatch_into(instruction);
+        if (instruction) issues.emplace_back(cycle, instruction->address);
     }
     require(issues == std::vector<std::pair<std::size_t, std::size_t>> {
         {3, 100}, {5, 101}, {7, 102},
