@@ -61,7 +61,7 @@ public:
         clear(next_);
         std::fill(full_time_.begin(), full_time_.end(), never);
         free_.clear();
-        for (std::size_t i = payload_.size(); --i;) free_.push_back(i);
+        for (std::size_t i = payload_.size(); --i;) free_.push_back(static_cast<Slot>(i));
         std::fill(references_.begin(), references_.end(), 0);
         cycle_ = 0;
         cycle_open_ = false;
@@ -466,7 +466,15 @@ private:
     static_assert(hw::kLanesPerTile <= 32);
     static constexpr Mask full = Mask((std::uint64_t{1} << hw::kLanesPerTile) - 1);
     static constexpr std::size_t per_column = hw::kTileRows * hw::kStreams;
-    static constexpr std::size_t slots(std::size_t n) { return n * per_column; }
+    // A slot names a row in one of the two edge stores, never a host
+    // address. Check the doubled pool (including the invalid row) before
+    // narrowing so no payload reference or fan-out count can wrap.
+    using Slot = std::uint32_t;
+    static constexpr std::size_t slots(std::size_t n) {
+        if (n > (std::numeric_limits<Slot>::max() - 1) / 2 / per_column)
+            throw std::length_error("stream-register pool exceeds host index range");
+        return n * per_column;
+    }
 
     enum class ProducerKind : std::uint8_t {
         None,
@@ -477,15 +485,20 @@ private:
         Other,
     };
     struct Entry {
-        std::size_t data{};
+        Slot data{};
         Mask valid{}, transport{}, consumed{};
         ProducerKind producer{};
         bool transferred{};
     };
     struct State {
-        explicit State(std::size_t n) : entries(slots(n)), groups(n * 2) {}
+        explicit State(std::size_t n) : entries(slots(n)), groups(n * 2) {
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                const auto streams = i % 2 ? hw::kStreams - hw::kEastStreams : hw::kEastStreams;
+                groups[i].reserve(streams * hw::kTileRows);
+            }
+        }
         std::vector<Entry> entries;
-        std::vector<std::vector<std::size_t>> groups;
+        std::vector<std::vector<Slot>> groups;
         std::size_t compute{}, transport{};
     };
     using History = std::array<std::size_t, hw::kLanesPerTile>;
@@ -535,7 +548,7 @@ private:
 
     // At most one live buffer per physical slot in either register bank.
     // Index zero is the permanent all-invalid segment.
-    std::size_t acquire() {
+    Slot acquire() {
         const auto id = free_.back();
         free_.pop_back();
         references_[id] = 1;
@@ -546,15 +559,15 @@ private:
         return (k / per_column) * 2 + ((k % per_column) / hw::kTileRows >= hw::kEastStreams);
     }
     void allocate(State& state, std::size_t k) {
-        state.groups[group_for(k)].push_back(k);
+        state.groups[group_for(k)].push_back(static_cast<Slot>(k));
         state.entries[k].data = acquire();
     }
-    void share(std::size_t k, Entry& src, std::vector<std::size_t>& group,
+    void share(std::size_t k, Entry& src, std::vector<Slot>& group,
                ProducerKind producer) {
         // The current reference retires at commit. Move it to the first
         // full-width successor. Further destinations are real fan-out, so
         // each needs an extra reference until the corresponding edge.
-        group.push_back(k);
+        group.push_back(static_cast<Slot>(k));
         next_.entries[k] = {src.data, src.valid, src.transport, 0, producer, false};
         if (src.transferred) ++references_[src.data];
         src.transferred = true;
@@ -674,7 +687,7 @@ private:
     std::vector<std::array<ProducerKind, hw::kLanesPerTile>> producers_;
     std::vector<History> last_;
     mutable std::vector<StreamTileSegment> payload_;
-    std::vector<std::size_t> references_, free_;
+    std::vector<Slot> references_, free_;
     std::vector<PackedSlot> packed_;
     std::vector<std::size_t> full_time_;
     bool any_consumed_{false};
