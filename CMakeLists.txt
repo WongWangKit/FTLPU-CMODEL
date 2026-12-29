@@ -73,6 +73,11 @@ if(FTLPU_BUILD_FULL_SHAPE_TESTS)
     set_tests_properties(model.native.ffn_full PROPERTIES LABELS "model;native;slow" TIMEOUT 600)
 endif()
 
+add_executable(mem_relay_test tests/unit/mem/relay_test.cpp)
+target_link_libraries(mem_relay_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.mem.relay COMMAND mem_relay_test)
+set_tests_properties(unit.mem.relay PROPERTIES LABELS "unit;mem;fast")
+
 add_executable(mem_port_test tests/unit/mem/port_test.cpp)
 target_link_libraries(mem_port_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.mem.port COMMAND mem_port_test)

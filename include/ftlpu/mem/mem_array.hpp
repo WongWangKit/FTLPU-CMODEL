@@ -117,15 +117,16 @@ public:
         void reset_execution_state()
         {
             for (auto& stage : stages_) stage = {};
-            in_flight_ = origin_ = 0;
+            in_flight_ = origin_ = phase_ = 0;
             rotating_ = true;
+            long_hops_ = false;
             addresses_.clear();
         }
 
         const InstructionSlot& instruction(std::size_t channel, std::size_t tile) const
         {
             if (tile >= tiles_) throw std::out_of_range("MEM tile out of range");
-            return stages_.at(channel * tiles_ + physical(tile)).execute;
+            return stages_.at(channel * tiles_ + physical(tile)).*slots_[phase_];
         }
 
         template<class Predicate>
@@ -154,7 +155,7 @@ public:
         // No address means the queue retains its Gather until a later edge.
         bool issue(std::size_t channel, MemInstruction instruction)
         {
-            if (stages_.at(channel * tiles_ + origin_).execute) return false;
+            if (stages_.at(channel * tiles_ + origin_).*slots_[phase_]) return false;
             if (is_diagonal_mem_access(instruction.opcode)) {
                 check_diagonal_row_group(instruction.address, sram.active_rows(), tiles_);
                 instruction.diagonal_phase = instruction.address % tiles_;
@@ -168,19 +169,14 @@ public:
                 instruction.routing_transfer = address.tag;
                 addresses_.pop_front();
             }
-            // Ordinary instructions only change their tile number. A long
-            // hop or a diagonal address update needs the explicit d1/d2
-            // stages, including all checks for an unsafe 3-to-1 switch.
-            if (rotating_ && (instruction.delay3 || is_diagonal_mem_access(instruction.opcode))) {
-                if (origin_)
-                    for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
-                        auto first = stages_.begin() + base;
-                        std::rotate(first, first + origin_, first + tiles_);
-                    }
-                origin_ = 0;
-                rotating_ = false;
-            }
-            stages_[channel * tiles_ + origin_].execute = instruction;
+            // A uniform wave has a fixed spacing between execute slots.
+            // Mixed hops and diagonal addresses need the explicit edge
+            // logic, including the illegal 3-to-1 transition check.
+            if (!in_flight_) long_hops_ = instruction.delay3;
+            if (rotating_ && (long_hops_ != instruction.delay3 ||
+                              is_diagonal_mem_access(instruction.opcode)))
+                materialize();
+            stages_[channel * tiles_ + origin_].*slots_[phase_] = instruction;
             ++in_flight_;
             return true;
         }
@@ -193,7 +189,7 @@ public:
             if (!in_flight_) return;
             for (std::size_t base = 0; base < stages_.size(); base += tiles_)
             for (std::size_t tile = 0; tile < tiles_; ++tile) {
-                const auto& slot = stages_[base + physical(tile)].execute;
+                const auto& slot = stages_[base + physical(tile)].*slots_[phase_];
                 if (!slot) continue;
                 const auto& op = *slot;
                 trace(tile, op);
@@ -219,13 +215,21 @@ public:
         {
             if (!in_flight_) return;
             if (rotating_) {
-                origin_ = origin_ ? origin_ - 1 : tiles_ - 1;
-                for (std::size_t i = origin_; i < stages_.size(); i += tiles_) {
-                    auto& last = stages_[i].execute;
+                const auto tail = origin_ ? origin_ - 1 : tiles_ - 1;
+                for (std::size_t i = tail; i < stages_.size(); i += tiles_) {
+                    auto& last = stages_[i].*slots_[phase_];
                     in_flight_ -= last.has_value();
                     last.reset();
                 }
-                if (!in_flight_) origin_ = 0;
+                // The linear order is SL0, d1, d2, SL1, d1, d2, ...
+                // In a long train one edge rotates one slot, not one SL.
+                // Two unused positions after the last SL stay empty.
+                if (!in_flight_) origin_ = phase_ = 0;
+                else if (phase_) --phase_;
+                else {
+                    origin_ = tail;
+                    phase_ = long_hops_ ? 2 : 0;
+                }
                 return;
             }
             // An issued op occupies exactly one of execute/d1/d2 until it
@@ -268,7 +272,32 @@ public:
             auto index = tile + origin_;
             return index < tiles_ ? index : index - tiles_;
         }
-        std::size_t tiles_, origin_{};
+        inline static constexpr std::array<InstructionSlot Stage::*, 3> slots_{
+            &Stage::execute, &Stage::d1, &Stage::d2};
+        // Re-establish stage-local execute/d1/d2 on a change in hop mode.
+        // After aligning the head tile, each missing relay is either in the
+        // same tile or its predecessor. Descending order preserves both.
+        void materialize()
+        {
+            for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
+                auto first = stages_.begin() + base;
+                if (origin_) std::rotate(first, first + origin_, first + tiles_);
+                if (long_hops_) {
+                    for (std::size_t t = tiles_; t--;) {
+                        const auto read = [&](unsigned delay) -> InstructionSlot {
+                            if (!t && delay) return {};
+                            const auto offset = 3*t + phase_ - delay;
+                            return first[offset/3].*slots_[offset%3];
+                        };
+                        first[t] = Stage{read(0), read(2), read(1)};
+                    }
+                }
+            }
+            origin_ = phase_ = 0;
+            rotating_ = false;
+        }
+        std::size_t tiles_, origin_{}, phase_{};
+        bool long_hops_{};
         bool rotating_{true};
         std::vector<Stage> stages_;
         std::size_t in_flight_{};
