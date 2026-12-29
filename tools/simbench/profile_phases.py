@@ -16,8 +16,8 @@ HEADER = r"""
 
 namespace simtime {
 enum Phase {
-    Before, Loader, Dispatch, Routing, MxmInput, MxmComputeAndSync, MxmOutput,
-    VxmIn, Vxm1, Vxm2, VxmOut, Quant, Bridge, Mem, Sxm, C2c, Links, Commit, Dma, Ddr, Paging, Trace, After, Count
+    Before, Loader, PreMemIssue, MemIssue, Dispatch, Routing, MxmInput, MxmComputeAndSync, MxmOutput,
+    VxmIn, Vxm1, Vxm2, VxmOut, Quant, Bridge, MemPrepare, MemOps, Mem, Sxm, C2c, Links, Commit, Dma, Ddr, Paging, Trace, After, Count
 };
 struct Profile {
     using Clock = std::chrono::steady_clock;
@@ -35,7 +35,7 @@ struct Profile {
         if (!path) return;
         auto* log = std::fopen(path,"w");
         if (!log) return;
-        std::fprintf(log,"clock,edges,before,loader,dispatch,routing,mxm_input,mxm_compute_sync,mxm_output,vxm_in,vxm1,vxm2,vxm_out,quant,bridge,mem,sxm,c2c,links,commit,dma,ddr,paging,trace,after\n");
+        std::fprintf(log,"clock,edges,before,loader,pre_mem_icu,mem_icu,dispatch,routing,mxm_input,mxm_compute_sync,mxm_output,vxm_in,vxm1,vxm2,vxm_out,quant,bridge,mem_prepare,mem_ops,mem,sxm,c2c,links,commit,dma,ddr,paging,trace,after\n");
         for (unsigned m=0; m<3; ++m) {
             std::fprintf(log,"%s,%llu", m==0?"transport":m==1?"compute":"hold",
                          (unsigned long long)counts[m]);
@@ -50,7 +50,9 @@ inline Profile stats;
 """
 
 
-def instrument(cm, rt):
+def instrument(cm, rt, option=None):
+    if option not in (None, '--serial'):
+        raise ValueError('pass CM RT [--serial]')
     cm, rt = Path(cm).resolve(), Path(rt).resolve()
     for root in (cm, rt):
         if any((p/".git").exists() for p in [root, *root.parents]):
@@ -81,7 +83,25 @@ def instrument(cm, rt):
              else "                stream_layout_.topology.stage_active_routes(")
     # Parallel sides overlap. Time the single enclosing scope on the parent,
     # never accumulate worker-thread seconds into exclusive wall time.
-    parallel = "tick_sides(" in system.read_text()
+    parallel = "tick_sides(" in system.read_text() and option != "--serial"
+    if option == "--serial":
+        # Side-local marks are only safe on the thread driving the edge.
+        patch(system, [
+            ("        dispatch_phase(sinks);",
+             '@if (mxm_dispatch_.enabled()) throw std::logic_error("profile built for a single host thread");'),
+        ])
+        patch(folder/"mem/mem_array.hpp", [
+            ("        execute_current_instructions(fabric);", "@simtime::stats.stop(simtime::MemPrepare);"),
+            ("        execute_current_instructions(fabric);", "MemOps"),
+        ])
+    patch(folder/"system/icu.hpp", [
+        ("        for (std::size_t queue = 0; queue < kMemQueues; ++queue) {\n"
+         "            queue_control_transport_ticked_[queue]=false;", "@simtime::stats.stop(simtime::PreMemIssue);"),
+        ("        if (compute_enabled_)\n"
+         "        for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {\n"
+         "            const auto transpose = sxm_transpose_queues_[hemisphere].dispatch_next();",
+         "@simtime::stats.stop(simtime::MemIssue);"),
+    ])
     memory = [("        mem_sxm_commit_phase(sinks);", "Commit")] if parallel else [
         ("                    mems_[hemisphere].evaluate(fabric, trace);", "Mem"),
         ("                    mems_[hemisphere].evaluate_transport_only(fabric, trace);", "Mem"),

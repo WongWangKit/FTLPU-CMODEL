@@ -1,0 +1,52 @@
+Total samples: 47859, end: 47859
+function
+ 17.2%     8211 rtl::Supercell::tick
+ 15.6%     7478 ??
+  9.4%     4503 rtl::Pipeline<rtl::Value>::busy
+  6.2%     2945 std::vector<std::optional<rtl::Value>, std::allocator<std::optional<rtl::Value> > >::size
+  4.3%     2072 MemArrayModel::Bank::advance
+  4.3%     2042 StreamRegisterFabric::stage_link
+  4.2%     1987 std::optional<rtl::Value>* std::__uninitialized_copy<false>::__uninit_copy<__gnu_cxx::__normal_iterator<std::optional<rtl::Value> const*, st
+  3.8%     1837 StreamRegisterFabric::stage_write
+  3.5%     1652 std::vector<rtl::Pipeline<rtl::Value>, std::allocator<rtl::Pipeline<rtl::Value> > >::operator[]
+  3.4%     1629 StreamRegisterFabric::decode_cell
+  2.1%     1028 __gnu_cxx::__normal_iterator<std::optional<rtl::Value> const*, std::vector<std::optional<rtl::Value>, std::allocator<std::optional<rtl::Valu
+  2.1%     1024 __gnu_cxx::__normal_iterator<std::optional<rtl::Value> const*, std::vector<std::optional<rtl::Value>, std::allocator<std::optional<rtl::Valu
+  1.7%      801 std::_Optional_payload_base<rtl::Value>::_Optional_payload_base
+  1.6%      773 void std::_Construct<std::optional<rtl::Value>, std::optional<rtl::Value> const&>
+  1.5%      720 rtl::VxmTile::tick
+  1.2%      592 rtl::Pipeline<rtl::Value>::tick
+source
+ 18.1%     8668 native_datapath.hpp
+ 15.6%     7478 ??
+ 13.5%     6462 stream_fabric.hpp
+ 11.6%     5536 stl_vector.h
+ 10.7%     5113 pipeline.hpp
+  6.1%     2905 stl_uninitialized.h
+  5.6%     2665 mem_array.hpp
+  4.6%     2178 stl_iterator.h
+  3.0%     1435 optional
+  1.8%      880 native_tile.hpp
+  1.6%      753 stream.hpp
+  1.1%      549 native_mxm.hpp
+  1.0%      485 array
+  0.6%      281 slice.hpp
+  0.5%      249 distributed_queue.hpp
+  0.5%      239 native_core.hpp
+line
+ 15.6%     7478 ??:0
+  8.8%     4205 pipeline.hpp:25
+  6.9%     3293 stl_vector.h:919
+  5.7%     2708 native_datapath.hpp:88
+  5.6%     2698 stl_uninitialized.h:91
+  4.0%     1901 native_datapath.hpp:102
+  4.0%     1894 stl_vector.h:1046
+  3.7%     1748 native_datapath.hpp:91
+  2.4%     1133 mem_array.hpp:206
+  2.3%     1109 stl_iterator.h:1028
+  2.2%     1071 stream_fabric.hpp:374
+  2.2%     1069 stl_iterator.h:1054
+  2.0%      954 stream_fabric.hpp:256
+  2.0%      937 native_datapath.hpp:83
+  1.7%      826 optional:111
+  1.6%      784 stream_fabric.hpp:585
