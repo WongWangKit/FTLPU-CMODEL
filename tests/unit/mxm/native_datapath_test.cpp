@@ -275,7 +275,79 @@ static void accumulator_reuse() {
   check(acc.tick().fault,"reset retained accumulator initialization");
 }
 
+static void ring_timing() {
+  for (unsigned n : {1, 2, 3, 4, 17, 20}) {
+    for (unsigned gap : {1, 2, 3}) {
+      const auto length = 1 + gap * (n - 1);
+      using Word = std::optional<std::size_t>;
+      std::vector<Word> expected(length);
+      Pipeline<std::size_t> pipe(length);
+      CommandWave<std::size_t> wave(n, gap);
+      const auto& port = pipe.output();
+      const auto& bottom = wave.row(n - 1);
+      for (unsigned t = 0; t < 350; ++t) {
+        if (t == 145) {
+          pipe.reset();
+          wave.reset();
+          for (auto& x : expected) x.reset();
+          check(!port && !bottom && !pipe.busy() && wave.idle(), "reset wave");
+        }
+        Word input;
+        if (t < 270 && (t % 7 == 0 || t % 3)) input = t;
+        for (auto i = length - 1; i; --i) expected[i] = expected[i - 1];
+        expected[0] = input;
+        const auto& result = pipe.tick(input);
+        wave.tick(input);
+        const bool busy = std::any_of(expected.begin(), expected.end(),
+                                      [](Word x) { return bool(x); });
+        check(result == expected.back() && port == result && bottom == result,
+              "rotated wave changed return timing");
+        check(pipe.busy() == busy && wave.idle() != busy, "wave busy");
+        for (unsigned r = 0; r < n; ++r)
+          check(wave.sample(r) == expected[r * gap] &&
+                wave.row(r) == wave.sample(r), "command wave row");
+      }
+    }
+  }
+}
+
+static void accumulation_bits() {
+  Config cfg;
+  cfg.terms = cfg.outputs = 16;
+  Accumulator acc(cfg);
+  std::uint32_t seed = 5232;
+  const auto draw = [&] { seed = seed * 1664525u + 1013904223u; return seed; };
+  using Op = BackendOperation;
+  constexpr auto latency = Config::backend_latency;
+  std::vector<std::uint32_t> value(16);
+  for (auto& x : value) x = draw();
+  acc.initialize(0, value);
+  // Alternate stores and outputs, including NaNs, -0, and subnormals.
+  for (std::uint16_t trial = 0; trial < 1000; ++trial) {
+    const bool store = (trial % 2 == 0);
+    const bool narrow = !store && (trial % 4 == 1);
+    const auto cmd = store ? Op::AccStore : Op::AccOut;
+    std::vector<Value> a(16);
+    for (auto& x : a) x = {draw(), trial};
+    a[trial % 16].bits = trial % 3 == 0 ? 0x80000000u : trial % 3 == 1 ? 0x7f800001u : 1;
+    check(!acc.tick(Accumulator::Request{{cmd, 0, narrow}, trial}).fault, "launch");
+    for (std::size_t t = 1; t <= latency; ++t) {
+      const auto o = t == 3 ? acc.tick({}, a) : acc.tick();
+      check(!o.fault && bool(o.values) == (t == latency && !store), "accumulate");
+      if (t != latency) continue;
+      for (std::size_t n = 0; n < 16; ++n) {
+        const auto x = fp::add(a[n].bits, value[n]);
+        if (store) value[n] = x;
+        else check(o.values->at(n) == (narrow ? fp::mxm_bf16(x) : x), "output bits");
+      }
+      check(acc.memory(0) == value, "stored bits");
+    }
+  }
+}
+
 int main() try {
+  ring_timing();
+  accumulation_bits();
   accumulator_reuse();
   repeated_dequant();
   ingress(WeightFormat::Int8, 1, 5);

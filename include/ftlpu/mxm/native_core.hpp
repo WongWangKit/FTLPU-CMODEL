@@ -22,8 +22,7 @@ public:
     // bubbles, by replacing the oldest row of packets with this edge.
     auto* incoming = history_.data() + next_ * c_.columns;
     for (std::size_t j = 0; j < c_.columns; ++j) incoming[j] = top.at(j);
-    if (++next_ == c_.rows) next_ = 0;
-    if (!left_.empty()) observe_links();
+    advance();
   }
   const auto &arrival(std::size_t r) const { return history_[next_ * c_.columns + r]; }
   const auto &row(std::size_t r) const { enable_links(); return left_[r * c_.columns]; }
@@ -35,6 +34,18 @@ public:
   }
 
 private:
+  friend class MxmCore;
+  void advance() {
+    if (++next_ == c_.rows) next_ = 0;
+    if (!left_.empty()) observe_links();
+  }
+  // The accumulator holds its own sample of the previously arrived word.
+  // The core overwrites every top port below, so recycle the old storage.
+  void exchange_top(std::vector<std::optional<Batch>>& top) {
+    auto* incoming = history_.data() + next_ * c_.columns;
+    for (std::size_t j = 0; j < c_.columns; ++j) incoming[j].swap(top.at(j));
+    advance();
+  }
   // The diagnostic API exposes stable references. Once requested, keep
   // both views current on each edge, including reset and invalid lanes.
   void enable_links() const {
@@ -62,24 +73,40 @@ public:
   CommandWave(std::size_t rows, std::size_t interval)
       : rows_(rows), interval_(interval), stages_(1 + (rows - 1) * interval) {}
   const std::optional<T> &row(std::size_t r) const {
-    return stages_.at(r * interval_);
+    // Callers may retain a reference to a row across clocks.
+    if (ports_.empty()) {
+      ports_.resize(stages_.size());
+      observe();
+    }
+    return ports_.at(r * interval_);
+  }
+  const std::optional<T> &sample(std::size_t r) const {
+    const auto offset = r * interval_;
+    if (offset >= stages_.size()) throw std::out_of_range("MXM command row");
+    const auto i = head_ + offset;
+    return stages_[i < stages_.size() ? i : i - stages_.size()];
   }
   void tick(std::optional<T> v = {}) {
-    for (std::size_t s = stages_.size() - 1; s; --s)
-      stages_[s] = std::move(stages_[s - 1]);
-    stages_[0] = std::move(v);
+    head_ = head_ ? head_ - 1 : stages_.size() - 1;
+    live_ -= stages_[head_].has_value();
+    live_ += v.has_value();
+    stages_[head_] = std::move(v);
+    if (!ports_.empty()) observe();
   }
   void reset() {
-    for (auto &s : stages_)
-      s.reset();
+    for (auto &s : stages_) s.reset();
+    head_ = live_ = 0;
+    for (auto& port : ports_) port.reset();
   }
-  bool idle() const {
-    for (const auto &s : stages_) if (s) return false;
-    return true;
-  }
+  bool idle() const { return !live_; }
 
 private:
-  std::size_t rows_, interval_;
+  void observe() const {
+    for (std::size_t r = 0; r < rows_; ++r)
+      ports_[r * interval_] = sample(r);
+  }
+  mutable std::vector<std::optional<T>> ports_;
+  std::size_t rows_, interval_, head_{}, live_{};
   std::vector<std::optional<T>> stages_;
 };
 // Full native array -> downward/left return -> independent accumulator banks.
@@ -246,7 +273,7 @@ public:
     next.load.resize(c_.rows);
     auto compute_pop = pop(compute_queue_, in.compute_launch, next.fault);
     const bool load_busy =
-        load_.row(0) ? (!load_.row(0)->column && c_.columns * c_.outputs > 1)
+        load_.sample(0) ? (!load_.sample(0)->column && c_.columns * c_.outputs > 1)
                      : remaining_[0] > 1;
     auto load_pop = pop(load_queue_, in.load_launch && !load_busy, next.fault);
     if (in.load_launch && load_busy)
@@ -258,31 +285,31 @@ public:
                      bool(dequant_pop), bool(backend_pop)};
     // Return links sample the previous top edge. The old return is already
     // in out_.returned, and will be consumed before we replace each row.
-    returns_.tick(out_.top);
+    returns_.exchange_top(out_.top);
     const Streams absent;
     std::optional<Activation> ingress;
     // Both the left and below links must retain the pre-edge value. Visit
     // cells in reverse dependency order instead of cloning the entire array.
     for (std::size_t r = c_.rows; r--;) {
-      const auto arrival = load_.row(r);
+      const auto arrival = load_.sample(r);
       if (arrival)
         load_word_[r] = *arrival;
       const bool load_active = bool(arrival) || remaining_[r] != 0;
-      const auto &dq = dequant_.row(r);
+      const auto &dq = dequant_.sample(r);
       if (load_active != bool(dq))
         next.fault = true;
       WeightDequantizer::Input di;
-      di.load = parameter_.row(r);
+      di.load = parameter_.sample(r);
       if (load_active)
         di.dequant = dq;
       di.weight_buffer = load_word_[r].weight_buffer;
-      if (compute_.row(r) && r < in.activation.size() && in.activation[r]) {
+      if (compute_.sample(r) && r < in.activation.size() && in.activation[r]) {
         if (!ingress) ingress.emplace();
         ingress->values = *in.activation[r];
-        ingress->buffer = compute_.row(r)->command.weight_buffer;
-        ingress->tag = compute_.row(r)->tag;
+        ingress->buffer = compute_.sample(r)->command.weight_buffer;
+        ingress->tag = compute_.sample(r)->tag;
       } else {
-        if (compute_.row(r)) next.fault = true;
+        if (compute_.sample(r)) next.fault = true;
         ingress.reset();
       }
 #ifdef FTLPU_X86_DOT
@@ -327,17 +354,17 @@ public:
     backend_.tick(backend_pop);
     for (std::size_t col = 0; col < c_.columns; ++col) {
       std::optional<Accumulator::Request> request;
-      if (backend_.row(col))
-        request = Accumulator::Request{*backend_.row(col), {}};
+      if (backend_.sample(col))
+        request = Accumulator::Request{*backend_.sample(col), {}};
       next.result[col] = accumulators_[col].tick(request, next.returned[col]);
       next.returned[col] = returns_.arrival(col);
       next.fault = next.fault || next.result[col].fault;
     }
     for (std::size_t r = 0; r < c_.rows; ++r) {
-      next.compute[r] = compute_.row(r) ? std::optional(compute_.row(r)->command) : std::nullopt;
-      next.load[r] = load_.row(r);
-      next.parameter[r] = parameter_.row(r);
-      next.dequant[r] = dequant_.row(r);
+      next.compute[r] = compute_.sample(r) ? std::optional(compute_.sample(r)->command) : std::nullopt;
+      next.load[r] = load_.sample(r);
+      next.parameter[r] = parameter_.sample(r);
+      next.dequant[r] = dequant_.sample(r);
     }
     enqueue_all(in, next.fault);
     readiness(next, true);
@@ -392,7 +419,7 @@ private:
                        dequant_queue_.size() < c_.queue_depth,
                        backend_queue_.size() < c_.queue_depth};
     const bool busy =
-        load_.row(0) ? (!load_.row(0)->column && c_.columns * c_.outputs > 1)
+        load_.sample(0) ? (!load_.sample(0)->column && c_.columns * c_.outputs > 1)
                      : remaining_[0] > 1;
     o.launch_ready = {
         run && !compute_queue_.empty(), run && !load_queue_.empty() && !busy,

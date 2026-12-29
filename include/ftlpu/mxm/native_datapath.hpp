@@ -2,7 +2,7 @@
 #include "ftlpu/mxm/native_instruction.hpp"
 #include "ftlpu/mxm/native_dequant.hpp"
 #include "ftlpu/core/pipeline.hpp"
-#include "ftlpu/core/batch_dot.hpp"
+#include "ftlpu/core/narrow_dot.hpp"
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -497,15 +497,25 @@ public:
             o.fault = true;
             p.valid = false;
           }
-          p.result[n] =
-              acc ? fp::add((*partial)[n].bits, p.b[n]) : (*partial)[n].bits;
+          p.result[n] = (*partial)[n].bits;
+        }
+        if (acc) {
+#ifdef FTLPU_X86_DOT
+          if (c_.outputs == 16 && fp::narrow_available()) {
+            fp::add_packet(p.result.data(), p.b.data(), p.result.data());
+          } else
+#endif
+          {
+            for (std::size_t n = 0; n < c_.outputs; ++n)
+              p.result[n] = fp::add(p.result[n], p.b[n]);
+          }
         }
       }
       if (age == Config::backend_latency && p.valid) {
         if (cmd.operation == BackendOperation::Store ||
             cmd.operation == BackendOperation::AccStore) {
           if (!collision && access(o, cmd.address, true)) {
-            memory_[cmd.address] = p.result;
+            memory_[cmd.address].swap(p.result);
             initialized_[cmd.address] = true;
           }
         } else {
