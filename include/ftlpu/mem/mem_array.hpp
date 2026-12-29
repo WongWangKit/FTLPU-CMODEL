@@ -117,13 +117,15 @@ public:
         void reset_execution_state()
         {
             for (auto& stage : stages_) stage = {};
-            in_flight_ = 0;
+            in_flight_ = origin_ = 0;
+            rotating_ = true;
             addresses_.clear();
         }
 
         const InstructionSlot& instruction(std::size_t channel, std::size_t tile) const
         {
-            return stages_.at(channel * tiles_ + tile).execute;
+            if (tile >= tiles_) throw std::out_of_range("MEM tile out of range");
+            return stages_.at(channel * tiles_ + physical(tile)).execute;
         }
 
         template<class Predicate>
@@ -152,8 +154,7 @@ public:
         // No address means the queue retains its Gather until a later edge.
         bool issue(std::size_t channel, MemInstruction instruction)
         {
-            auto& root = stages_.at(channel * tiles_).execute;
-            if (root) return false;
+            if (stages_.at(channel * tiles_ + origin_).execute) return false;
             if (is_diagonal_mem_access(instruction.opcode)) {
                 check_diagonal_row_group(instruction.address, sram.active_rows(), tiles_);
                 instruction.diagonal_phase = instruction.address % tiles_;
@@ -167,7 +168,19 @@ public:
                 instruction.routing_transfer = address.tag;
                 addresses_.pop_front();
             }
-            root = instruction;
+            // Ordinary instructions only change their tile number. A long
+            // hop or a diagonal address update needs the explicit d1/d2
+            // stages, including all checks for an unsafe 3-to-1 switch.
+            if (rotating_ && (instruction.delay3 || is_diagonal_mem_access(instruction.opcode))) {
+                if (origin_)
+                    for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
+                        auto first = stages_.begin() + base;
+                        std::rotate(first, first + origin_, first + tiles_);
+                    }
+                origin_ = 0;
+                rotating_ = false;
+            }
+            stages_[channel * tiles_ + origin_].execute = instruction;
             ++in_flight_;
             return true;
         }
@@ -178,10 +191,10 @@ public:
         void execute(Trace trace, Read read, Write write)
         {
             if (!in_flight_) return;
-            for (std::size_t index = 0; index < stages_.size(); ++index) {
-                const auto& slot = stages_[index].execute;
+            for (std::size_t base = 0; base < stages_.size(); base += tiles_)
+            for (std::size_t tile = 0; tile < tiles_; ++tile) {
+                const auto& slot = stages_[base + physical(tile)].execute;
                 if (!slot) continue;
-                const auto tile = index % tiles_;
                 const auto& op = *slot;
                 trace(tile, op);
                 switch (op.opcode) {
@@ -205,6 +218,16 @@ public:
         void advance()
         {
             if (!in_flight_) return;
+            if (rotating_) {
+                origin_ = origin_ ? origin_ - 1 : tiles_ - 1;
+                for (std::size_t i = origin_; i < stages_.size(); i += tiles_) {
+                    auto& last = stages_[i].execute;
+                    in_flight_ -= last.has_value();
+                    last.reset();
+                }
+                if (!in_flight_) origin_ = 0;
+                return;
+            }
             // An issued op occupies exactly one of execute/d1/d2 until it
             // exits the last tile. Gather addresses are separate state.
             std::size_t retired = 0;
@@ -235,12 +258,18 @@ public:
                 stages_[base].execute.reset();
             }
             in_flight_ -= retired;
+            if (!in_flight_) rotating_ = true;
         }
 
         Sram sram;
 
     private:
-        std::size_t tiles_;
+        std::size_t physical(std::size_t tile) const {
+            auto index = tile + origin_;
+            return index < tiles_ ? index : index - tiles_;
+        }
+        std::size_t tiles_, origin_{};
+        bool rotating_{true};
         std::vector<Stage> stages_;
         std::size_t in_flight_{};
         std::deque<Address> addresses_;
@@ -897,8 +926,7 @@ private:
             if (instruction.transport_generation) pending_transport_read_ = true;
             else pending_compute_read_ = true;
         } else {
-            StreamOutputPort output(fabric, sr_column, stream.direction(), "MEM Read");
-            output.write_payload_segment(tile, stream.index(), bytes, vector_tag);
+            fabric.stage_payload_segment(sr_column, tile, stream, bytes, vector_tag, "MEM Read");
         }
 
         // Keep execution trace at the SRAM sampling edge. The response and
@@ -938,16 +966,22 @@ private:
         std::uint64_t vector_tag = 0;
 
         if (input.segment_valid(tile, stream.index())) {
-            const auto segment = instruction.preserve_stream
-                ? input.peek_segment(tile, stream.index())
-                : input.consume_segment(tile, stream.index());
-            vector_tag = segment.front().vector_tag;
-            if (instruction.transport_generation
-                && !std::all_of(segment.begin(), segment.end(),
-                    [](const auto& cell) { return cell.transport; }))
-                throw std::logic_error("transport MEM write consumed computation SR data");
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                bytes[lane] = segment[lane].data;
+            if (!instruction.preserve_stream)
+                fabric.consume_segment(sr_column, tile, stream, "MEM Write");
+            if (const auto* packed = fabric.packed_view(sr_column, tile, stream)) {
+                bytes = packed->bytes;
+                vector_tag = packed->tag;
+                if (instruction.transport_generation && !packed->transport)
+                    throw std::logic_error("transport MEM write consumed computation SR data");
+            } else {
+                const auto& segment = fabric.segment_view(sr_column, tile, stream);
+                vector_tag = segment.front().vector_tag;
+                if (instruction.transport_generation
+                    && !std::all_of(segment.begin(), segment.end(),
+                        [](const auto& cell) { return cell.transport; }))
+                    throw std::logic_error("transport MEM write consumed computation SR data");
+                for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                    bytes[lane] = segment[lane].data;
             }
             if (!instruction.preserve_stream) {
                 consumed_mem_.push_back(MemTransfer {

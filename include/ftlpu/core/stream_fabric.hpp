@@ -46,7 +46,7 @@ public:
         : columns_(columns), current_(columns), next_(columns),
           consumed_(slots(columns)), producers_(slots(columns)),
           last_(slots(columns)), payload_(2 * slots(columns) + 1),
-          references_(payload_.size())
+          references_(payload_.size()), packed_(payload_.size()), full_time_(slots(columns), never)
     {
         if (!columns)
             throw std::invalid_argument("stream-register fabric must contain at least one column");
@@ -59,7 +59,7 @@ public:
         clear(current_);
         clear(next_);
         std::fill(consumed_.begin(), consumed_.end(), 0);
-        std::fill(last_.begin(), last_.end(), History{});
+        std::fill(full_time_.begin(), full_time_.end(), never);
         free_.clear();
         for (std::size_t i = payload_.size(); --i;) free_.push_back(i);
         std::fill(references_.begin(), references_.end(), 0);
@@ -103,7 +103,7 @@ public:
                     allocate(next_, k);
                     auto& bytes = payload_[dst.data];
                     bytes = {};
-                    for_each_lane(kept, [&](auto l) { bytes[l] = payload_[src.data][l]; });
+                    for_each_lane(kept, [&](auto l) { bytes[l] = lanes(src.data)[l]; });
                     dst.valid = kept;
                     ++next_.compute;
                 }
@@ -118,7 +118,7 @@ public:
                            StreamId stream) const
     {
         check_location(column, tile, lane, stream);
-        return payload_[current_.entries[key(column, tile, stream)].data][lane];
+        return lanes(current_.entries[key(column, tile, stream)].data)[lane];
     }
 
     StreamTileSegment segment(std::size_t column, std::size_t tile, StreamId stream) const
@@ -132,7 +132,31 @@ public:
     {
         check_column(column);
         check_tile(tile);
-        return payload_[current_.entries[key(column, tile, stream)].data];
+        return lanes(current_.entries[key(column, tile, stream)].data);
+    }
+
+    // A full-width write from one port has one tag and one provenance.
+    // Scalar reads see the same per-lane cells, materialized on demand.
+    // The returned pointer has the same lifetime as segment_view().
+    struct PackedSegment {
+        StreamPayloadTileSegment bytes;
+        std::uint64_t tag;
+        bool transport, last_all;
+    };
+    const PackedSegment* packed_view(std::size_t column, std::size_t tile,
+                                     StreamId stream) const
+    {
+        check_column(column);
+        check_tile(tile);
+        const auto& p = packed_[current_.entries[key(column, tile, stream)].data];
+        return p.present ? &p.value : nullptr;
+    }
+
+    bool staged_any(std::size_t column, std::size_t tile, StreamId stream) const
+    {
+        check_column(column);
+        check_tile(tile);
+        return next_.entries[key(column, tile, stream)].valid != 0;
     }
 
     StreamSliceVector vector(std::size_t column, StreamId stream) const
@@ -172,11 +196,11 @@ public:
     {
         check_column(column);
         check_tile(tile);
-        const auto& h = last_[key(column, tile, stream)];
+        const auto k = key(column, tile, stream);
         std::string result;
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             if (!result.empty()) result += ",";
-            const auto value = h.uniform ? h.time[0] : h.time[lane];
+            const auto value = full_time_[k] == partial ? last_[k][lane] : full_time_[k];
             result += value == std::numeric_limits<std::size_t>::max()
                 ? "none" : std::to_string(value);
         }
@@ -208,12 +232,11 @@ public:
         dst.valid |= bit;
         payload_[dst.data][lane] = value;
         producers_[k][lane] = classify_producer(producer);
-        auto& h = last_[k];
-        if (h.uniform) {
-            h.time.fill(h.time[0]);
-            h.uniform = false;
+        if (full_time_[k] != partial) {
+            last_[k].fill(full_time_[k]);
+            full_time_[k] = partial;
         }
-        h.time[lane] = cycle_ + 1;
+        last_[k][lane] = cycle_ + 1;
         account(stream.direction(), 1, transport_ingress);
     }
 
@@ -245,7 +268,8 @@ public:
                                const StreamPayloadTileSegment& values,
                                std::uint64_t vector_tag = 0,
                                const char* producer = "functional slice",
-                               bool transport_ingress = false)
+                               bool transport_ingress = false,
+                               bool last_all = false)
     {
         require_open_cycle();
         check_column(column);
@@ -254,13 +278,14 @@ public:
         if (next_.entries[k].valid) {
             for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
                 stage_write(column, tile, l, stream, StreamCell::Valid(
-                    values[l], l+1 == hw::kLanesPerTile, vector_tag), producer, transport_ingress);
+                    values[l], last_all || l+1 == hw::kLanesPerTile, vector_tag), producer, transport_ingress);
             return;
         }
-        auto& bytes = begin_segment(k, stream, transport_ingress ? full : 0,
-                                    producer, transport_ingress);
-        for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
-            bytes[l] = {values[l], true, l + 1 == hw::kLanesPerTile, vector_tag, transport_ingress};
+        begin_segment(k, stream, transport_ingress ? full : 0, producer, transport_ingress);
+        auto& p = packed_[next_.entries[k].data];
+        p.value = {values, vector_tag, transport_ingress, last_all};
+        p.present = true;
+        p.expanded = false;
     }
 
     void consume(std::size_t column, std::size_t tile, std::size_t lane,
@@ -317,7 +342,7 @@ public:
                 const auto tile = (k % per_column) / hw::kStreams;
                 for_each_lane(forwarded, [&](auto lane) {
                     stage_write(link.destination_column, tile, lane, stream,
-                                payload_[src.data][lane], "passive SR link");
+                                lanes(src.data)[lane], "passive SR link");
                 });
             }
         }
@@ -365,7 +390,10 @@ public:
             --references_[dst.data];
             const auto old = dst.data;
             dst.data = acquire();
-            payload_[dst.data] = payload_[old];
+            payload_[dst.data] = lanes(old);
+        } else if (packed_[dst.data].present) {
+            (void)lanes(dst.data);
+            packed_[dst.data].present = false;
         }
         if (dst.transport) --current_.transport;
         if (dst.valid != dst.transport) --current_.compute;
@@ -397,10 +425,25 @@ private:
         std::vector<std::vector<std::size_t>> groups;
         std::size_t compute{}, transport{};
     };
-    struct History {
-        bool uniform{true};
-        std::array<std::size_t, hw::kLanesPerTile> time{std::numeric_limits<std::size_t>::max()};
+    using History = std::array<std::size_t, hw::kLanesPerTile>;
+    static constexpr std::size_t never = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t partial = never - 1;
+    struct PackedSlot {
+        PackedSegment value{};
+        bool present{};
+        mutable bool expanded{};
     };
+    const StreamTileSegment& lanes(std::size_t index) const {
+        const auto& p = packed_[index];
+        if (p.present && !p.expanded) {
+            auto& result = payload_[index];
+            for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
+                result[l] = {p.value.bytes[l], true, p.value.last_all || l+1 == hw::kLanesPerTile,
+                             p.value.tag, p.value.transport};
+            p.expanded = true;
+        }
+        return payload_[index];
+    }
     static std::size_t key(std::size_t col, std::size_t tile, StreamId stream) {
         return col * per_column + tile * hw::kStreams + stream.packed();
     }
@@ -433,6 +476,7 @@ private:
         const auto id = free_.back();
         free_.pop_back();
         references_[id] = 1;
+        packed_[id].present = false;
         return id;
     }
     static std::size_t group_for(std::size_t k) {
@@ -456,8 +500,7 @@ private:
         else current_activity_.west_staged_writes += n;
     }
     void mark_full(std::size_t k, StreamDirection dir, bool ingress) {
-        last_[k].uniform = true;
-        last_[k].time[0] = cycle_ + 1;
+        full_time_[k] = cycle_ + 1;
         account(dir, hw::kLanesPerTile, ingress);
     }
     StreamTileSegment& begin_segment(std::size_t k, StreamId stream, Mask transport,
@@ -570,8 +613,10 @@ private:
     std::vector<Mask> consumed_;
     std::vector<std::array<ProducerKind, hw::kLanesPerTile>> producers_;
     std::vector<History> last_;
-    std::vector<StreamTileSegment> payload_;
+    mutable std::vector<StreamTileSegment> payload_;
     std::vector<std::size_t> references_, free_;
+    std::vector<PackedSlot> packed_;
+    std::vector<std::size_t> full_time_;
     bool any_consumed_{false};
     std::size_t cycle_{0};
     bool cycle_open_{false};

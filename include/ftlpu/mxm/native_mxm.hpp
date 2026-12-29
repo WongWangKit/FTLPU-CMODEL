@@ -37,25 +37,39 @@ public:
     if (!pending_ && core_.quiet()) return;
     auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
     pending_.reset();
+    const bool reuse_a = in.activation.empty();
+    if (reuse_a) in.activation.swap(activation_ports_);
     in.activation.resize(config_.rows);
     const bool reuse = in.weight.empty();
     if (reuse) in.weight.swap(weight_ports_);
     in.weight.resize(config_.rows);
-    StreamInputPort weight(fabric, weight_column, weight_direction, "native MXM weights");
+    if (weight_column >= fabric.column_count())
+      throw std::out_of_range("stream input port column is outside fabric");
     const auto &before = core_.output();
     for (std::size_t r = 0; r < config_.rows; ++r) {
       if (r < before.compute.size() && before.compute[r]) {
         const auto stream = StreamId::from_packed(before.compute[r]->activation_stream);
-        StreamInputPort activation(fabric, activation_column, stream.direction(), "native MXM activation");
-        std::vector<std::uint16_t> a(config_.terms);
-        for (std::size_t lane = 0; lane < config_.terms; ++lane) {
-          const auto lo = activation.consume_cell(r, lane, stream.index());
-          const auto hi = activation.consume_cell(r, lane, stream.index() + 1);
-          if (!lo.valid || !hi.valid || lo.vector_tag != hi.vector_tag)
-            throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
-          a[lane] = std::uint16_t(lo.data) | (std::uint16_t(hi.data) << 8);
+        // Values are sampled from pre-edge SRs. Only rows with an actual
+        // compute command may consult this reusable scratch storage.
+        if (!in.activation[r]) in.activation[r].emplace();
+        auto& a = *in.activation[r];
+        a.resize(config_.terms);
+        const auto* low = fabric.packed_view(activation_column, r, stream);
+        if (low && config_.terms == hw::kLanesPerTile &&
+            stream.index() + 1 < hw::kStreamsPerDirection) {
+          const auto other = StreamId::from_packed(stream.packed() + 1);
+          const auto* high = fabric.packed_view(activation_column, r, other);
+          if (high && high->tag == low->tag) {
+            for (std::size_t i = 0; i < hw::kLanesPerTile; ++i)
+              a[i] = low->bytes[i] | (std::uint16_t(high->bytes[i]) << 8);
+            fabric.consume_segment(activation_column, r, stream, "native MXM activation");
+            fabric.consume_segment(activation_column, r, other, "native MXM activation");
+          } else {
+            read_cells(fabric, activation_column, r, stream, a);
+          }
+        } else {
+          read_cells(fabric, activation_column, r, stream, a);
         }
-        in.activation[r] = std::move(a);
       }
       if ((r < before.parameter.size() && before.parameter[r]) ||
           (r < before.dequant.size() && before.dequant[r])) {
@@ -66,6 +80,10 @@ public:
           bytes.resize(config_.terms);
           const auto id = weight_direction == StreamDirection::East ?
               StreamId::East(s) : StreamId::West(s);
+          if (const auto* p = fabric.packed_view(weight_column, r, id)) {
+            for (std::size_t i = 0; i < config_.terms; ++i) bytes[i] = p->bytes[i];
+            return;
+          }
           const auto& segment = fabric.segment_view(weight_column, r, id);
           for (std::size_t lane = 0; lane < config_.terms; ++lane) {
             if (segment[lane].valid) bytes[lane] = segment[lane].data;
@@ -86,19 +104,44 @@ public:
     }
     const auto &out = core_.tick(in);
     if (reuse) in.weight.swap(weight_ports_);
+    if (reuse_a) in.activation.swap(activation_ports_);
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
       for (std::size_t s = 0; s < rtl::Config::streams; ++s)
-        if (const auto mask = out.weight_consume[r][s])
-          for (std::size_t lane = 0; lane < config_.terms; ++lane)
-            if (mask & (std::uint32_t{1} << lane))
-              weight.consume_cell(r, lane, s);
+        if (const auto mask = out.weight_consume[r][s]) {
+          const auto id = weight_direction == StreamDirection::East ?
+              StreamId::East(s) : StreamId::West(s);
+          if (mask == ((std::uint64_t{1} << hw::kLanesPerTile) - 1) &&
+              fabric.segment_valid(weight_column, r, id))
+            fabric.consume_segment(weight_column, r, id, "native MXM weights");
+          else
+            for (std::size_t lane = 0; lane < config_.terms; ++lane)
+              if ((mask & (std::uint32_t{1} << lane)) && fabric.cell(weight_column, r, lane, id).valid)
+                fabric.consume(weight_column, r, lane, id, "native MXM weights");
+        }
     const auto result = StreamId::from_packed(result_stream_);
-    StreamOutputPort output(fabric, result_column, result.direction(), "native MXM result");
+    if (result_column >= fabric.column_count())
+      throw std::out_of_range("stream output port column is outside fabric");
     for (std::size_t col = 0; col < config_.columns; ++col) {
       const auto &r = out.result[col];
       if (!r.values) continue;
       const auto bytes = r.bf16 ? 2u : 4u;
+      bool bulk = config_.outputs == hw::kLanesPerTile &&
+          r.values->size() == config_.outputs && result.index() + bytes <= hw::kStreamsPerDirection;
+      for (unsigned b = 0; bulk && b < bytes; ++b)
+        bulk &= !fabric.staged_any(result_column, col, StreamId::from_packed(result.packed()+b));
+      if (bulk) {
+        for (unsigned b = 0; b < bytes; ++b) {
+          StreamPayloadTileSegment data;
+          for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
+            data[l] = std::uint8_t((*r.values)[l] >> (8*b));
+          fabric.stage_payload_segment(result_column, col, StreamId::from_packed(result.packed()+b),
+                                       data, r.tag, "native MXM result", false, true);
+        }
+        continue;
+      }
+      // Retain lane-major error order on partial writes and collisions.
+      StreamOutputPort output(fabric, result_column, result.direction(), "native MXM result");
       for (std::size_t lane = 0; lane < config_.outputs; ++lane)
         for (unsigned byte = 0; byte < bytes; ++byte)
           output.write_cell(col, lane, result.index() + byte,
@@ -106,6 +149,18 @@ public:
     }
   }
 private:
+  static void read_cells(StreamRegisterFabric& fabric, std::size_t column, std::size_t r,
+                         StreamId stream, std::vector<std::uint16_t>& values) {
+    StreamInputPort activation(fabric, column, stream.direction(), "native MXM activation");
+    for (std::size_t lane = 0; lane < values.size(); ++lane) {
+      const auto lo = activation.consume_cell(r, lane, stream.index());
+      const auto hi = activation.consume_cell(r, lane, stream.index() + 1);
+      if (!lo.valid || !hi.valid || lo.vector_tag != hi.vector_tag)
+        throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
+      values[lane] = std::uint16_t(lo.data) | (std::uint16_t(hi.data) << 8);
+    }
+  }
+  decltype(rtl::MxmCore::Input::activation) activation_ports_;
   rtl::Config config_;
   rtl::MxmCore core_;
   std::optional<rtl::MxmCore::Input> pending_;

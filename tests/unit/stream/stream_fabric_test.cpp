@@ -62,5 +62,57 @@ int main()
     }
     assert(collision);
 
+    // Broadcast a packed word, detach a single lane on one branch, and
+    // partially consume the other. Per-lane tags, last and provenance must
+    // survive both paths even if the old full segment is still shared.
+    fabric.reset();
+    ftlpu::StreamPayloadTileSegment word{};
+    for (std::size_t i=0; i<word.size(); ++i) word[i] = std::uint8_t(10 + i);
+    fabric.begin_cycle();
+    fabric.stage_payload_segment(0, 0, stream, word, 99, "C2C", true, true);
+    fabric.commit_cycle();
+    fabric.begin_cycle();
+    fabric.stage_link({0,1,ftlpu::StreamDirection::East});
+    fabric.stage_link({0,2,ftlpu::StreamDirection::East});
+    fabric.commit_cycle();
+    fabric.initialize_cell(1, 0, 1, stream, ftlpu::StreamCell::Valid(77, false, 55));
+    assert(!fabric.packed_view(1, 0, stream));
+    const auto* original = fabric.packed_view(2, 0, stream);
+    assert(original && original->transport && original->last_all && original->tag == 99);
+    assert(original->bytes == word);
+    assert(fabric.cell(1, 0, 1, stream).data == 77);
+    assert(fabric.cell(1, 0, 1, stream).vector_tag == 55);
+    assert(!fabric.cell(1, 0, 1, stream).transport);
+    assert(!fabric.cell(1, 0, 1, stream).last);
+    assert(fabric.cell(1, 0, 0, stream).last);
+    fabric.begin_cycle();
+    fabric.consume(2, 0, 0, stream);
+    fabric.stage_link({2,0,ftlpu::StreamDirection::East});
+    fabric.commit_cycle();
+    assert(!fabric.cell(0, 0, 0, stream).valid);
+    for (std::size_t i=1; i<word.size(); ++i) {
+        auto value = fabric.cell(0, 0, i, stream);
+        assert(value.valid && value.last && value.transport);
+        assert(value.vector_tag == 99 && value.data == word[i]);
+    }
+    // No stale cache may leak into a reused slot, including a compute
+    // hold while a transport beat passes through an independent port.
+    for (int i=0; i<100; ++i) {
+        fabric.begin_cycle();
+        fabric.stage_payload_segment(0, 0, stream, word, i, "MEM Read");
+        fabric.commit_cycle();
+        fabric.begin_cycle();
+        fabric.hold_compute_cells();
+        fabric.stage_payload_segment(1, 0, stream, word, 456, "C2C", true);
+        fabric.commit_cycle();
+        const auto held = fabric.cell(0, 0, 0, stream);
+        assert(!held.last && !held.transport && held.vector_tag == std::uint64_t(i));
+        assert(fabric.cell(1, 0, word.size()-1, stream).last);
+        assert(fabric.cell(1, 0, 0, stream).transport);
+        fabric.initialize_cell(0, 0, 1, stream, ftlpu::StreamCell::Invalid());
+        assert(!fabric.packed_view(0, 0, stream));
+        assert(!fabric.segment_valid(0, 0, stream));
+    }
+
     return 0;
 }
