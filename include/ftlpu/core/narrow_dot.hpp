@@ -100,6 +100,89 @@ inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, u
   }
 #endif
 }
+#ifdef FTLPU_X86_DOT
+// The caller has already selected the 16-term packet core on AVX-512F/DQ.
+// Invalid exponents still take the original alignment-aware path. With
+// zero exponent the variable shift is out of range and produces zero.
+__attribute__((target("avx512f")))
+inline __m512i integer_terms(__m512i raw, __m512i exp, int base) {
+  const auto mantissa = _mm512_or_si512(_mm512_and_si512(raw,_mm512_set1_epi32(127)),
+                                        _mm512_set1_epi32(128));
+  const auto mag = _mm512_sllv_epi32(mantissa,_mm512_sub_epi32(exp,_mm512_set1_epi32(base)));
+  const auto neg = _mm512_test_epi32_mask(raw,_mm512_set1_epi32(0x8000));
+  return _mm512_mask_sub_epi32(mag,neg,_mm512_setzero_si512(),mag);
+}
+
+__attribute__((target("avx512f")))
+inline void prepare_packet_operand(NarrowOperand& out, const std::uint16_t* data) {
+  const auto raw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)));
+  const auto exp = _mm512_and_si512(_mm512_srli_epi32(raw,7),_mm512_set1_epi32(255));
+  const auto high = _mm512_reduce_max_epi32(exp);
+  const auto live = _mm512_cmpneq_epi32_mask(exp,_mm512_setzero_si512());
+  const int low = live ? _mm512_mask_reduce_min_epi32(live,exp) : 127;
+  const int span = high-low;
+  out.base = high == 255 || span > 21 ? 0 : low;
+  out.compact = out.split = false;
+  if (!out.base) return;
+  const auto values = integer_terms(raw,exp,low);
+  _mm512_storeu_si512(out.coeff,values);
+  const auto mag = _mm512_abs_epi32(values);
+  // The largest possible integer at span 20 is 255 << 20. At span 21
+  // summing 16 terms needs a 33rd bit, and neither packed path applies.
+  const auto sums = _mm512_add_epi64(
+      _mm512_and_si512(mag,_mm512_set1_epi64(0xffffffffLL)),_mm512_srli_epi64(mag,32));
+  out.magnitude_sum = _mm512_reduce_add_epi64(sums);
+  if (span > 20) return;
+  if (span <= 7) {
+    out.compact = true;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.pairs),_mm512_cvtepi32_epi16(values));
+  } else {
+    out.split = true;
+    const auto hi = _mm512_srai_epi32(_mm512_add_epi32(values,_mm512_set1_epi32(4096)),13);
+    const auto lo = _mm512_sub_epi32(values,_mm512_slli_epi32(hi,13));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.pairs),_mm512_cvtepi32_epi16(lo));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.upper),_mm512_cvtepi32_epi16(hi));
+  }
+}
+
+// Compact a whole bank once, after (and only after) its first use. The
+// horizontal pair order is the order of the loaded 16-bit weights on x86.
+__attribute__((target("avx512f")))
+inline void prepare_packet_weights(NarrowWeights& out, const std::uint16_t* data, unsigned head) {
+  auto high = _mm512_setzero_si512();
+  auto low = _mm512_set1_epi32(255);
+  for (unsigned n=0; n<16; ++n) {
+    const auto x = _mm512_cvtepu16_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data+16*n)));
+    const auto e = _mm512_and_si512(_mm512_srli_epi32(x,7),_mm512_set1_epi32(255));
+    high = _mm512_max_epi32(high,e);
+    low = _mm512_mask_min_epi32(low,_mm512_cmpneq_epi32_mask(e,_mm512_setzero_si512()),low,e);
+  }
+  const int last = _mm512_reduce_max_epi32(high);
+  const int base = last ? _mm512_reduce_min_epi32(low) : 127;
+  if (last==255 || last-base>7 || !__builtin_cpu_supports("avx512vnni")) {
+    prepare_weights(out,data,head);
+    return;
+  }
+  alignas(64) std::int32_t packed[16*8];
+  auto magnitudes = _mm512_setzero_si512();
+  for (unsigned n=0; n<16; ++n) {
+    const auto row = data+16*((n+head)&15);
+    const auto raw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row)));
+    const auto e = _mm512_and_si512(_mm512_srli_epi32(raw,7),_mm512_set1_epi32(255));
+    const auto values = integer_terms(raw,e,base);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(packed+n*8),_mm512_cvtepi32_epi16(values));
+    magnitudes = _mm512_max_epi32(magnitudes,_mm512_abs_epi32(values));
+  }
+  const auto rows = _mm512_setr_epi32(0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120);
+  for (unsigned j=0; j<8; ++j)
+    _mm512_storeu_si512(out.coeff[j],_mm512_i32gather_epi32(rows,packed+j,4));
+  out.largest = _mm512_reduce_max_epi32(magnitudes);
+  out.base = base;
+  out.prepared = out.compact = true;
+}
+#endif
+
 inline bool narrow_available() {
 #ifdef FTLPU_X86_DOT
   return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");

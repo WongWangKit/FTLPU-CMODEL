@@ -64,6 +64,41 @@ void check_dot(BatchDot fn, const char* name) {
 }
 
 #ifdef FTLPU_X86_DOT
+static void check_packet_encoding() {
+    if (!narrow_available()) return;
+    std::mt19937 rng(7218);
+    std::array<std::uint16_t,256> data{};
+    for (unsigned t=0; t<8192; ++t) {
+        const unsigned span = t % 24, head = rng()%16;
+        const unsigned lo = 1 + rng()%(255-span);
+        for (auto& v:data) {
+            const unsigned e = t%29==0 || rng()%13==0 ? 0 : lo+rng()%(span+1);
+            v = std::uint16_t((rng() & 0x807f) | (e<<7));
+        }
+        if (t%31==0) data[rng()%256] |= 0x7f80;
+        NarrowWeights w{},ref{};
+        prepare_weights(ref,data.data(),head);
+        prepare_packet_weights(w,data.data(),head);
+        if (w.base!=ref.base || !w.prepared || w.compact!=ref.compact ||
+            (ref.base && ref.largest!=w.largest)) throw std::logic_error("packet weights mask");
+        if (ref.base)
+            for (unsigned k=0; k < (ref.compact ? 8u : 16u); ++k)
+                if (!std::equal(w.coeff[k], w.coeff[k]+16, ref.coeff[k]))
+                    throw std::logic_error("packet weight encoding");
+        for (unsigned r=0;r<16;++r) {
+            NarrowOperand a{},b{};
+            prepare_operand(a,&data[16*r]);
+            prepare_packet_operand(b,&data[16*r]);
+            if (a.base!=b.base || a.compact!=b.compact || a.split!=b.split ||
+                (a.base && (a.magnitude_sum!=b.magnitude_sum ||
+                 !std::equal(a.coeff,a.coeff+16,b.coeff))) ||
+                ((a.compact||a.split) && !std::equal(a.pairs,a.pairs+8,b.pairs)) ||
+                (a.split && !std::equal(a.upper,a.upper+8,b.upper)))
+                throw std::logic_error("packet operand encoding");
+        }
+    }
+}
+
 static void check_packed_terms() {
     if (!narrow_available()) return;
     std::mt19937 rng(35271);
@@ -311,6 +346,7 @@ int main() {
         throw std::logic_error("unsupported batch geometry");
 #ifdef FTLPU_X86_DOT
     check_add_packet();
+    check_packet_encoding();
     check_packed_terms();
     check_activation_line();
     check_cells();

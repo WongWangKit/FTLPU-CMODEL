@@ -23,7 +23,8 @@ public:
       std::copy_n(a->values.data(),16,words.data());
       buffer = a->buffer;
       tag = a->tag;
-      fp::prepare_operand(packed,words.data());
+      if (fp::narrow_available()) fp::prepare_packet_operand(packed,words.data());
+      else fp::prepare_operand(packed,words.data());
     }
   };
   // The horizontal registers form a fixed-depth delay. Advancing a row
@@ -80,7 +81,7 @@ public:
       d.tag = a.tag;
       d.lost = 0;
       if (count==16) {
-        if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head);
+        if (!decoded.prepared) fp::prepare_packet_weights(decoded,data.data(),head);
         if (fp::narrow_dot(a.packed,decoded,bits)) return;
       }
       compute_reference(a,d,bits);
