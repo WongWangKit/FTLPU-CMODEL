@@ -126,6 +126,27 @@ try {
             && unpackedContext.inner_remaining == 4096
             && unpackedContext.next_issue_cycle == 23,
         "packed Active Context did not advance its inner state");
+    // Compare the complete RAM image on every edge, including row changes,
+    // signed affine updates, non-power-of-two periods and maximum counts.
+    auto compare_cursor = [](const IcuMacroSchedule& schedule) {
+        const auto image = MemContextCodec::pack_initial(schedule, MemInstruction::Read(100,3));
+        MemContextCodec::IssueCursor cursor(image);
+        auto reference = MemContextCodec::unpack(image);
+        for (;;) {
+            require(cursor.image().words == MemContextCodec::pack(reference).words &&
+                    cursor.instruction().address == reference.instruction.address,
+                    "incremental issue changed physical context");
+            const bool done = MemContextCodec::advance_after_issue(reference);
+            require(cursor.advance() == done, "incremental issue changed release");
+            if (done) break;
+        }
+    };
+    compare_cursor(wideCountSchedule);
+    compare_cursor({0, 65536, 1, 0, 1, 65536, 0, IcuInductionTarget::None});
+    for (int stride=-2; stride<=2; ++stride)
+        for (int delta=-3; delta<=3; ++delta)
+            compare_cursor({3, 23, 5, stride, 7, 123, delta, IcuInductionTarget::MemAddress});
+
     const auto maximumCountContext = MemContextCodec::unpack(
         MemContextCodec::pack_initial(
             IcuMacroSchedule {0, 65536, 1, 0, 1, 1, 0,

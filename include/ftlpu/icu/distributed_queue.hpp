@@ -3087,9 +3087,12 @@ private:
             return std::nullopt;
         }
         auto& dueSlot = (*active_macro_storage_)[*selectedSlot];
-        auto due = *selectedSlot == last_issue_slot_
-            ? last_issue_state_ : ActiveMacroCodec::unpack(dueSlot.payload);
-        auto result = due.instruction;
+        if (*selectedSlot != last_issue_slot_) {
+            last_issue_slot_ = MacroContextDepth;
+            last_issue_cursor_.emplace(dueSlot.payload);
+        }
+        auto& cursor = *last_issue_cursor_;
+        auto result = cursor.instruction();
         last_dispatched_ = result;
         last_dispatched_pc_ = dueSlot.pc;
         last_trace_.issue_pc = dueSlot.pc;
@@ -3097,10 +3100,9 @@ private:
         ++issued_count_;
         --macro_remaining_points_;
 
-        const bool complete = ActiveMacroCodec::advance_after_issue(due);
+        const bool complete = cursor.advance();
         if (!complete) {
-            dueSlot.payload = ActiveMacroCodec::pack(due);
-            last_issue_state_ = due;
+            dueSlot.payload = cursor.image();
             last_issue_slot_ = *selectedSlot;
             competing_issue_ = next;
             next = std::min(next, dueSlot.issue_cycle());
@@ -3170,7 +3172,7 @@ private:
     std::size_t next_macro_issue_{no_macro_issue};
     // Host memoization only. Every issue still updates and validates the
     // fixed-width packed RAM. Only the address may change on induction.
-    typename ActiveMacroCodec::State last_issue_state_{};
+    std::optional<typename ActiveMacroCodec::IssueCursor> last_issue_cursor_;
     std::size_t last_issue_slot_{MacroContextDepth};
     std::size_t competing_issue_{0};
     mutable std::optional<std::size_t> release_cache_{};

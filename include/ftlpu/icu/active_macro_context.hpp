@@ -316,6 +316,41 @@ public:
         return true;
     }
 
+    // One host decoder per queue. A cursor can only start from a validated
+    // 256-bit context. Repeating it cannot change the counts, strides, final
+    // cycle or opcode. Keep the physical RAM image current on every issue.
+    class IssueCursor {
+    public:
+        explicit IssueCursor(const Packed& payload)
+            : state_(unpack(payload)), image_(payload) {}
+
+        const FuncInstruction& instruction() const { return state_.instruction; }
+        const Packed& image() const { return image_; }
+
+        bool advance()
+        {
+            State next = state_;
+            if (advance_after_issue(next)) return true;
+            // Same validation as pack(). The two constant step fields have
+            // already been sign-extended from exactly their hardware width.
+            validate_mutable_state_fields(next);
+            validate_mutable_state_induction(next);
+            const bool new_row = state_.inner_remaining == 1;
+            if (new_row ? state_.row_transition_step : state_.inner_operand_step)
+                image_.write(native_offset, native_bits, encode_native(next.instruction));
+            image_.write(inner_remaining_offset, inner_remaining_bits, next.inner_remaining - 1);
+            if (new_row)
+                image_.write(outer_remaining_offset, outer_remaining_bits, next.outer_remaining - 1);
+            image_.write(next_issue_cycle_offset, issue_cycle_bits, next.next_issue_cycle);
+            state_ = next;
+            return false;
+        }
+
+    private:
+        State state_;
+        Packed image_;
+    };
+
 private:
     static constexpr std::size_t max_count = std::size_t{1}
         << inner_count_bits;
