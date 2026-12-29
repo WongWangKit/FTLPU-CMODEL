@@ -17,7 +17,7 @@ HEADER = r"""
 namespace simtime {
 enum Phase {
     Before, Loader, Dispatch, Routing, MxmInput, MxmComputeAndSync, MxmOutput,
-    Vector, Mem, C2c, SR, Dma, Ddr, Paging, Trace, After, Count
+    VxmIn, Vxm1, Vxm2, VxmOut, Quant, Bridge, Mem, Sxm, C2c, Links, Commit, Dma, Ddr, Paging, Trace, After, Count
 };
 struct Profile {
     using Clock = std::chrono::steady_clock;
@@ -35,7 +35,7 @@ struct Profile {
         if (!path) return;
         auto* log = std::fopen(path,"w");
         if (!log) return;
-        std::fprintf(log,"clock,edges,before,loader,dispatch,routing,mxm_input,mxm_compute_sync,mxm_output,vxm_quant_bridge,mem_sxm,c2c,sr,dma,ddr,paging,trace,after\n");
+        std::fprintf(log,"clock,edges,before,loader,dispatch,routing,mxm_input,mxm_compute_sync,mxm_output,vxm_in,vxm1,vxm2,vxm_out,quant,bridge,mem,sxm,c2c,links,commit,dma,ddr,paging,trace,after\n");
         for (unsigned m=0; m<3; ++m) {
             std::fprintf(log,"%s,%llu", m==0?"transport":m==1?"compute":"hold",
                          (unsigned long long)counts[m]);
@@ -86,11 +86,23 @@ def instrument(cm, rt):
         ("            phase_ = CyclePhase::VxmEvaluated;", "Routing"),
         ("            routing_phase(sinks.icu);", "Routing"),
         ("            mxm_phase(sinks);", "MxmOutput"),
-        ("            vxm_phase(sinks);", "Vector"),
-        ("                if (c2cs_[hemisphere].has_value()) {\n                    evaluate_c2c", "@simtime::stats.stop(simtime::Mem);"),
+        ("            transfer_mem_edges_to_vxm(sinks);", "VxmIn"),
+        ("            transfer_vxm_to_mem_edges(sinks);", "VxmOut"),
+        ("        transfer_unconsumed_streams_across_vxm(sinks);", "@simtime::stats.stop(simtime::Quant);"),
+        ("            vxm_phase(sinks);", "Bridge"),
+        ("                    mems_[hemisphere].evaluate(fabric, trace);", "Mem"),
+        ("                    mems_[hemisphere].evaluate_transport_only(fabric, trace);", "Mem"),
+        ("                if (c2cs_[hemisphere].has_value()) {\n                    evaluate_c2c", "@simtime::stats.stop(simtime::Sxm);"),
         (route, "@simtime::stats.stop(simtime::C2c);"),
-        ("                fabric.commit_cycle();", "SR"),
+        ("                fabric.commit_cycle();", "@simtime::stats.stop(simtime::Links);"),
+        ("                fabric.commit_cycle();", "Commit"),
         ("        end_cycle_phase();", "Dma"),
+    ])
+    patch(folder/"vxm/slice.hpp", [
+        ("    settled_ = clearing_edge && idle();",
+         "@#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS\n"
+         "    simtime::stats.stop(command_.columns ? simtime::Vxm2 : simtime::Vxm1);\n"
+         "#else\n    simtime::stats.stop(simtime::Vxm1);\n#endif"),
     ])
     patch(folder/"system/mxm_dispatch.hpp", [
         ("        const unsigned used = std::min(threads_, count);", "MxmInput"),
