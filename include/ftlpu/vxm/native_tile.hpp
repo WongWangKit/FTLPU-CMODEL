@@ -53,6 +53,7 @@ public:
       for (auto &b : a)
         b.reset();
     pending_ = {};
+    alu_live_ = {};
     metadata_ = {};
     completed_ = {};
     token_ = {};
@@ -142,13 +143,12 @@ public:
   const Output &tick(const Input &in) {
     Output o;
     o.fault = fault_;
-    const auto before_token = token_, before_feedback = feedback_;
-    auto next_token = token_, next_feedback = feedback_;
-    auto next_accumulator = accumulator_;
-    auto next_pending = pending_;
-    auto next_metadata = metadata_;
-    auto next_completed = completed_;
-    std::array<std::optional<Token>, 16> forwarding{}, feedback_write{};
+    // All stages see the same pre-edge registers. Record only port
+    // changes here. The pointers refer to completed_ until the second
+    // retirement loop, after all forwarding and feedback are resolved.
+    std::array<const Token*, 16> forwarding{}, feedback_write{};
+    std::array<bool, 16> take_token{}, take_feedback{};
+    std::array<std::optional<Metadata>, 16> issued, results;
     std::array<std::array<bool, kLanes>, hw::config::kVxmLutFunctions> lut_port{};
     const unsigned length = 2u << configuration_.global.chain;
     int tail_stage = -1;
@@ -183,17 +183,13 @@ public:
           o.fault = true;
         }
       }
-      const auto old_complete = completed_[s];
+      const auto& old_complete = completed_[s];
       if (old_complete) {
         const auto &c = *old_complete;
-        next_metadata[s].reset();
-        next_completed[s].reset();
-        if (c.acc_write)
-          next_accumulator[s] = c.token.value;
         const bool emit = !c.acc_write || c.phase.last;
         if (decoded && emit) {
           if (!decoded->tail) {
-            forwarding[s + 1] = c.token;
+            forwarding[s + 1] = &c.token;
           } else if (c.phase.output && (c.phase.last ||
                      (c.phase.output_each && !c.phase.accumulate))) {
             if (output_[vxmOutputBlock(s)])
@@ -201,11 +197,11 @@ public:
             output_[vxmOutputBlock(s)] = c.token.value;
             output_high_[vxmOutputBlock(s)] = false;
           } else
-            feedback_write[s] = c.token;
+            feedback_write[s] = &c.token;
         }
       }
       std::array<std::optional<VxmAlu::Request>, kLanes> requests;
-      std::optional<Metadata> accepted;
+      auto& accepted = issued[s];
       if (decoded && pending_[s] && (!metadata_[s] || old_complete)) {
         Token t;
         Vector rhs{};
@@ -222,12 +218,12 @@ public:
           };
           if (d.head) {
             if (d.lhs == OperandSource::Feedback) {
-              if (!before_feedback[feedback_stage])
+              if (!feedback_[feedback_stage])
                 available = false;
               else {
-                t.value[l] = before_feedback[feedback_stage]->value[l];
-                t.original[l] = before_feedback[feedback_stage]->original[l];
-                t.auxiliary[l] = before_feedback[feedback_stage]->auxiliary[l];
+                t.value[l] = feedback_[feedback_stage]->value[l];
+                t.original[l] = feedback_[feedback_stage]->original[l];
+                t.auxiliary[l] = feedback_[feedback_stage]->auxiliary[l];
               }
             } else if (d.lhs == OperandSource::Stream) {
               if (!lhs_[block][l].ready())
@@ -252,11 +248,11 @@ public:
               t.auxiliary[l] = rhs[l];
             }
           } else {
-            if (!before_token[s]) {
+            if (!token_[s]) {
               available = false;
               continue;
             }
-            t = *before_token[s];
+            t = *token_[s];
             if (d.rhs == OperandSource::Original)
               rhs[l] = t.original[l];
             else if (d.rhs == OperandSource::Auxiliary)
@@ -310,12 +306,11 @@ public:
             requests[l] =
                 VxmAlu::Request{d.operation, configuration_.global.compute,
                                 t.value[l], rhs[l], 0};
-          next_pending[s] = false;
           if (!d.head)
-            next_token[s].reset();
+            take_token[s] = true;
           else {
             if (d.lhs == OperandSource::Feedback)
-              next_feedback[feedback_stage].reset();
+              take_feedback[feedback_stage] = true;
             for (auto &x : lhs_[block])
               x.reset();
             for (auto &x : rhs_[block])
@@ -323,25 +318,31 @@ public:
           }
         }
       }
-      if (accepted)
-        next_metadata[s] = accepted;
-      std::optional<Metadata> completed;
-      for (unsigned l = 0; l < kLanes; ++l) {
-        const auto result = alu_[s * kLanes + l].tick(requests[l], luts_[l]);
-        if (result) {
-          o.fault = o.fault || result->fault;
-          const auto meta = accepted ? accepted : metadata_[s];
-          if (!meta) {
-            o.fault = true;
-            continue;
+      auto& completed = results[s];
+      // A pending output can be ready for another request. Test physical
+      // occupancy, not ready(), before omitting an empty stage clock.
+      if (accepted || alu_live_[s]) {
+        alu_live_[s] = true;
+        bool inflight = false;
+        for (unsigned l = 0; l < kLanes; ++l) {
+          auto& alu = alu_[s * kLanes + l];
+          const auto result = alu.tick(requests[l], luts_[l]);
+          inflight |= alu.has_result_in_flight();
+          if (result) {
+            o.fault = o.fault || result->fault;
+            const auto& meta = accepted ? accepted : metadata_[s];
+            if (!meta) {
+              o.fault = true;
+              continue;
+            }
+            if (!completed)
+              completed = meta;
+            completed->token.value[l] = result->bits;
           }
-          if (!completed)
-            completed = meta;
-          completed->token.value[l] = result->bits;
         }
+        alu_live_[s] = inflight;
       }
       if (completed) {
-        next_completed[s] = completed;
         if (decoded && decoded->tail &&
             (!completed->acc_write || completed->phase.last))
           o.tail[s] = completed->token.value;
@@ -362,23 +363,35 @@ public:
       }
     }
     for (unsigned s = 0; s < 16; ++s) {
+      if (take_token[s])
+        token_[s].reset();
+      if (take_feedback[s])
+        feedback_[s].reset();
       if (forwarding[s]) {
-        if (next_token[s])
+        if (token_[s])
           o.fault = true;
-        next_token[s] = forwarding[s];
+        token_[s] = *forwarding[s];
       }
       if (feedback_write[s]) {
-        if (next_feedback[s])
+        if (feedback_[s])
           o.fault = true;
-        next_feedback[s] = feedback_write[s];
+        feedback_[s] = *feedback_write[s];
       }
     }
-    token_ = std::move(next_token);
-    feedback_ = std::move(next_feedback);
-    accumulator_ = std::move(next_accumulator);
-    pending_ = next_pending;
-    metadata_ = std::move(next_metadata);
-    completed_ = std::move(next_completed);
+    for (unsigned s = 0; s < 16; ++s) {
+      if (const auto& old = completed_[s]) {
+        if (old->acc_write)
+          accumulator_[s] = old->token.value;
+        metadata_[s].reset();
+        completed_[s].reset();
+      }
+      if (issued[s]) {
+        pending_[s] = false;
+        metadata_[s] = issued[s];
+      }
+      if (results[s])
+        completed_[s] = results[s];
+    }
     if (in.configure) {
       if (!config_ready)
         o.fault = true;
@@ -479,6 +492,7 @@ private:
   std::vector<std::array<LutBank, kVxmColumnExtraBanks>> column_copies_{kLanes};
 #endif
   std::vector<VxmAlu> alu_;
+  std::array<bool, 16> alu_live_{};
   std::array<std::array<VxmInput, kLanes>, 8> lhs_, rhs_;
   std::array<bool, 16> pending_{};
   std::array<Phase, 16> phase_{};

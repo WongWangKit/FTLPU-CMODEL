@@ -24,6 +24,30 @@ template <class F> void reject(F f) {
   throw std::runtime_error("invalid VXM request accepted");
 }
 
+void ready_result_is_live() {
+  constexpr unsigned latency = vxm_operation_cycles(VxmOperation::Multiply);
+  VxmAlu alu(0);
+  LaneLuts tables{};
+  VxmAlu::Request r{VxmOperation::Multiply, Format::Fp32, 0x3f800000, 0x40000000, 19};
+  for (int i = 0; i < 32; ++i)
+    check(!alu.has_result_in_flight() && !alu.tick({}, tables), "idle ALU produced data");
+  const auto immediate = alu.tick(r, tables);
+  if (latency == 1) {
+    check(immediate && !alu.has_result_in_flight(), "single-edge result missing");
+    return;
+  }
+  check(!immediate, "early result");
+  for (unsigned edge = 2; edge < latency; ++edge)
+    check(alu.has_result_in_flight() && !alu.tick({}, tables), "lost multiply");
+  check(alu.ready() && alu.has_result_in_flight(), "ready stage still owes a result");
+  auto y = alu.tick({}, tables);
+  check(y && y->bits == 0x40000000 && y->tag == 19 && !alu.has_result_in_flight(),
+        "wrong retirement or tag");
+  alu.tick(r, tables);
+  alu.reset();
+  check(!alu.has_result_in_flight() && !alu.tick({}, tables), "reset retained ALU result");
+}
+
 void log_latency(unsigned stage, Format format) {
   const auto op = VxmLocal::decode(stage, 1, 0x26).operation;
   check(op == VxmOperation::Log, "Log opcode");
@@ -165,6 +189,7 @@ int main() try {
     for (unsigned chain = 0; chain < 3; ++chain)
       concurrent_chains(format, chain);
   }
+  ready_result_is_live();
   native_ports();
   schedule();
   std::cout << "VXM native ALU, mirrored chains and program timing passed\n";
