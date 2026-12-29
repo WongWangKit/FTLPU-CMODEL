@@ -81,6 +81,10 @@ public:
         if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head);
         if (fp::narrow_dot(a.packed,decoded,d.bits)) return;
       }
+      compute_reference(a,d);
+    }
+    // Keep the arbitrary-exponent fallback out of the native vector loop.
+    __attribute__((noinline)) void compute_reference(const ActivationPort& a, Register& d) const {
       for (unsigned i=0; i<count; ++i) {
         const auto* row = data.data() + 16*((head+i)&15);
         const auto v = fp::dot(a.words,{row,16});

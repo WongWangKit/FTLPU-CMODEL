@@ -313,9 +313,11 @@ public:
         ingress.reset();
       }
 #ifdef FTLPU_X86_DOT
-      if (!packets_.empty())
-        tick_packets(r, ingress, dequantizers_[r].output().weight);
-      else
+      if (!packets_.empty()) {
+        const auto& w = dequantizers_[r].output().weight;
+        if (__builtin_cpu_supports("avx512vnni")) tick_vnni(r, ingress, w);
+        else tick_packets(r, ingress, w);
+      } else
 #endif
       for (std::size_t col = c_.columns; col--;) {
         const auto p = r * c_.columns + col;
@@ -437,6 +439,18 @@ private:
   __attribute__((target("avx512f,avx512dq")))
   void tick_packets(std::size_t r, const std::optional<Activation>& a,
                     const std::optional<Weight>& w) {
+    clock_row(r, a, w);
+  }
+  // Keep the dot-pair kernel inside the loop when the host can use
+  // VNNI. This is the same edge transition on both host ISAs.
+  __attribute__((target("avx512f,avx512dq,avx512vnni")))
+  void tick_vnni(std::size_t r, const std::optional<Activation>& a,
+                 const std::optional<Weight>& w) {
+    clock_row(r, a, w);
+  }
+  __attribute__((always_inline))
+  void clock_row(std::size_t r, const std::optional<Activation>& a,
+                 const std::optional<Weight>& w) {
     auto& line = activation_lines_[r];
     PacketPipe::WeightPort load;
     line.advance(a);
