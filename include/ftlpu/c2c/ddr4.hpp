@@ -133,6 +133,7 @@ private:
         ready_.fill({});
         accepted_.fill(false);
         responses_.clear();
+        next_ack_ = never;
         grants_.clear();
         last_beat_.reset();
         bandwidth_remainder_ = 0;
@@ -439,6 +440,8 @@ private:
     // Program loading and data DMA can address the same physical port.
     std::array<bool, kTransportLaneCount> accepted_{};
     std::deque<Response> responses_;
+    static constexpr auto never = std::numeric_limits<std::size_t>::max();
+    std::size_t next_ack_{never};
     std::vector<Grant> grants_;
 
     // Nominal R and B latency includes the next DMA sampling edge.
@@ -446,7 +449,26 @@ private:
         return r.remaining_latency ? r.remaining_latency - 1 : 0;
     }
 
-    bool schedule_commands() {
+    // A lane can transfer at most one stripe. Only the oldest eligible
+    // request per (lane, channel) can win. Collect these during command
+    // arbitration, then include newly scheduled zero-latency winners by
+    // request ID. Bank winners are iterated in bank order, not ID order.
+    struct Candidates {
+        std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
+            kTransportLaneCount> lanes{};
+        bool unbound{};
+
+        void include(ActiveRequest& a, std::size_t ch) {
+            if (!a.request.transport_lane) {
+                unbound = true;
+                return;
+            }
+            auto& slot = lanes[*a.request.transport_lane][ch];
+            if (!slot || a.request.id < slot->request.id) slot = &a;
+        }
+    };
+
+    bool schedule_commands(Candidates& data) {
         using Timing = DdrBankTiming;
         const auto edge = cycle_ + 1;
         banks_.begin(edge, config_);
@@ -455,6 +477,8 @@ private:
         bool delay = false;
         for (std::size_t i = 0; i < bank_order_.size(); ++i) {
             auto& a = bank_slots_[bank_order_[i]];
+            if (a.scheduled && a.due <= cycle_)
+                data.include(a, channel(a.address()));
             // W data stays ordered even when an older vector spans stripes.
             if (a.write() && a.port() != Timing::no_port) {
                 if (writing[a.port()]) {
@@ -481,7 +505,8 @@ private:
             a.due = cycle_ + cost + config_.route_penalty[a.distance];
             if (!a.write() && !a.bytes_transferred) a.due += registered_delay(a.request);
             a.scheduled = true;
-            delay |= !a.write() && a.due > cycle_;
+            if (a.due <= cycle_) data.include(a, addr.channel);
+            else if (!a.write()) delay = true;
         }
         return delay;
     }
@@ -506,19 +531,10 @@ private:
     }
 
     void tick_banked() {
-        const bool delayed_reads = schedule_commands();
-        // Each active vector owns exactly one request credit. Re-evaluate
-        // eligibility after every grant since unrelated ports share each bus.
-        std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
-            kTransportLaneCount> choices{};
-        for (const auto slot : bank_order_) {
-            auto& a = bank_slots_[slot];
-            if (!a.scheduled || a.due > cycle_ || !a.request.transport_lane ||
-                !banks_.capacity[channel(a.address())]) continue;
-            const auto lane = *a.request.transport_lane;
-            auto& candidate = choices[lane][channel(a.address())];
-            if (!candidate) candidate = &a;
-        }
+        Candidates data;
+        const bool delayed_reads = schedule_commands(data);
+        // Capacity can only decrease within this edge. Re-check it at
+        // each grant, in the original rotating port and direction order.
         auto left = config_.transfer_channels;
         for (std::size_t k = 0; k < DdrBankTiming::ports && left; ++k) {
             const auto p = (cycle_ + k) % DdrBankTiming::ports;
@@ -526,7 +542,7 @@ private:
                 const auto lane = 2 * p + 1 - ((pass + cycle_) & 1);
                 ActiveRequest* a = nullptr;
                 for (unsigned ch = 0; ch < DdrBankTiming::channels; ++ch) {
-                    auto* candidate = choices[lane][ch];
+                    auto* candidate = data.lanes[lane][ch];
                     if (candidate && banks_.capacity[ch] &&
                         (!a || candidate->request.id < a->request.id))
                         a = candidate;
@@ -536,6 +552,14 @@ private:
                 --left;
             }
         }
+        if (data.unbound) grant_unbound(left);
+        if (delayed_reads || std::any_of(grants_.begin(), grants_.end(),
+                                         [](const Grant& g) { return g.tail; }))
+            retire_or_park();
+        if (next_ack_ <= cycle_) acknowledge_writes();
+    }
+
+    void grant_unbound(std::size_t left) {
         for (const auto slot : bank_order_) {
             if (!left) break;
             auto& a = bank_slots_[slot];
@@ -544,10 +568,6 @@ private:
             serve_stripe(a);
             --left;
         }
-        if (delayed_reads || std::any_of(grants_.begin(), grants_.end(),
-                                         [](const Grant& g) { return g.tail; }))
-            retire_or_park();
-        if (!responses_.empty()) acknowledge_writes();
     }
 
     void retire_or_park() {
@@ -560,9 +580,10 @@ private:
             }
             if (a.bytes_transferred != hw::kPhysicalVectorBytes) return false;
             auto& r = a.request;
-            if (a.write())
+            if (a.write()) {
                 responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});
-            else
+                next_ack_ = std::min(next_ack_, responses_.back().due);
+            } else
                 read_completions_.push_back({r.id, r.address, std::move(payloads_[r.payload])});
             available_.push_back(r.payload);
             return true;
@@ -570,11 +591,17 @@ private:
     }
 
     void acknowledge_writes() {
+        // Due dates need not be monotonic. Preserve insertion order and
+        // keep blocked responses live for the very next edge.
+        next_ack_ = never;
         std::array<bool, DdrBankTiming::ports> acknowledged{};
         std::erase_if(responses_, [&](const Response& b) {
-            if (b.due > cycle_) return false;
+            if (b.due > cycle_ || (b.port != DdrBankTiming::no_port &&
+                                     (!ready_[b.port].b || acknowledged[b.port]))) {
+                next_ack_ = std::min(next_ack_, b.due);
+                return false;
+            }
             if (b.port != DdrBankTiming::no_port) {
-                if (!ready_[b.port].b || acknowledged[b.port]) return false;
                 acknowledged[b.port] = true;
             }
             write_completions_.push_back(b.reply);
