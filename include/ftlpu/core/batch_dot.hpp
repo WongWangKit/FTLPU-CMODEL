@@ -20,6 +20,31 @@ inline Dot finish_dot(std::uint64_t sum, int biased_max, unsigned position, bool
 }
 
 #ifdef FTLPU_X86_DOT
+// The aligned accumulator is a signed integer times 2^(E-254-58).
+// When even a one-bit residue is normal and the rounded maximum still
+// fits, a single signed conversion followed by an exponent adjustment is
+// the same RNE as finish_dot(). Subnormal and overflow boundaries retain
+// the integer jam/pack path. Exactly cancelled lanes must remain +0.
+__attribute__((target("avx512f,avx512dq")))
+inline bool finish_normal_octet(__m512i sum, const std::int32_t* exponent,
+                                __mmask8 lost, Dot* out) {
+  const auto e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(exponent));
+  const auto shift = _mm256_sub_epi32(e, _mm256_set1_epi32(254+58));
+  const auto unsafe = _mm256_or_si256(
+      _mm256_cmpgt_epi32(_mm256_set1_epi32(-126),shift),
+      _mm256_cmpgt_epi32(shift,_mm256_set1_epi32(64)));
+  if (_mm256_movemask_ps(_mm256_castsi256_ps(unsafe))) return false;
+  const auto rounded = _mm256_castps_si256(_mm512_cvt_roundepi64_ps(
+      sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  const auto zero = _mm256_cmpeq_epi32(rounded,_mm256_setzero_si256());
+  const auto bits = _mm256_andnot_si256(zero,
+      _mm256_add_epi32(rounded,_mm256_slli_epi32(shift,23)));
+  alignas(32) std::uint32_t values[8];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(values),bits);
+  for (unsigned i=0; i<8; ++i) out[i] = {values[i], bool((lost >> i) & 1)};
+  return true;
+}
+
 // The BF16 mantissa product p is in [2^14,2^16). Let h = p >> 15.
 // Its exponent, offset by 254, is ex + ey + h. The leading bit cancels:
 // (p << (position-14-h)) >> (maximum-ex-ey-h) is exactly
@@ -73,6 +98,8 @@ inline bool dot_avx512(const std::uint16_t* a, const std::uint16_t* transposed, 
       const auto sign = _mm512_cmplt_epi64_mask(p, zero);
       sum = _mm512_add_epi64(sum, _mm512_mask_sub_epi64(aligned, sign, zero, aligned));
     }
+    if (__builtin_cpu_supports("avx512dq") &&
+        finish_normal_octet(sum,exponent+8*half,lost,out+8*half)) continue;
     alignas(64) std::uint64_t values[8];
     _mm512_store_si512(values, sum);
     for (unsigned i = 0; i < 8; ++i) {

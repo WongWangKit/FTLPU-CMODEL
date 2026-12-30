@@ -65,6 +65,36 @@ void check_dot(BatchDot fn, const char* name) {
 }
 
 #ifdef FTLPU_X86_DOT
+__attribute__((target("avx512f,avx512dq")))
+static void check_aligned_finish() {
+    alignas(64) std::uint64_t v[8] = {
+        0, 1, UINT64_MAX, 0x8000000000000000ULL, 0x7fffffffffffffffULL,
+        (1ULL<<24)+1, (1ULL<<24)+3, 0xffffffffffffffffULL-(1ULL<<30)
+    };
+    std::int32_t exps[8];
+    Dot out[8];
+    std::mt19937_64 gen(0x05ead);
+    for (int trial=0; trial<20000; ++trial) {
+        for (unsigned j=0; j<8; ++j) {
+            exps[j] = 254+58+(trial<2 ? (trial ? 64 : -126) : int(gen()%191)-126);
+            if (trial>=2) v[j] = gen();
+        }
+        const auto lost = static_cast<unsigned char>(gen());
+        if (!finish_normal_octet(_mm512_load_si512(v),exps,lost,out))
+            throw std::logic_error("normal octet rejected");
+        for (unsigned j=0; j<8; ++j) {
+            const auto ref = finish_dot(v[j],exps[j],58,(lost>>j)&1);
+            if (out[j].bits!=ref.bits || out[j].alignment_lost!=ref.alignment_lost)
+                throw std::logic_error("aligned RNE or loss mismatch");
+        }
+    }
+    for (auto offset : {-127,65}) {
+        exps[7]=254+58+offset;
+        if (finish_normal_octet(_mm512_load_si512(v),exps,0,out))
+            throw std::logic_error("exponent boundary bypassed integer pack");
+    }
+}
+
 static void check_packet_encoding() {
     if (!narrow_available()) return;
     std::mt19937 rng(7218);
@@ -347,6 +377,7 @@ int main() {
         throw std::logic_error("unsupported batch geometry");
 #ifdef FTLPU_X86_DOT
     check_add_packet();
+    if (narrow_available()) check_aligned_finish();
     check_packet_encoding();
     check_packed_terms();
     check_activation_line();
