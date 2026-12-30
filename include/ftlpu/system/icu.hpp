@@ -1516,6 +1516,9 @@ public:
             any = issue_vxm_queues(vxm, os) || any;
         }
 
+        // Poll both physical owners in the same order. Reuse unengaged
+        // instruction storage across banks. No queue retains a reference.
+        std::optional<MemInstruction> instruction, transport;
         for (std::size_t queue = 0; queue < kMemQueues; ++queue) {
             queue_control_transport_ticked_[queue]=false;
             const auto owner_h=queue/kMemQueuesPerHemisphere;
@@ -1529,7 +1532,7 @@ public:
                 if(!mem_transport_queues_.empty())mem_transport_queues_[queue].hold_and_prefetch_cycle();
                 continue;
             }
-            std::optional<MemInstruction> instruction;
+            instruction.reset();
             if (compute_enabled_)
                 mem_queues_[queue].dispatch_into(instruction);
             else if (program_loading_) {} // No fetch/auto-launch while i-MEM is being written.
@@ -1548,7 +1551,7 @@ public:
             }
             if (!program_loading_ && queue_control_transport_enabled_[queue] && !queue_control_transport_ticked_[queue])
                 mem_transport_queues_[queue].prefetch_transport_cycle();
-            std::optional<MemInstruction> transport;
+            transport.reset();
             if (!program_loading_ && !mem_transport_queues_.empty() && !queue_control_transport_enabled_[queue])
                 mem_transport_queues_[queue].dispatch_into(transport);
             if (instruction && transport)

@@ -3214,8 +3214,11 @@ private:
     bool schedule_cursor_known_{true};
     bool launched_{false};
     bool underflowed_{false};
-    // Keep hot dispatch state adjacent, away from raw images and deques.
-    alignas(64) std::size_t cycle_{0}, inactive_until_{0}, queue_control_physical_cycles_{0};
+    // Start one dispatch cache line. An alignas on a declaration with
+    // multiple declarators would align each clock separately, splitting
+    // the RUN/HOLD fast path (including last_trace_.cycle) over three lines.
+    alignas(64) std::size_t cycle_{0};
+    std::size_t inactive_until_{0}, queue_control_physical_cycles_{0};
     mutable std::size_t wait_samples_{0};
     mutable bool statistics_visible_{false};
     bool configured_{false}, notify_emitted_{false}, drained_native_{false};
