@@ -1,0 +1,100 @@
+"""Archive CTest, per-edge and randomized DDR differentials from isolated builds.
+
+Run from the benchmark scratch directory. Inputs are immutable logs from
+the same build recipes. A pre-existing failure remains a failure, and even
+that failure must reproduce its original diagnostic.
+"""
+from collections import Counter
+import argparse
+import json
+from pathlib import Path
+import re
+
+from collect import compare_edges, file_hash, require
+
+
+def ctest(path):
+    log = path.read_text(errors="replace")
+    summary = re.findall(r'(\d+) tests failed out of (\d+)', log)
+    require(len(summary) == 1, f"missing or multiple summaries in {path}")
+    cases = re.findall(r'Test\s+#\d+:\s+(\S+)\s+\.{2,}\s*(?:\*+ *)?(\w+)', log)
+    require(len(cases) == len(dict(cases)) == int(summary[0][1]), f"incomplete names in {path}")
+    failed = sorted(k for k, result in cases if result != "Passed")
+    require(len(failed) == int(summary[0][0]), f"mismatched failure count in {path}")
+    errors = re.findall(r'VXM combine mismatch[^\r\n]+', log)
+    return dict(source=str(path), sha256=file_hash(path), total=len(cases),
+                passed=len(cases)-len(failed), failures=failed, messages=errors,
+                results=dict(sorted(cases)))
+
+
+def compare_tests(before, now):
+    old, new = ctest(before), ctest(now)
+    for case, result in old['results'].items():
+        require(new['results'].get(case) == result, f"new outcome for {case}")
+    require(old['failures'] == new['failures'] and old['messages'] == new['messages'],
+            f"failure delta for {now}")
+    if old['failures']:
+        require(old['failures'] == ['subsystem.routing.control'] and
+                old['messages'] == ['VXM combine mismatch token=0 column=8 observed=16268 expected=16267'],
+                f"unknown baseline failure in {before}")
+    return dict(original=old, candidate=new, added=sorted(set(new['results'])-set(old['results'])))
+
+
+def ddr(first, second):
+    require(first.stat().st_size > 0 and file_hash(first) == file_hash(second),
+            f"DDR history differs in {second}")
+    with first.open('rb') as file:
+        counts = Counter(line.split(maxsplit=1)[0].decode() for line in file)
+    require(counts["T"] == 32 and min(counts[k] for k in "AEGCRWX") > 0,
+            f"missing coverage in {first}")
+    labels = dict(T="trials", A="accepted", E="edges", G="grants", C="completed",
+                  R="reads", W="writes", X="resets")
+    return dict(paths=[str(first), str(second)], bytes=first.stat().st_size, sha256=file_hash(first),
+                **{k: counts[c] for c, k in labels.items()})
+
+
+def audit(stage):
+    source = Path("runs/auditbase-full/edge.bin")
+    answer = dict(baseline=str(source), sha256=file_hash(source), bytes=source.stat().st_size)
+    require(answer["bytes"] > 0 and answer["bytes"] % 128 == 0, "partial audit")
+    answer['cycles'] = answer["bytes"]//128
+    variants = []
+    for mode in ("full", "off"):
+        folder = Path("runs") / ("audit"+stage+"-"+mode)
+        require((folder/'exit').read_text().strip() == "0", f"{mode} failed")
+        target = folder / 'edge.bin'
+        compare_edges(source, target)
+        require(file_hash(target) == answer['sha256'], f"audit {mode} digest mismatch")
+        variants.append(str(target))
+    answer["matched"] = variants
+    return answer
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("stage")
+    ap.add_argument("output", type=Path)
+    ap.add_argument("--baseline", type=Path, nargs=4, default=[
+        Path("logs/test-ref32-32v1-ref.log"), Path("logs/test-ref32-32v2-ref.log"),
+        Path("logs/test-oldfit-max-fifo32v1-original.log"), Path("logs/oldfitc.log")])
+    args = ap.parse_args()
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", args.stage), "bad build name")
+    configs = ["32v1","32v2","max-fifo32v1","max-fifo32v2"]
+    reports = {}
+    for config, original in zip(configs, args.baseline):
+        log = Path(f"logs/test-{args.stage}-{config}-final.log")
+        reports[config] = compare_tests(original, log)
+        now = reports[config]["candidate"]
+        print(config, now['passed'], '/', now['total'], now['failures'])
+    memory = {}
+    for machine, label in (("32","test-credit-32v1"), ("max-fifo32","base")):
+        prefix = f"logs/replay/{args.stage}-{label}-"
+        memory[machine] = ddr(Path(prefix+'baseline.txt'), Path(prefix+args.stage+'.txt'))
+        print(machine, memory[machine]['edges'], 'DDR edges')
+    result = dict(stage=args.stage, ctest=reports, ddr=memory, audit=audit(args.stage))
+    print(result['audit']['cycles'], 'instrumented device cycles')
+    args.output.write_text(json.dumps(result, indent=2)+'\n')
+
+
+if __name__ == "__main__":
+    main()
