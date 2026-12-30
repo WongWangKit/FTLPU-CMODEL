@@ -332,11 +332,9 @@ public:
           auto& top = next.top[col];
           if (std::all_of(co.partial.begin(), co.partial.end(),
                           [](const auto& v){ return v.has_value(); })) {
-            if (!top) top.emplace(c_.outputs);
+            if (!top) activate_batch(top);
             for (std::size_t n = 0; n < c_.outputs; ++n) (*top)[n] = *co.partial[n];
-          } else {
-            top.reset();
-          }
+          } else if (top) retire_batch(top);
         }
       }
       const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent);
@@ -360,7 +358,11 @@ public:
       if (backend_.sample(col))
         request = Accumulator::Request{*backend_.sample(col), {}};
       accumulators_[col].tick_into(next.result[col], request, next.returned[col]);
-      next.returned[col] = returns_.arrival(col);
+      auto& port = next.returned[col];
+      if (const auto& source = returns_.arrival(col)) {
+        if (!port) activate_batch(port);
+        *port = *source;
+      } else if (port) retire_batch(port);
       next.fault = next.fault || next.result[col].fault;
     }
     for (std::size_t r = 0; r < c_.rows; ++r) {
@@ -376,6 +378,24 @@ public:
   }
 
 private:
+  // Empty links hold no value. Their backing buffers can serve any
+  // same-width output in this core. Every lane is overwritten before
+  // exposure, and all live links (including the diagnostic views) still
+  // own independent batches. The pool cannot grow past the high-water
+  // mark of the top, return pipeline and accumulator input registers.
+  std::vector<Batch> free_batches_;
+  void activate_batch(std::optional<Batch>& port) {
+    if (free_batches_.empty()) {
+      port.emplace(c_.outputs);
+    } else {
+      port.emplace(std::move(free_batches_.back()));
+      free_batches_.pop_back();
+    }
+  }
+  void retire_batch(std::optional<Batch>& port) {
+    free_batches_.push_back(std::move(*port));
+    port.reset();
+  }
   struct TaggedCompute {
     ComputeInstruction command;
     std::uint16_t tag;
@@ -501,9 +521,9 @@ private:
         auto& top = out_.top[col];
         const auto& reg = cell.partial();
         if (reg.mask==0xffff) {
-          if (!top) top.emplace(16);
+          if (!top) activate_batch(top);
           for (unsigned i=0;i<16;++i) (*top)[i] = Value{reg.bits[i],reg.tag,false};
-        } else top.reset();
+        } else if (top) retire_batch(top);
       }
     }
   }
