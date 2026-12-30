@@ -51,6 +51,14 @@ class MxmDispatch {
 #endif
     }
 
+    // The worker alone may park on the mailbox. The owner and the west
+    // half must also make progress if the peer has just been descheduled
+    // on the same host core. Never wait for an extra simulated edge.
+    static void backoff(unsigned spins) {
+        if ((spins & 1023u) == 1023u) std::this_thread::yield();
+        else relax();
+    }
+
     // One writer per mailbox. A worker parks after a short gap so idle
     // accelerator blocks do not permanently occupy CPU cores.
     class alignas(64) Worker {
@@ -70,7 +78,7 @@ class MxmDispatch {
                 // Parked that forces the sender to notify it.
                 unsigned state = state_.load(std::memory_order_acquire);
                 for (unsigned i = 0; i < 16384 && state == Idle; ++i) {
-                    relax();
+                    backoff(i);
                     state = state_.load(std::memory_order_acquire);
                 }
                 if (state == Idle && state_.compare_exchange_strong(state, Parked)) {
@@ -93,10 +101,8 @@ class MxmDispatch {
             send(Ready);
         }
         void finish() const {
-            for (unsigned spins = 0; state_.load(std::memory_order_acquire) == Ready; ++spins) {
-                if ((spins & 4095u) == 4095u) std::this_thread::yield();
-                else relax();
-            }
+            for (unsigned spins = 0; state_.load(std::memory_order_acquire) == Ready; ++spins)
+                backoff(spins);
         }
     };
 
@@ -136,7 +142,8 @@ public:
     public:
         bool wait() const noexcept {
             unsigned s;
-            while ((s = state_.load(std::memory_order_acquire)) == Pending) relax();
+            for (unsigned spins = 0; (s = state_.load(std::memory_order_acquire)) == Pending; ++spins)
+                backoff(spins);
             return s == Released;
         }
         void release() noexcept { state_.store(Released, std::memory_order_release); }
