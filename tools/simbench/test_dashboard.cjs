@@ -34,6 +34,12 @@ for (const tab of Array.from(nodes.cases.items)) {
       }
       if (!nodes.consistency.hidden) {
         assert(nodes.stable.innerHTML.includes('中位加速'));
+        assert(nodes.cards.innerHTML.includes('中位仿真速度'));
+        assert(nodes.packages.innerHTML.includes('中位附近样本'));
+        const first = nodes.stable.innerHTML.match(/<tbody><tr[^>]*>(.*?)<\/tr>/)[1];
+        const cells = Array.from(first.matchAll(/<td>(.*?)<\/td>/g),m=>m[1]);
+        assert(Number(cells[4])>=3);
+        for (const value of [cells[5]+' s',cells[6],cells[7]]) assert(nodes.cards.innerHTML.includes(value),value);
         assert(!/NaN|undefined|Infinity/.test(nodes.stable.innerHTML));
       }
       if (!nodes.repeats.hidden) {

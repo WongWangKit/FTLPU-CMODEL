@@ -51,14 +51,19 @@ inline Profile stats;
 
 
 def instrument(cm, rt, option=None):
-    if option not in (None, '--serial'):
-        raise ValueError('pass CM RT [--serial]')
+    if option not in (None, '--serial', '--matched'):
+        raise ValueError('pass CM RT [--serial | --matched]')
     cm, rt = Path(cm).resolve(), Path(rt).resolve()
     for root in (cm, rt):
         if any((p/".git").exists() for p in [root, *root.parents]):
             raise ValueError("extract a separate archive before instrumenting")
     folder = cm / "include/ftlpu"
-    (folder/"simbench_phases.hpp").write_text(HEADER)
+    # A matched profile uses only the same outer boundaries before and
+    # after packetization. All rows are added together for comparisons.
+    matched = option == '--matched'
+    header = (HEADER.replace('mxm_output,', 'mxm_total,').replace('bridge,', 'vxm_total,')
+              if matched else HEADER)
+    (folder/"simbench_phases.hpp").write_text(header)
 
     def patch(path, anchors):
         code = path.read_text()
@@ -83,13 +88,14 @@ def instrument(cm, rt, option=None):
              else "                stream_layout_.topology.stage_active_routes(")
     # Parallel sides overlap. Time the single enclosing scope on the parent,
     # never accumulate worker-thread seconds into exclusive wall time.
-    parallel = "tick_sides(" in system.read_text() and option != "--serial"
-    if option == "--serial":
+    parallel = "tick_sides(" in system.read_text() and option is None
+    if option and "tick_sides(" in system.read_text():
         # Side-local marks are only safe on the thread driving the edge.
         patch(system, [
             ("        dispatch_phase(sinks);",
              '@if (mxm_dispatch_.enabled()) throw std::logic_error("profile built for a single host thread");'),
         ])
+    if option:
         patch(folder/"mem/mem_array.hpp", [
             ("        execute_current_instructions(fabric);", "@simtime::stats.stop(simtime::MemPrepare);"),
             ("        execute_current_instructions(fabric);", "MemOps"),
@@ -117,23 +123,26 @@ def instrument(cm, rt, option=None):
         ("            phase_ = CyclePhase::VxmEvaluated;", "Routing"),
         ("            routing_phase(sinks.icu);", "Routing"),
         ("            mxm_phase(sinks);", "MxmOutput"),
-        ("            transfer_mem_edges_to_vxm(sinks);", "VxmIn"),
-        ("            transfer_vxm_to_mem_edges(sinks);", "VxmOut"),
-        ("        transfer_unconsumed_streams_across_vxm(sinks);", "@simtime::stats.stop(simtime::Quant);"),
+        *([] if matched else [
+            ("            transfer_mem_edges_to_vxm(sinks);", "VxmIn"),
+            ("            transfer_vxm_to_mem_edges(sinks);", "VxmOut"),
+            ("        transfer_unconsumed_streams_across_vxm(sinks);", "@simtime::stats.stop(simtime::Quant);"),
+        ]),
         ("            vxm_phase(sinks);", "Bridge"),
         *memory,
         ("        end_cycle_phase();", "Dma"),
     ])
-    patch(folder/"vxm/slice.hpp", [
-        ("    settled_ = clearing_edge && idle();",
-         "@#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS\n"
-         "    simtime::stats.stop(command_.columns ? simtime::Vxm2 : simtime::Vxm1);\n"
-         "#else\n    simtime::stats.stop(simtime::Vxm1);\n#endif"),
-    ])
-    patch(folder/"system/mxm_dispatch.hpp", [
-        ("        const unsigned used = std::min(threads_, count);", "MxmInput"),
-        ("            workers_[i-1]->finish();", "MxmComputeAndSync"),
-    ])
+    if not matched:
+        patch(folder/"vxm/slice.hpp", [
+            ("    settled_ = clearing_edge && idle();",
+             "@#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS\n"
+             "    simtime::stats.stop(command_.columns ? simtime::Vxm2 : simtime::Vxm1);\n"
+             "#else\n    simtime::stats.stop(simtime::Vxm1);\n#endif"),
+        ])
+        patch(folder/"system/mxm_dispatch.hpp", [
+            ("        const unsigned used = std::min(threads_, count);", "MxmInput"),
+            ("            workers_[i-1]->finish();", "MxmComputeAndSync"),
+        ])
     patch(rt/"runtime/src/runtime/cmodel_runtime.cpp", [
         ("    sinks.capture_mem_trace=mem_execution_trace_enabled_;", "@simtime::stats.begin();"),
         ("    tick_(sinks);", "@simtime::stats.stop(simtime::Before);"),

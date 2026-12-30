@@ -9,6 +9,28 @@
 #include <new>
 #include <execinfo.h>
 
+// Optional hook used by profile_edge_alloc.py on an extracted, single-thread
+// CModel build. Each event encloses precisely CModelRuntime's physical tick.
+// In this mode setup, trace export and package work do not enter the histogram.
+namespace {
+thread_local bool device_tick = false;
+thread_local std::uint64_t edge_calls{}, edge_bytes{};
+std::uint64_t edges{}, allocating_edges{}, peak_calls{}, peak_bytes{};
+}
+
+extern "C" void simbench_tick_mark(bool entering) {
+    if (entering == device_tick) std::abort();
+    if (entering) {
+        edge_calls = edge_bytes = 0;
+    } else {
+        ++edges;
+        allocating_edges += (edge_calls != 0);
+        if (edge_calls > peak_calls) peak_calls = edge_calls;
+        if (edge_bytes > peak_bytes) peak_bytes = edge_bytes;
+    }
+    device_tick = entering;
+}
+
 namespace {
 struct Count {
     std::atomic<std::uintptr_t> key{};
@@ -39,6 +61,12 @@ __attribute__((noinline)) void sample_callers()
 }
 
 void record(void* ip, std::size_t bytes) {
+    static const bool tick_only = std::getenv("SIMBENCH_TICKS_ONLY") != nullptr;
+    if (tick_only) {
+        if (!device_tick) return;
+        ++edge_calls;
+        edge_bytes += bytes;
+    }
     const auto pc = reinterpret_cast<std::uintptr_t>(ip);
     auto h = (pc * UINT64_C(11400714819323198485)) >> 48;
     for (std::size_t i = 0; i < slots; ++i) {
@@ -59,6 +87,14 @@ void record(void* ip, std::size_t bytes) {
 __attribute__((destructor)) void write_histogram() {
     const char* file = std::getenv("SIMBENCH_ALLOCS");
     if (!file) return;
+    if (std::getenv("SIMBENCH_TICKS_ONLY")) {
+        if (!edges || device_tick) std::abort();
+        std::fprintf(stderr, "Device ticks=%llu allocating=%llu peak_calls=%llu peak_bytes=%llu\n",
+                     static_cast<unsigned long long>(edges),
+                     static_cast<unsigned long long>(allocating_edges),
+                     static_cast<unsigned long long>(peak_calls),
+                     static_cast<unsigned long long>(peak_bytes));
+    }
     if (overflow.load()) std::abort();
     auto* out = std::fopen(file, "wx");
     if (!out) std::abort();
