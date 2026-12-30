@@ -21,7 +21,13 @@ footer{padding:0 6px 18px}#detail{overflow-wrap:anywhere}a{color:#046d65}.green{
 <div class="menu"><div id="cases"></div><div id="modes"></div><div id="hosts"></div></div>
 <p id="context"></p>
 <div class="cards" id="cards"></div>
+<section id="crossed" hidden><h2>CModel 和运行时各自的影响</h2>
+<div class="scroll" id="crossed-table"></div>
+<p class="muted">固定两层程序和输入，切换 CModel 与 SOFTWARE 运行时版本。原版含相同测量入口。CModel 逐行标注版本，运行时优化版为 89b1255。同一 CPU 核集合、线程数和可执行文件的多次运行取中位数，内存取最大值。两组加速比不能相乘。</p></section>
+<section id="audit" hidden><h2>同模式逐拍对照</h2><div class="scroll" id="audit-table"></div>
+<p class="muted">逐拍比较 DDR、MEM、MXM、VXM 和系统事件的有序摘要及事件计数。SXM 和 C2C 另比发令明细，含物理拍、队列时钟、端口和程序计数器。破折号表示该轮未记录发令明细。插桩构建只核对一致性。</p></section>
 <section id="consistency" hidden><h2>重复运行的稳定性</h2><div class="scroll" id="stable"></div><p class="muted">同一机器、同一核集合、同一可执行文件，至少 3 次。常规运行和重复测量均保留慢样本。交替复测另表统计。倍率由同机原版耗时除以本组中位数。</p></section>
+<section id="phases" hidden><h2>CPU 耗时分布</h2><div class="scroll" id="phase-table"></div><p class="muted" id="phase-note"></p></section>
 <section><h2>各阶段实测</h2><div class="scroll history" id="measure"></div>
 <p class="muted" id="note"></p></section>
 <section id="repeats" hidden><h2>同核交替复测</h2><div class="scroll" id="repeated"></div><p class="muted">在相同主机、核心集合、程序和追踪模式下按 A → B → B → A 运行。分别计算两次墙钟耗时的算术平均值，减少运行顺序的影响。共享服务器仍有调度噪声。</p></section>
@@ -40,11 +46,81 @@ const D=JSON.parse(document.querySelector('#data').textContent), rows=D.runs.fil
 el=id=>document.getElementById(id), num=(v,n=0)=>v.toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}),
 esc=s=>String(s).replace(/[&<>"']/g,x=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[x])),
 pct=x=>num(x*100,3)+'%', label={block2:'两层连续执行',block1:'第 0 层',attention:'Attention',ffn:'FFN',msa:'注意力前调制',long:'长序列 FFN'},
-stages={base:'原始基线',idleb:'空闲门控',fabricb:'稀疏 SR / MEM',arrayb:'阵列寄存器',simd:'并行整数点积',packet:'紧凑流水寄存器',page:'权重页打包',ports:'SR 整段读写',jobs:'MXM 并行',events:'空闲边沿门控',native:'原生指令预解码',route:'C2C 波形环形缓冲',ram:'DDR 数据槽复用',links:'MXM 回传与 SXM 边沿',labels:'追踪标签缓存',relay:'延迟链环形寄存器',issue:'ICU 上下文复用',word:'VNNI 整数点积',wave:'激活寄存器环',bank:'累加器预分配',scale:'反量化流水复用',wake2:'MEM 活跃队列',portmask:'MEM 端口掩码',switches:'SXM 交换槽复用',mesh:'MXM 流水寄存器分区',trace2:'原生追踪标签',carry:'返回与命令环形流水',deadline:'ICU 静止区间核算',stripe:'SRAM 整段访问',pathset:'SR 路由复用',bridge:'跨半球端口筛选',plane:'分平面整段打包',silent:'空队列时钟推进',limbs:'定点分段点积',inline:'寄存器流水融合执行',poll:'ICU 空队列发令',slots:'SR 索引和活动列表',look:'MXM 权重预取试验',vrelay:'VXM 有效写回',vhops:'VXM 列间寄存器',cell:'SRAM 直读',turn:'MXM 线程唤醒',credit:'DDR 等待队列',groups2:'SR 活跃表',rowisa:'MXM 主机指令选择',column:'NVX2 列同步',simdv:'NVX2 逐列 SIMD',wheel:'DDR 到期唤醒',align:'MXM 载荷对齐',qhot:'ICU 到期判定',vpack:'VXM 存储转换',cursor:'ICU 发令游标',quads:'点积并行链',relayplane:'MEM 延迟链布局',sides:'东西半球并行',widepack:'宽指数范围点积',reloc:'MEM 重定位索引',cands:'DDR 请求候选',planwords:'稠密布局交接',tracehot:'追踪事件索引',shortdone:'ICU 完成判断',rowfill:'MXM 权重端口预取',vnrow:'宽点积拆分试验',flatrow:'行内联试验',receipt:'稀疏权重掩码试验',nap:'线程短等待与休眠',accports:'MXM 载荷复用',wpool:'DMA 信用环与 DDR 响应复用',qslots:'ICU 按需控制缓存',nap2:'已弃用的双向等待试验',fairctl:'短轮询对照',fair:'权重游标分离试验',tracepad:'追踪标签复用试验',courtesy:'单向唤醒与追踪缓存',ranges:'分页区间验证复用',warm:'MXM 旋转地址预取',wordmap:'权重直写页映像',retire:'返回向量池',classify:'MXM 输出池与向量非数分类',part:'累加端预取试验',paircount:'SR 计数试验',normal:'宽指数舍入',limbs2:'四段整数点积',hemiwords:'跨半球整字交接',hotq:'固定队列与直连转发'};
+stages={base:'原始基线',idleb:'空闲门控',fabricb:'稀疏 SR / MEM',arrayb:'阵列寄存器',simd:'并行整数点积',packet:'紧凑流水寄存器',page:'权重页打包',ports:'SR 整段读写',jobs:'MXM 并行',events:'空闲边沿门控',native:'原生指令预解码',route:'C2C 波形环形缓冲',ram:'DDR 数据槽复用',links:'MXM 回传与 SXM 边沿',labels:'追踪标签缓存',relay:'延迟链环形寄存器',issue:'ICU 上下文复用',word:'VNNI 整数点积',wave:'激活寄存器环',bank:'累加器预分配',scale:'反量化流水复用',wake2:'MEM 活跃队列',portmask:'MEM 端口掩码',switches:'SXM 交换槽复用',mesh:'MXM 流水寄存器分区',trace2:'原生追踪标签',carry:'返回与命令环形流水',deadline:'ICU 静止区间核算',stripe:'SRAM 整段访问',pathset:'SR 路由复用',bridge:'跨半球端口筛选',plane:'分平面整段打包',silent:'空队列时钟推进',limbs:'定点分段点积',inline:'寄存器流水融合执行',poll:'ICU 空队列发令',slots:'SR 索引和活动列表',look:'MXM 权重预取试验',vrelay:'VXM 有效写回',vhops:'VXM 列间寄存器',cell:'SRAM 直读',turn:'MXM 线程唤醒',credit:'DDR 等待队列',groups2:'SR 活跃表',rowisa:'MXM 主机指令选择',column:'NVX2 列同步',simdv:'NVX2 逐列 SIMD',wheel:'DDR 到期唤醒',align:'MXM 载荷对齐',qhot:'ICU 到期判定',vpack:'VXM 存储转换',cursor:'ICU 发令游标',quads:'点积并行链',relayplane:'MEM 延迟链布局',sides:'东西半球并行',widepack:'宽指数范围点积',reloc:'MEM 重定位索引',cands:'DDR 请求候选',planwords:'稠密布局交接',tracehot:'追踪事件索引',shortdone:'ICU 完成判断',rowfill:'MXM 权重端口预取',vnrow:'宽点积拆分试验',flatrow:'行内联试验',receipt:'稀疏权重掩码试验',nap:'线程短等待与休眠',accports:'MXM 载荷复用',wpool:'DMA 信用环与 DDR 响应复用',qslots:'ICU 按需控制缓存',nap2:'已弃用的双向等待试验',fairctl:'短轮询对照',fair:'权重游标分离试验',tracepad:'追踪标签复用试验',courtesy:'单向唤醒与追踪缓存',ranges:'分页区间验证复用',warm:'MXM 旋转地址预取',wordmap:'权重直写页映像',retire:'返回向量池',classify:'MXM 输出池与向量非数分类',part:'累加端预取试验',paircount:'SR 计数试验',normal:'宽指数舍入',limbs2:'四段整数点积',hemiwords:'跨半球整字交接',hotq:'固定队列与直连转发',slab:'SR 数据布局试验',group:'SR 分组计数试验',srmove:'SR 整组转发试验',newold:'仅更新 CModel',oldnew:'仅更新运行时',cacheline:'ICU 时钟字段布局',hotstore:'ICU 临时指令复用',srindex:'SR 组内索引试验',pipefetch:'MXM 纵向预取试验',vtag:'MXM 纵向标记试验',vplane:'MXM 流水数组布局试验',wavephase:'MXM 整列同步相位试验',clockcm:'仅更新 CModel 至 df77a89'};
 let mode='full', host='all', which=rows.some(r=>r.case==='block2')?'block2':rows[0].case;
 const table=(h,r)=>'<table><thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+r.join('')+'</tbody></table>';
 const tr=(cells,cls='')=>'<tr class="'+cls+'">'+cells.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
 function buttons(id,values,active,handler){const container=el(id);container.textContent='';for(const [k,s] of Object.entries(values)){const b=document.createElement('button');b.textContent=s;b.setAttribute('aria-pressed',String(k===active));b.addEventListener('click',()=>{handler(k);render()});container.appendChild(b)}}
+function phases(){
+  if(!D.profile||mode!=='full'||which!=='block2')return;
+  const runs=D.profile.runs.filter(r=>host==='all'||r.host===host);
+  if(!runs.length)return;
+  const labels={phasecmpbase:'原版',phasecmplimbs:'四段整数点积',phasecmphotq:'固定队列',phasecmphotq4:'固定队列'};
+  const sections={mxm:'MXM',vxm:'VXM 和桥接',sides:'MEM、SXM、C2C 和 SR 提交',dispatch:'ICU 发令',io:'DMA、DDR 和分页',trace:'追踪采样',other:'装载、路由和其他'};
+  const entries=Object.entries(sections).map(([key,label])=>tr([label,...runs.map(r=>{
+    const ns=r.totals_ns[key];
+    return num(ns/1e9,2)+' s　'+num(100*ns/r.total_ns,1)+'%';
+  })]));
+  entries.push(tr(['插桩区间合计',...runs.map(r=>num(r.total_ns/1e9,2)+' s')]));
+  el('phase-table').innerHTML=table(['设备步进阶段',...runs.map(r=>esc(labels[r.name]||r.stage)+' · '+r.threads+' 线程')],entries);
+  el('phase-note').textContent=runs[0].host+' 的完整追踪。每个插桩版本都复核了 '+num(runs[0].edges)+' 个物理周期和原版追踪。各项按驱动线程的互斥区间计时，多线程项包括同步。进程启动、文件导出等区间外时间单独计入性能实测。';
+  el('phases').hidden=false;
+}
+function crossed(selected){
+  const descriptions={
+    base:['原版','原版'],
+    oldnew:['原版','优化'],
+    newold:['4c181cd','原版'],
+    hotq:['4c181cd','优化'],
+    clockcm:['df77a89','原版'],
+    hotstore:['df77a89','优化']
+  };
+  const groups=new Map(), rank=Object.keys(descriptions);
+  for(const r of selected){
+    if(!Object.hasOwn(descriptions,r.stage)||r.repeat_control||r.name.startsWith('pair-')||!r.baseline)continue;
+    const key=JSON.stringify([r.baseline,r.stage,r.runner,r.threads,r.affinity,r.cfg,r.artifact_hash,r.cycles]);
+    if(!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(r);
+  }
+  const median=a=>{a.sort((x,y)=>x-y);const i=a.length>>1;return (a[i]+a[a.length-1-i])/2};
+  const results=[];
+  for(const group of groups.values()){
+    const r=group[0], original=selected.find(v=>v.name===r.baseline);
+    if(!original||!selected.some(x=>x.baseline===r.baseline&&['oldnew','newold','clockcm'].includes(x.stage)))continue;
+    const t=median(group.map(v=>v.seconds)), c=median(group.map(v=>v.cpu_pct));
+    results.push({r,html:tr([esc(r.host),...descriptions[r.stage],r.threads,esc(r.affinity),group.length,
+        num(t,2),num(r.cycles/t,1),num(original.seconds/t,2)+'×',num(c,1)+'%',
+        num(Math.max(...group.map(v=>v.rss_kib))/1024,1),esc(r.runner.slice(0,10))])});
+  }
+  if(!results.length)return;
+  results.sort(({r:a},{r:b})=>rank.indexOf(a.stage)-rank.indexOf(b.stage)||a.threads-b.threads||a.affinity.localeCompare(b.affinity));
+  el('crossed-table').innerHTML=table(['主机','CModel','运行时','线程','CPU 核','次数','耗时 (s)','cycles/s','倍率','CPU','峰值 MiB','程序 SHA'],results.map(v=>v.html));
+  el('crossed').hidden=false;
+}
+// Audit builds are intentionally excluded from benchmark and median rows.
+// A capture on another host, in the other mode, or with no original does
+// not promote a candidate. The last column counts actual successful issues.
+function evidence(){
+  const audit=D.runs.filter(x=>x.edges&&x.case===which&&x.mode===mode&&
+      (host==='all'||x.host===host)&&x.baseline&&x.name!==x.baseline);
+  if(!audit.length)return;
+  const proofs=audit.map(r=>{
+    const control=D.runs.find(x=>x.name===r.baseline);
+    if(!control||control.edges!==r.edges||control.host!==r.host||
+       control.mode!==mode||control.cycles!==r.cycles||control.case!==which)
+      throw Error('unmatched edge control '+r.name);
+    const e=r.endpoints;
+    if(e&&(!control.endpoints||control.endpoints.sha256!==e.sha256))
+      throw Error('unmatched command record '+r.name);
+    const n=(kind)=>e?num(e.counts[kind]||0):'—';
+    const name=r.stage.replace(/^audit(io-)?/,'');
+    return tr([esc(stages[name]||name),esc(r.host),num(r.cycles),
+      esc(r.edges.slice(0,12)),n('sxm_transpose'),n('sxm_permute'),
+      n('c2c_tx'),n('c2c_rx'),n('c2c_dma'),e?num(e.total):'—']);
+  });
+  el('audit-table').innerHTML=table(['版本','主机','逐拍一致','事件摘要','转置','置换','发送','接收','DMA','原始发令合计'],proofs);
+  el('audit').hidden=false;
+}
 function render(){
 buttons('cases',Object.fromEntries(Object.entries(label).filter(([k])=>k==='long'?D.cold:rows.some(r=>r.case===k))),which,k=>which=k);
 buttons('modes',{full:'完整追踪',off:'关闭追踪'},mode,k=>mode=k);
@@ -55,6 +131,12 @@ let selected=rows.filter(r=>r.case===which&&r.mode===mode&&(host==='all'||r.host
 el('stamp').textContent='已完成 '+rows.length+' 次实测';
 el('repeats').hidden=true;
 el('consistency').hidden=true;
+el('crossed').hidden=true;
+el('phases').hidden=true;
+el('audit').hidden=true;
+evidence();
+phases();
+if(which==='block2')crossed(selected);
 if(which==='long')return renderCold();
 if(!selected.length){el('context').textContent='当前组合尚无完整实测。';for(let id of ['cards','measure','windows','packages','note','detail']) el(id).textContent='';return}
 const named=selected.filter(r=>!r.repeat_control && !r.name.startsWith('pair-') && !r.name.startsWith('repeat-'));
@@ -115,8 +197,8 @@ const u=best.windows;
 el('windows').innerHTML=!u?'<p>本组关闭诊断追踪。有效槽位和窗口按完整追踪实测单列。</p>':
 '<div class="scroll">'+table(['计时口径','周期数','MXM','VXM','有效 MAC'],['total','net'].map((k,i)=>tr([i?'扣除纯等页':'含外存',num(u[k].cycles),pct(u[k].mxm),pct(u[k].vxm),pct(u[k].logical_mac)])))+'</div><p>首次装载 '+num(u.first_load)+' 拍　·　纯等页 '+num(u.wait)+' 拍　·　末次诊断回读 '+num(u.diagnostic)+' 拍　·　计算同拍 '+num(u.overlap)+' 拍</p><p class="muted">含外存从第一笔输入装载计到最后输出就绪。净窗口取所有设备调用的并集，只扣除明确等页且 MXM 与 VXM 均无计算的周期。片上空泡、交叠传输仍保留。</p>';
 el('packages').innerHTML=table(['设备调用','起点','终点（不含）','原版 (s)',stable?'中位附近样本 (s)':'最快版 (s)','输出 SHA-256'],best.packages.map((p,i)=>tr([esc(p.key),num(p.begin),num(p.end),baseline?num(baseline.packages[i].wall_ns/1e9,3):'—',num(p.wall_ns/1e9,3),esc(p.output.slice(0,16))+'…'])));
-let audit=D.runs.filter(x=>x.edges&&x.case===which&&x.mode===mode&&(host==='all'||x.host===host)&&x.baseline&&x.stage!=='auditbase');
-el('detail').innerHTML='<p class="code">chain.json　'+esc(D.chain)+(D.evidence?'<br>已核验输入清单中 '+num(D.evidence.source_files)+' 个文件与 '+num(Object.keys(D.evidence.standalone).length)+' 个独立运行输入文件':'')+'<br>hardware_config.hpp　'+esc(best.cfg)+'</p>'+audit.map(r=>'<p>独立逐拍核对 '+esc(r.stage)+'　'+num(r.cycles)+' 拍一致</p><p class="code">'+esc(r.edges)+'</p>').join('')+selected.map(r=>'<p><b>'+esc(r.name)+'</b>　'+esc(r.started)+'　'+esc(r.host)+'　CPU '+esc(r.affinity||'默认')+'　负载 '+esc(r.load)+'　'+r.pages+' 页　自愿 / 非自愿上下文切换 '+(r.voluntary==null?'未记录':num(r.voluntary)+' / '+num(r.involuntary))+'</p><div class="code">runner　'+esc(r.runner)+'<br>page events　'+esc(r.page_log)+(r.artifacts?'<br>artifacts ('+r.artifacts+')　'+esc(r.artifact_hash):'')+'</div>').join('');
+let audit=D.runs.filter(x=>x.edges&&x.case===which&&x.mode===mode&&(host==='all'||x.host===host)&&x.baseline&&x.name!==x.baseline);
+el('detail').innerHTML='<p class="code">chain.json　'+esc(D.chain)+(D.evidence?'<br>已核验输入清单中 '+num(D.evidence.source_files)+' 个文件与 '+num(Object.keys(D.evidence.standalone).length)+' 个独立运行输入文件':'')+'<br>hardware_config.hpp　'+esc(best.cfg)+'</p>'+audit.map(r=>'<p>独立逐拍核对 '+esc(r.stage)+'　'+num(r.cycles)+' 拍一致</p><p class="code">'+esc(r.edges)+(r.endpoints?'<br>issue TSV　'+esc(r.endpoints.sha256):'')+'</p>').join('')+selected.map(r=>'<p><b>'+esc(r.name)+'</b>　'+esc(r.started)+'　'+esc(r.host)+'　CPU '+esc(r.affinity||'默认')+'　负载 '+esc(r.load)+'　'+r.pages+' 页　自愿 / 非自愿上下文切换 '+(r.voluntary==null?'未记录':num(r.voluntary)+' / '+num(r.involuntary))+'</p><div class="code">runner　'+esc(r.runner)+'<br>page events　'+esc(r.page_log)+(r.artifacts?'<br>artifacts ('+r.artifacts+')　'+esc(r.artifact_hash):'')+'</div>').join('');
 }
 function renderCold(){
   const all=D.cold.runs.filter(r=>r.mode===mode&&(host==='all'||r.host===host));

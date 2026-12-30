@@ -25,6 +25,32 @@ for (const tab of Array.from(nodes.cases.items)) {
       for (const k of ['cards','measure','windows','packages','detail']) {
         assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
       }
+      const profileVisible=tab.textContent==='两层连续执行' && sub.textContent==='完整追踪' &&
+          data.profile?.runs.some(r=>host.textContent==='全部主机'||r.host===host.textContent);
+      assert.equal(nodes.phases.hidden,!profileVisible);
+      if (profileVisible) {
+        assert(nodes['phase-table'].innerHTML.includes('ICU 发令'));
+        assert(nodes['phase-table'].innerHTML.includes('插桩区间合计'));
+        assert(!/NaN|undefined|Infinity/.test(nodes['phase-table'].innerHTML));
+      }
+      if (nodes.audit.hidden===false) {
+        assert(nodes['audit-table'].innerHTML.includes('逐拍一致'));
+        assert(!/NaN|undefined|Infinity/.test(nodes['audit-table'].innerHTML));
+        if (tab.textContent==='两层连续执行') {
+          const mode = sub.textContent==='完整追踪'?'full':'off';
+          for (const r of data.runs.filter(r=>r.endpoints&&r.mode===mode&&r.case==='block2'&&
+              r.baseline&&r.baseline!==r.name&&(host.textContent==='全部主机'||r.host===host.textContent))) {
+            assert(nodes['audit-table'].innerHTML.includes(r.endpoints.total.toLocaleString('en-US')));
+            assert(nodes.detail.innerHTML.includes(r.endpoints.sha256));
+          }
+        }
+      }
+      if (nodes.crossed.hidden===false) {
+        assert.equal(tab.textContent,'两层连续执行');
+        assert(nodes['crossed-table'].innerHTML.includes('CModel'));
+        assert(nodes['crossed-table'].innerHTML.includes('运行时'));
+        assert(!/NaN|undefined|Infinity/.test(nodes['crossed-table'].innerHTML));
+      }
       if (tab.textContent==='长序列 FFN') {
         assert(data.cold);
         assert(nodes.note.textContent.includes('耗时累加'));

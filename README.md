@@ -1,5 +1,9 @@
 # FTLPU-CMODEL
 
+[Simulation speed and validation](docs/simulation-speed/README.md) ·
+[Offline dashboard](docs/simulation-speed/index.html) ·
+[Benchmark commands](tools/simbench/README.md)
+
 The whole-chip VXM uses native tiles and resident controllers, including
 8-cycle special functions, FP32 two-beat SR transfers and MoE integration.
 See the [native VXM integration guide](docs/native_vxm_system.zh-CN.md).

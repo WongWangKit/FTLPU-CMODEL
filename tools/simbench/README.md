@@ -25,7 +25,25 @@ The alternate page-building host path starts at SOFTWARE `e3b9925`.
 | arrayb | 545b55f | In-place clock, ring buffers |
 | simd | 61fc255 | Aligned integer SIMD dot |
 | packet | 52874d0 | Native packet cells, narrow exact accumulation |
-| page | 52874d0 | Same model, new SOFTWARE page builder |
+| page | 52874d0 | Same model, SOFTWARE e3b9925 page builder |
+| classify | 21c1fe7 | Canonical NaN handling and host register reuse |
+| limbs2 | 4f58b78 | Lossless four-limb signed packet path |
+| hotq | 4c181cd | Bounded MXM queues, bridge and ICU reuse |
+| hotstore | df77a89 | Compact ICU clock state, reuse issue slots |
+
+For hotq and hotstore use SOFTWARE `89b1255`. For a CModel-only
+control, build the same CModel with SOFTWARE `26ca26c`. These controls are
+tagged newold and clockcm respectively. The reverse control oldnew uses
+CModel `e0a63a7` with SOFTWARE `89b1255`. Keep the pre-existing DDR
+model, queue limits and the hardware JSON identical. See the
+[measured scope and evidence](../../docs/simulation-speed/README.md).
+
+`FTLPU_SIM_MXM_THREADS` defaults to one. Setting it to four lets three
+workers and the owner clock independent MXM arrays. The same workers
+may service independent hemispheres outside the MXM phase. The host
+joins them before the next dependent phase. A full-trace measurement
+uses the same execution program as its off counterpart. Profile and
+instrumentation builds are additional controls.
 
 The two-block image fixture is the unmodified W8A16 S320 L00 and L01
 12-package chain at `fixtures/image`. Retain its original launch files
@@ -48,15 +66,18 @@ Set `B` to the absolute path of this tools directory. Use fresh tags.
 set -eu
 mkdir -p logs
 python3 "$B/standalone.py" fixtures/image fixtures/standalone
-for stage in base page; do
+for stage in base hotstore; do
     bash "$B/build.sh" "$stage" 6
+    export FTLPU_SIM_MXM_THREADS=1
+    if [ "$stage" = hotstore ]; then export FTLPU_SIM_MXM_THREADS=4; fi
     for mode in full off; do
-        bash "$B/bench.sh" "$stage" "$mode" 3 "$stage-$mode" 12
-        bash "$B/bench.sh" "$stage" "$mode" 3 "$stage-attention-$mode" attention
-        bash "$B/bench.sh" "$stage" "$mode" 3 "$stage-ffn-$mode" ffn
+        bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-$mode" 12
+        bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-attention-$mode" attention
+        bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-ffn-$mode" ffn
+        bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-block1-$mode" 6
     done
 done
-python3 "$B/collect.py" logs/timing.json {base,page}{,-attention,-ffn}-{full,off}
+python3 "$B/collect.py" --verify-sources logs/timing.json {base,hotstore}{,-attention,-ffn,-block1}-{full,off}
 python3 "$B/board.py" logs/timing.json logs/index.html
 node "$B/test_dashboard.cjs" logs/index.html
 ```
@@ -73,16 +94,18 @@ manifest. A missing comparison never supplies an inferred speed-up.
 
 ## Independent audit and profiling
 
-For audit, prepare two extra extracted copies named `auditbase` and
-`audit<stage>`. Build and run full with tags matching the stage names plus
-`-full`. The builder adds passive observers in the extracted copies only.
+For a physical audit with endpoint records, prepare fresh extracted copies
+named `auditio-base` and `auditio-hotstore`. Run both modes with tags matching
+the stage names followed by `-full` and `-off`. The builder adds passive observers in the extracted copies only.
 Each edge records the physical clock and five triples of two ordered 64-bit
 signatures and a field count in edge.bin. These cover DDR requests, payloads,
 grants, completions, refreshes, MEM operations at each tile, MXM launch and
 accumulator events, returned payloads, VXM issued and active stages, stream
 consumption, outputs, SXM status, SR counts and compute enable/hold.
-Use `cmp` and the collector to compare the binary records. These are signatures
-of selected signals, not a snapshot of every bit of SRAM. The ordinary output
+Also inspect edge.bin.issues.tsv for physical C2C and SXM launches. Each
+record identifies the endpoint, PC, queue-local clock, physical edge and
+opcode-specific fields. The signatures cover selected signals. The
+benchmark does not copy every SRAM bit every cycle. The ordinary output
 and trace comparisons are independent. Do not time these audit binaries for
 the performance table.
 
@@ -92,3 +115,31 @@ SIGPROF samples executable PCs at 3 ms of CPU time per tick. Percentages are
 sample shares, not mutually exclusive wall-clock phases. Unresolved shared
 library PCs remain unassigned. Only the ordinary executable is eligible for
 performance records.
+
+## Audit commands
+
+Run in the same private fixture directory as the ordinary measurements.
+Extract each audit source once into a clean directory before building.
+
+```bash
+for name in auditio-base auditio-hotstore; do
+    bash "$B/build.sh" "$name" 4
+    export FTLPU_SIM_MXM_THREADS=1
+    if [ "$name" = auditio-hotstore ]; then export FTLPU_SIM_MXM_THREADS=4; fi
+    for mode in full off; do
+        bash "$B/bench.sh" "$name" "$mode" 20-25 "$name-$mode" 12
+    done
+done
+for mode in full off; do
+    cmp runs/auditio-{base,hotstore}-$mode/edge.bin
+    cmp runs/auditio-{base,hotstore}-$mode/edge.bin.issues.tsv
+done
+python3 "$B/collect.py" --verify-sources logs/audit.json auditio-{base,hotstore}-{full,off}
+python3 "$B/archive.py" logs/evidence.zip {base,hotstore}-{full,off}
+python3 "$B/archive.py" logs/evidence.zip
+```
+
+Keep each run immutable. The full artifact tree contains the launched ICU
+images and actual runtime pipeline. The archive stores its relative-path
+manifest and deduplicated diagnostics without the model tensors. A new
+machine needs its own original control for each case and trace mode.
