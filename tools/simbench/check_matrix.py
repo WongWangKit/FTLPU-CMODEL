@@ -9,6 +9,9 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
+import tempfile
+from hashlib import sha256
 
 from collect import compare_edges, compare_endpoints, endpoint_coverage, file_hash, require
 
@@ -94,12 +97,39 @@ def audit(stage, endpoints=False):
     return answer
 
 
+def verify_probe(stage, tag):
+    """Rebuild the source-only instrumentation and check an aliased trial."""
+    from instrument import instrument
+
+    def digest(root):
+        h = sha256()
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                h.update(path.relative_to(root).as_posix().encode() + b"\0")
+                h.update(bytes.fromhex(file_hash(path)))
+        return h.hexdigest()
+
+    source = Path("src") / stage
+    target = Path("src") / tag
+    for root in (source, target):
+        for subdir in ("cm/include", "rt/runtime"):
+            require((root/subdir).is_dir(), f"missing source {root/subdir}")
+    with tempfile.TemporaryDirectory() as temp:
+        copied = Path(temp) / "source"
+        shutil.copytree(source, copied)
+        instrument(copied / "cm")
+        require(digest(copied) == digest(target), "observer sources do not match candidate")
+    return dict(source=stage, instrumented=tag, original_sha256=digest(source),
+                instrumented_sha256=digest(target))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("stage")
     ap.add_argument("output", type=Path)
     ap.add_argument("--endpoints", action="store_true",
                     help="require auditio- runs with actual SXM and C2C issues on both sides")
+    ap.add_argument("--audit-stage", help="another audit suffix, with verified probe sources")
     ap.add_argument("--baseline", type=Path, nargs=4, default=[
         Path("logs/test-ref32-32v1-ref.log"), Path("logs/test-ref32-32v2-ref.log"),
         Path("logs/test-oldfit-max-fifo32v1-original.log"), Path("logs/oldfitc.log")])
@@ -117,7 +147,13 @@ def main():
         prefix = f"logs/replay/{args.stage}-{label}-"
         memory[machine] = ddr(Path(prefix+'baseline.txt'), Path(prefix+args.stage+'.txt'))
         print(machine, memory[machine]['edges'], 'DDR edges')
-    result = dict(stage=args.stage, ctest=reports, ddr=memory, audit=audit(args.stage, args.endpoints))
+    tag = args.audit_stage or args.stage
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", tag), "bad audit suffix")
+    result = dict(stage=args.stage, ctest=reports, ddr=memory)
+    if args.audit_stage:
+        require(args.endpoints, "separate audit names require the full issue observer")
+        result["probe"] = verify_probe(args.stage, "auditio-" + tag)
+    result["audit"] = audit(tag, args.endpoints)
     print(result['audit']['cycles'], 'instrumented device cycles')
     args.output.write_text(json.dumps(result, indent=2)+'\n')
 

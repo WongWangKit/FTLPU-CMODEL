@@ -49,6 +49,8 @@ def main():
     ap.add_argument("logs", type=Path)
     ap.add_argument("output", type=Path)
     ap.add_argument("--candidate", default="porthotq")
+    ap.add_argument("--candidate-window", action="store_true",
+                    help="also require a byte-matched widened MEM capture from this build")
     args = ap.parse_args()
     by_hw = {}
     files = {}
@@ -96,6 +98,13 @@ def main():
                     "unexpected old MEM trace result")
             supplemental["extended_capture"] = dict(name=key, sha256=hashes[0][0],
                                                        stages=[n for _, n in hashes])
+            if args.candidate_window:
+                tag = "rtall-" + args.candidate + "-" + hw + "-all"
+                probe = args.logs / (tag + "-tagcheck.csv")
+                digest = file_hash(probe)
+                require(digest == hashes[0][0], f"MEM window mismatch for {tag}")
+                supplemental["extended_capture"]["stages"].append(tag)
+                files[probe.name] = digest
             controls[key] = {"status": "Passed"}
         for k, v in controls.items():
             require(new.get(k) == v,

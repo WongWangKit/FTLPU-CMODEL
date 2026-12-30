@@ -1,0 +1,919 @@
+{
+  "stage": "portwavephase",
+  "logs": {
+    "rtall-baseline-lpu32-off.log": "30ea6e837ee2721f29169099ee2065779586a2b04e8a94285b71b55c5cb5e011",
+    "rtall-portbaseline-lpu32-off.log": "1605be2d9a3453519268052b779a30715618e0b933bdc12e09271d518b08cfb5",
+    "rtall-portwavephase-lpu32-off-all.log": "053096be2f65a70a2dbfb25cf25c0c6b62db2ba3f4ea90a729e84d0ed0dc5f61",
+    "rtall-baseline-max-fifo32-on.log": "a8093aef61f4a90d6790e193993432d5a963f7aa18686f9807b7018510bc1de9",
+    "rtall-portbaseline-max-fifo32-on.log": "01df84972205e0d329197add0170a955592625f3c8b1d834127e899841e3478a",
+    "rtall-portwavephase-max-fifo32-on-all.log": "40f30a7de0d2a81b009cf9e20bdec08dd67814559c9a3b50604df7af74534582",
+    "rt-max-c2c-original.log": "814654b69c3a88ca6d8fdd28c1ad45a3ad159927959aa5a030d70f00c38bf615",
+    "fixedwindow.log": "0324cb56f75b5ef85aae7d13ed4b83538b87317ecd97421780d5ce5d5f54cc29",
+    "rtall-portwavephase-max-fifo32-on-all-tagcheck.csv": "1392026082852598598d27a373ab0670fb167343eff2cdebe21cab3552b080d3"
+  },
+  "targets": {
+    "lpu32-off": {
+      "original": {
+        "Passed": 46,
+        "Failed": 2,
+        "Not Run": 18
+      },
+      "gcc_retest": {
+        "Passed": 5,
+        "Failed": 13
+      },
+      "supplemental": {},
+      "controls": {
+        "Passed": 51,
+        "Failed": 15
+      },
+      "candidate": {
+        "Passed": 52,
+        "Failed": 15
+      },
+      "added": [
+        "planar_ddr_word_order"
+      ],
+      "compared": 66,
+      "original_results": {
+        "engram_hash_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_system_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_packed_system_test": {
+          "status": "Failed",
+          "diagnostic": "packed solve coefficients require FIFO transpose"
+        },
+        "runtime_common_barrier_test": {
+          "status": "Passed"
+        },
+        "weight_ddr_layout_test": {
+          "status": "Passed"
+        },
+        "binary_barrier_test": {
+          "status": "Passed"
+        },
+        "native_compute_image_test": {
+          "status": "Passed"
+        },
+        "sxm_macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_queue_link_test": {
+          "status": "Passed"
+        },
+        "schedule_trace_weight_page_test": {
+          "status": "Passed"
+        },
+        "model_session_executable_c2c_weight_test": {
+          "status": "Passed"
+        },
+        "runtime_page_ready_sync_test": {
+          "status": "Passed"
+        },
+        "qwen3_moe_router_test": {
+          "status": "Passed"
+        },
+        "mem_execution_trace_test": {
+          "status": "Passed"
+        },
+        "program_load_runtime_test": {
+          "status": "Passed"
+        },
+        "sxm_binary_roundtrip_test": {
+          "status": "Passed"
+        },
+        "vxm_sequential_binary_test": {
+          "status": "Passed"
+        },
+        "issue_inspector_test": {
+          "status": "Passed"
+        },
+        "icu_program_test": {
+          "status": "Passed"
+        },
+        "imem_capacity_test": {
+          "status": "Passed"
+        },
+        "model_package_roundtrip_test": {
+          "status": "Passed"
+        },
+        "kv_cache_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_embedding_test": {
+          "status": "Passed"
+        },
+        "host_lm_head_test": {
+          "status": "Passed"
+        },
+        "resident_weight_planner_test": {
+          "status": "Passed"
+        },
+        "c2c_weight_ping_pong_test": {
+          "status": "Passed"
+        },
+        "weight_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_weight_pages_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_io_test": {
+          "status": "Passed"
+        },
+        "model_session_dual_state_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_high_bandwidth_readback_test": {
+          "status": "Passed"
+        },
+        "model_session_host_override_test": {
+          "status": "Passed"
+        },
+        "partial_rope_bias_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_target_tail_test": {
+          "status": "Passed"
+        },
+        "dense_split_down_weight_page_test": {
+          "status": "Passed"
+        },
+        "qwen_weight_page_builder_test": {
+          "status": "Passed"
+        },
+        "fp32_quad_planar_binding_test": {
+          "status": "Passed"
+        },
+        "fp16_pair_planar_binding_test": {
+          "status": "Passed"
+        },
+        "model_session_row_table_test": {
+          "status": "Passed"
+        },
+        "indexed_row_addresses_test": {
+          "status": "Passed"
+        },
+        "binary_queue_control_test": {
+          "status": "Passed"
+        },
+        "native_score_transpose_test": {
+          "status": "Passed"
+        },
+        "routing_runtime_test": {
+          "status": "Not Run"
+        },
+        "csa2_top512_system_test": {
+          "status": "Passed"
+        },
+        "csa2_top512_test": {
+          "status": "Passed"
+        },
+        "csa2_vxm_top512_test": {
+          "status": "Failed",
+          "diagnostic": "broadcast score packing requires full-tile FIFO lowering"
+        },
+        "csa2_radix_select_compare": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_histogram": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_signed_zero": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_pack": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_compact_ties": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_device_bucket": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_adjacent_bucket": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_deferred_bucket": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_deferred_signed_zero": {
+          "status": "Not Run"
+        },
+        "csa2_radix_select_mask_only": {
+          "status": "Not Run"
+        },
+        "native_csa2_indexer_roundtrip": {
+          "status": "Not Run"
+        },
+        "csa2_indexer_radix_test": {
+          "status": "Not Run"
+        },
+        "csa2_indexer_mxm_radix_test": {
+          "status": "Not Run"
+        },
+        "csa2_indexer_timed_radix_test": {
+          "status": "Not Run"
+        },
+        "csa2_indexer_fused_radix_ties": {
+          "status": "Not Run"
+        },
+        "csa2_indexer_fused_radix_singleton": {
+          "status": "Not Run"
+        },
+        "moe_ffn_demo": {
+          "status": "Not Run"
+        }
+      },
+      "gcc_results": {
+        "routing_runtime_test": {
+          "status": "Passed"
+        },
+        "csa2_radix_select_compare": {
+          "status": "Passed"
+        },
+        "csa2_radix_select_histogram": {
+          "status": "Passed"
+        },
+        "csa2_radix_select_signed_zero": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_pack": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_compact_ties": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_device_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_adjacent_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_deferred_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_deferred_signed_zero": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_mask_only": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "native_csa2_indexer_roundtrip": {
+          "status": "Passed"
+        },
+        "csa2_indexer_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_mxm_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 512 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_timed_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_fused_radix_ties": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_fused_radix_singleton": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "moe_ffn_demo": {
+          "status": "Passed"
+        }
+      },
+      "results": {
+        "engram_hash_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_system_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_packed_system_test": {
+          "status": "Failed",
+          "diagnostic": "packed solve coefficients require FIFO transpose"
+        },
+        "runtime_common_barrier_test": {
+          "status": "Passed"
+        },
+        "weight_ddr_layout_test": {
+          "status": "Passed"
+        },
+        "binary_barrier_test": {
+          "status": "Passed"
+        },
+        "native_compute_image_test": {
+          "status": "Passed"
+        },
+        "sxm_macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_queue_link_test": {
+          "status": "Passed"
+        },
+        "schedule_trace_weight_page_test": {
+          "status": "Passed"
+        },
+        "model_session_executable_c2c_weight_test": {
+          "status": "Passed"
+        },
+        "runtime_page_ready_sync_test": {
+          "status": "Passed"
+        },
+        "qwen3_moe_router_test": {
+          "status": "Passed"
+        },
+        "mem_execution_trace_test": {
+          "status": "Passed"
+        },
+        "program_load_runtime_test": {
+          "status": "Passed"
+        },
+        "sxm_binary_roundtrip_test": {
+          "status": "Passed"
+        },
+        "vxm_sequential_binary_test": {
+          "status": "Passed"
+        },
+        "issue_inspector_test": {
+          "status": "Passed"
+        },
+        "icu_program_test": {
+          "status": "Passed"
+        },
+        "imem_capacity_test": {
+          "status": "Passed"
+        },
+        "model_package_roundtrip_test": {
+          "status": "Passed"
+        },
+        "kv_cache_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_embedding_test": {
+          "status": "Passed"
+        },
+        "host_lm_head_test": {
+          "status": "Passed"
+        },
+        "resident_weight_planner_test": {
+          "status": "Passed"
+        },
+        "c2c_weight_ping_pong_test": {
+          "status": "Passed"
+        },
+        "weight_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_weight_pages_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_io_test": {
+          "status": "Passed"
+        },
+        "model_session_dual_state_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_high_bandwidth_readback_test": {
+          "status": "Passed"
+        },
+        "model_session_host_override_test": {
+          "status": "Passed"
+        },
+        "partial_rope_bias_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_target_tail_test": {
+          "status": "Passed"
+        },
+        "dense_split_down_weight_page_test": {
+          "status": "Passed"
+        },
+        "qwen_weight_page_builder_test": {
+          "status": "Passed"
+        },
+        "fp32_quad_planar_binding_test": {
+          "status": "Passed"
+        },
+        "fp16_pair_planar_binding_test": {
+          "status": "Passed"
+        },
+        "planar_ddr_word_order": {
+          "status": "Passed"
+        },
+        "model_session_row_table_test": {
+          "status": "Passed"
+        },
+        "indexed_row_addresses_test": {
+          "status": "Passed"
+        },
+        "binary_queue_control_test": {
+          "status": "Passed"
+        },
+        "native_score_transpose_test": {
+          "status": "Passed"
+        },
+        "routing_runtime_test": {
+          "status": "Passed"
+        },
+        "csa2_top512_system_test": {
+          "status": "Passed"
+        },
+        "csa2_top512_test": {
+          "status": "Passed"
+        },
+        "csa2_vxm_top512_test": {
+          "status": "Failed",
+          "diagnostic": "broadcast score packing requires full-tile FIFO lowering"
+        },
+        "csa2_radix_select_compare": {
+          "status": "Passed"
+        },
+        "csa2_radix_select_histogram": {
+          "status": "Passed"
+        },
+        "csa2_radix_select_signed_zero": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_pack": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_compact_ties": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_device_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_adjacent_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_deferred_bucket": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_deferred_signed_zero": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "csa2_radix_select_mask_only": {
+          "status": "Failed",
+          "diagnostic": "packed SXM requires a FIFO transpose queue"
+        },
+        "native_csa2_indexer_roundtrip": {
+          "status": "Passed"
+        },
+        "csa2_indexer_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_mxm_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 512 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_timed_radix_test": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_fused_radix_ties": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "csa2_indexer_fused_radix_singleton": {
+          "status": "Failed",
+          "diagnostic": "verified 1024 device-produced scores\npacked SXM requires a FIFO transpose queue"
+        },
+        "moe_ffn_demo": {
+          "status": "Passed"
+        }
+      }
+    },
+    "max-fifo32-on": {
+      "original": {
+        "Passed": 31,
+        "Not Run": 3,
+        "Failed": 15,
+        "Timeout": 1
+      },
+      "gcc_retest": {
+        "Failed": 2
+      },
+      "supplemental": {
+        "longer_timeout": {
+          "model_session_c2c_io_test": {
+            "status": "Passed"
+          }
+        },
+        "extended_capture": {
+          "name": "mem_execution_trace_test",
+          "sha256": "1392026082852598598d27a373ab0670fb167343eff2cdebe21cab3552b080d3",
+          "stages": [
+            "rtall-baseline-max-fifo32-on",
+            "rtall-limbs2-max-fifo32-on",
+            "hotq",
+            "rtall-portwavephase-max-fifo32-on-all"
+          ]
+        }
+      },
+      "controls": {
+        "Passed": 33,
+        "Not Run": 1,
+        "Failed": 16
+      },
+      "candidate": {
+        "Passed": 34,
+        "Not Run": 1,
+        "Failed": 16
+      },
+      "added": [
+        "planar_ddr_word_order"
+      ],
+      "compared": 50,
+      "original_results": {
+        "engram_hash_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_test": {
+          "status": "Not Run"
+        },
+        "gdn_vector32_solve_system_test": {
+          "status": "Failed",
+          "diagnostic": "mirrored resident solve requires pairs of 32-value blocks"
+        },
+        "gdn_vector32_solve_packed_system_test": {
+          "status": "Failed",
+          "diagnostic": "mirrored resident solve requires pairs of 32-value blocks"
+        },
+        "runtime_common_barrier_test": {
+          "status": "Passed"
+        },
+        "weight_ddr_layout_test": {
+          "status": "Passed"
+        },
+        "binary_barrier_test": {
+          "status": "Passed"
+        },
+        "nvx2_overlap_test": {
+          "status": "Passed"
+        },
+        "native_compute_image_test": {
+          "status": "Passed"
+        },
+        "sxm_macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_queue_link_test": {
+          "status": "Passed"
+        },
+        "schedule_trace_weight_page_test": {
+          "status": "Passed"
+        },
+        "model_session_executable_c2c_weight_test": {
+          "status": "Failed",
+          "diagnostic": "model_session_executable_c2c_weight_test failed: C2C planner did not wait briefly for the faster wide stream set"
+        },
+        "runtime_page_ready_sync_test": {
+          "status": "Failed",
+          "diagnostic": "runtime_page_ready_sync_test failed: CModel global_cycle=2 logical_cycle=2 physical_cycle=2: paged weight does not fit the executable SRAM geometry"
+        },
+        "qwen3_moe_router_test": {
+          "status": "Passed"
+        },
+        "mem_execution_trace_test": {
+          "status": "Failed",
+          "diagnostic": "mem_execution_trace_test failed: traced MEM write did not commit the expected SRAM byte"
+        },
+        "program_load_runtime_test": {
+          "status": "Passed"
+        },
+        "sxm_binary_roundtrip_test": {
+          "status": "Passed"
+        },
+        "vxm_sequential_binary_test": {
+          "status": "Passed"
+        },
+        "issue_inspector_test": {
+          "status": "Passed"
+        },
+        "icu_program_test": {
+          "status": "Passed"
+        },
+        "imem_capacity_test": {
+          "status": "Passed"
+        },
+        "model_package_roundtrip_test": {
+          "status": "Failed",
+          "diagnostic": "model_package_roundtrip_test failed: FTLPU weight page has an invalid packed segment"
+        },
+        "kv_cache_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_embedding_test": {
+          "status": "Passed"
+        },
+        "host_lm_head_test": {
+          "status": "Passed"
+        },
+        "resident_weight_planner_test": {
+          "status": "Failed",
+          "diagnostic": "resident_weight_planner_test failed: MEM row address does not fit encoded instruction"
+        },
+        "c2c_weight_ping_pong_test": {
+          "status": "Passed"
+        },
+        "weight_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_weight_pages_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_io_test": {
+          "status": "Timeout"
+        },
+        "model_session_dual_state_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_high_bandwidth_readback_test": {
+          "status": "Passed"
+        },
+        "model_session_host_override_test": {
+          "status": "Failed",
+          "diagnostic": "model_session_host_override_test failed: failed to pack C2C input binding=0 role=activation base_row=64 rows=4: MXM distributed16 requires two slices per token lane"
+        },
+        "partial_rope_bias_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_test": {
+          "status": "Failed",
+          "diagnostic": "weight_page_builder_test failed: RoPE-table dimensions must be a multiple of MXM rows"
+        },
+        "weight_page_builder_target_tail_test": {
+          "status": "Passed"
+        },
+        "dense_split_down_weight_page_test": {
+          "status": "Failed",
+          "diagnostic": "weight_page_builder_test failed: packed weight address is outside the executable target: hemisphere=0 slice=44 row=15 column=0"
+        },
+        "qwen_weight_page_builder_test": {
+          "status": "Failed",
+          "diagnostic": "qwen_weight_page_builder_test failed: projection bias requires a physical-row-aligned vector"
+        },
+        "fp32_quad_planar_binding_test": {
+          "status": "Passed"
+        },
+        "fp16_pair_planar_binding_test": {
+          "status": "Passed"
+        },
+        "model_session_row_table_test": {
+          "status": "Failed",
+          "diagnostic": "BF16 table input shape/alignment mismatch"
+        },
+        "indexed_row_addresses_test": {
+          "status": "Passed"
+        },
+        "binary_queue_control_test": {
+          "status": "Passed"
+        },
+        "routing_runtime_test": {
+          "status": "Not Run"
+        },
+        "csa2_top512_system_test": {
+          "status": "Failed",
+          "diagnostic": "csa2_top512_test: VXM scoring packer requires the lpu32 tile geometry"
+        },
+        "csa2_top512_test": {
+          "status": "Failed",
+          "diagnostic": "csa2_top512_test: VXM scoring packer requires the lpu32 tile geometry"
+        },
+        "csa2_vxm_top512_test": {
+          "status": "Failed",
+          "diagnostic": "MEM slice is outside the configured hemisphere"
+        },
+        "moe_ffn_demo": {
+          "status": "Not Run"
+        }
+      },
+      "gcc_results": {
+        "routing_runtime_test": {
+          "status": "Failed",
+          "diagnostic": "routing Gather requires matching whole-vector 16-bit byte-planar views"
+        },
+        "moe_ffn_demo": {
+          "status": "Failed",
+          "diagnostic": "moe_ffn_demo: native MoE requires the LPU32 expert ports"
+        }
+      },
+      "results": {
+        "engram_hash_test": {
+          "status": "Passed"
+        },
+        "gdn_vector32_solve_test": {
+          "status": "Not Run"
+        },
+        "gdn_vector32_solve_system_test": {
+          "status": "Failed",
+          "diagnostic": "mirrored resident solve requires pairs of 32-value blocks"
+        },
+        "gdn_vector32_solve_packed_system_test": {
+          "status": "Failed",
+          "diagnostic": "mirrored resident solve requires pairs of 32-value blocks"
+        },
+        "runtime_common_barrier_test": {
+          "status": "Passed"
+        },
+        "weight_ddr_layout_test": {
+          "status": "Passed"
+        },
+        "binary_barrier_test": {
+          "status": "Passed"
+        },
+        "nvx2_overlap_test": {
+          "status": "Passed"
+        },
+        "native_compute_image_test": {
+          "status": "Passed"
+        },
+        "sxm_macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_bitstream_test": {
+          "status": "Passed"
+        },
+        "macro_queue_link_test": {
+          "status": "Passed"
+        },
+        "schedule_trace_weight_page_test": {
+          "status": "Passed"
+        },
+        "model_session_executable_c2c_weight_test": {
+          "status": "Failed",
+          "diagnostic": "model_session_executable_c2c_weight_test failed: C2C planner did not wait briefly for the faster wide stream set"
+        },
+        "runtime_page_ready_sync_test": {
+          "status": "Failed",
+          "diagnostic": "runtime_page_ready_sync_test failed: CModel global_cycle=2 logical_cycle=2 physical_cycle=2: paged weight does not fit the executable SRAM geometry"
+        },
+        "qwen3_moe_router_test": {
+          "status": "Passed"
+        },
+        "mem_execution_trace_test": {
+          "status": "Passed"
+        },
+        "program_load_runtime_test": {
+          "status": "Passed"
+        },
+        "sxm_binary_roundtrip_test": {
+          "status": "Passed"
+        },
+        "vxm_sequential_binary_test": {
+          "status": "Passed"
+        },
+        "issue_inspector_test": {
+          "status": "Passed"
+        },
+        "icu_program_test": {
+          "status": "Passed"
+        },
+        "imem_capacity_test": {
+          "status": "Passed"
+        },
+        "model_package_roundtrip_test": {
+          "status": "Failed",
+          "diagnostic": "model_package_roundtrip_test failed: FTLPU weight page has an invalid packed segment"
+        },
+        "kv_cache_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_embedding_test": {
+          "status": "Passed"
+        },
+        "host_lm_head_test": {
+          "status": "Passed"
+        },
+        "resident_weight_planner_test": {
+          "status": "Failed",
+          "diagnostic": "resident_weight_planner_test failed: MEM row address does not fit encoded instruction"
+        },
+        "c2c_weight_ping_pong_test": {
+          "status": "Passed"
+        },
+        "weight_page_planner_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_weight_pages_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_io_test": {
+          "status": "Passed"
+        },
+        "model_session_dual_state_test": {
+          "status": "Passed"
+        },
+        "model_session_c2c_high_bandwidth_readback_test": {
+          "status": "Passed"
+        },
+        "model_session_host_override_test": {
+          "status": "Failed",
+          "diagnostic": "model_session_host_override_test failed: failed to pack C2C input binding=0 role=activation base_row=64 rows=4: MXM distributed16 requires two slices per token lane"
+        },
+        "partial_rope_bias_test": {
+          "status": "Passed"
+        },
+        "weight_page_builder_test": {
+          "status": "Failed",
+          "diagnostic": "weight_page_builder_test failed: RoPE-table dimensions must be a multiple of MXM rows"
+        },
+        "weight_page_builder_target_tail_test": {
+          "status": "Passed"
+        },
+        "dense_split_down_weight_page_test": {
+          "status": "Failed",
+          "diagnostic": "weight_page_builder_test failed: packed weight address is outside the executable target: hemisphere=0 slice=44 row=15 column=0"
+        },
+        "qwen_weight_page_builder_test": {
+          "status": "Failed",
+          "diagnostic": "qwen_weight_page_builder_test failed: projection bias requires a physical-row-aligned vector"
+        },
+        "fp32_quad_planar_binding_test": {
+          "status": "Passed"
+        },
+        "fp16_pair_planar_binding_test": {
+          "status": "Passed"
+        },
+        "planar_ddr_word_order": {
+          "status": "Passed"
+        },
+        "model_session_row_table_test": {
+          "status": "Failed",
+          "diagnostic": "BF16 table input shape/alignment mismatch"
+        },
+        "indexed_row_addresses_test": {
+          "status": "Passed"
+        },
+        "binary_queue_control_test": {
+          "status": "Passed"
+        },
+        "routing_runtime_test": {
+          "status": "Failed",
+          "diagnostic": "routing Gather requires matching whole-vector 16-bit byte-planar views"
+        },
+        "csa2_top512_system_test": {
+          "status": "Failed",
+          "diagnostic": "csa2_top512_test: VXM scoring packer requires the lpu32 tile geometry"
+        },
+        "csa2_top512_test": {
+          "status": "Failed",
+          "diagnostic": "csa2_top512_test: VXM scoring packer requires the lpu32 tile geometry"
+        },
+        "csa2_vxm_top512_test": {
+          "status": "Failed",
+          "diagnostic": "MEM slice is outside the configured hemisphere"
+        },
+        "moe_ffn_demo": {
+          "status": "Failed",
+          "diagnostic": "moe_ffn_demo: native MoE requires the LPU32 expert ports"
+        }
+      }
+    }
+  }
+}
