@@ -296,7 +296,7 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   return true;
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,avx512dq")))
 inline void add_packet(const std::uint32_t* a,const std::uint32_t* b,std::uint32_t* out,
                        bool host_gradual = gradual_underflow()) {
   // The partial-adder uses IEEE RNE, gradual underflow and a canonical
@@ -310,8 +310,9 @@ inline void add_packet(const std::uint32_t* a,const std::uint32_t* b,std::uint32
   const auto s = _mm512_castps_si512(_mm512_add_round_ps(
       _mm512_castsi512_ps(x),_mm512_castsi512_ps(y),
       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-  const auto invalid = _mm512_cmpgt_epi32_mask(
-      _mm512_and_si512(s,_mm512_set1_epi32(0x7fffffff)),_mm512_set1_epi32(0x7f800000));
+  // DQ is part of the packet dispatch guard. Classify qNaN and sNaN
+  // without issuing a floating-point comparison on exceptional inputs.
+  const auto invalid = _mm512_fpclass_ps_mask(_mm512_castsi512_ps(s), 0x81);
   _mm512_storeu_si512(out,_mm512_mask_mov_epi32(s,invalid,_mm512_set1_epi32(qnan)));
 }
 #endif
