@@ -1133,11 +1133,13 @@ private:
             const auto& source_fabric = streams_[source_index];
             if (!source_fabric.has_live_port(transfer.source.column, transfer.source.direction))
                 continue;
-            auto destination = StreamOutputPort(
-                streams_[destination_index],
-                transfer.destination.column,
-                transfer.destination.direction,
-                transfer.name);
+            // The layout owns the stable diagnostic string for this whole
+            // edge. Stage through the fabric directly to avoid an owning
+            // port (and a name allocation) per active bridge per cycle.
+            auto& destination = streams_[destination_index];
+            const auto column = transfer.destination.column;
+            if (column >= destination.column_count())
+                throw std::out_of_range("stream output port column is outside fabric");
             // Keep tile/stream ordering for arbitration, diagnostics and
             // first-fault behaviour, independent of the order of SR writes.
             static_assert(hw::kStreamsPerDirection <= 64);
@@ -1184,11 +1186,14 @@ private:
                     // transport ingress. Preserve per-lane metadata on
                     // mixed, initialised and C2C-originating segments.
                     const auto* p = source_fabric.packed_view(transfer.source.column, tile, stream_id);
+                    const auto output_id = transfer.destination.direction == StreamDirection::East
+                        ? StreamId::East(stream) : StreamId::West(stream);
                     if (p && !p->transport && !p->last_all)
-                        destination.write_payload_segment(tile, stream, p->bytes, p->tag);
+                        destination.stage_payload_segment(column, tile, output_id, p->bytes,
+                            p->tag, transfer.name.c_str());
                     else
-                        destination.write_segment(tile, stream, source_fabric.segment_view(
-                            transfer.source.column, tile, stream_id));
+                        destination.stage_segment(column, tile, output_id, source_fabric.segment_view(
+                            transfer.source.column, tile, stream_id), transfer.name.c_str());
                     ++passive_bridge_transfer_counts_[source_index][stream];
                     last_passive_bridge_cycles_[source_index][stream] = cycle_ + 1;
                     if (sinks.system != nullptr) {

@@ -146,7 +146,9 @@ public:
       : c_(c), compute_(c.rows, Config::compute_hop), load_(c.rows, Config::compute_hop),
         parameter_(c.rows, Config::compute_hop), dequant_(c.rows, Config::compute_hop),
         backend_(c.columns, Config::result_hop), returns_(c),
-        remaining_(c.rows), load_word_(c.rows) {
+        remaining_(c.rows), load_word_(c.rows), compute_queue_(c.queue_depth),
+        load_queue_(c.queue_depth), parameter_queue_(c.queue_depth),
+        dequant_queue_(c.queue_depth), backend_queue_(c.queue_depth) {
     c_.validate();
 #ifdef FTLPU_X86_DOT
     if (c.terms == 16 && c.outputs == 16 && fp::narrow_available()) {
@@ -258,7 +260,7 @@ public:
   const Output &tick(const Input &in) {
     if (!in.run) {
       flush();
-      enqueue_all(in, out_.fault);
+      enqueue_all(in);
       readiness(out_, false);
       return out_;
     }
@@ -271,16 +273,16 @@ public:
     auto& next = out_;
     next.compute.resize(c_.rows);
     next.load.resize(c_.rows);
-    auto compute_pop = pop(compute_queue_, in.compute_launch, next.fault);
+    auto compute_pop = compute_queue_.pop(in.compute_launch, next.fault);
     const bool load_busy =
         load_.sample(0) ? (!load_.sample(0)->column && c_.columns * c_.outputs > 1)
                      : remaining_[0] > 1;
-    auto load_pop = pop(load_queue_, in.load_launch && !load_busy, next.fault);
+    auto load_pop = load_queue_.pop(in.load_launch && !load_busy, next.fault);
     if (in.load_launch && load_busy)
       next.fault = true;
-    auto parameter_pop = pop(parameter_queue_, in.parameter_launch, next.fault);
-    auto dequant_pop = pop(dequant_queue_, in.dequant_launch, next.fault);
-    auto backend_pop = pop(backend_queue_, in.backend_launch, next.fault);
+    auto parameter_pop = parameter_queue_.pop(in.parameter_launch, next.fault);
+    auto dequant_pop = dequant_queue_.pop(in.dequant_launch, next.fault);
+    auto backend_pop = backend_queue_.pop(in.backend_launch, next.fault);
     next.launched = {bool(compute_pop), bool(load_pop), bool(parameter_pop),
                      bool(dequant_pop), bool(backend_pop)};
     // Return links sample the previous top edge. The old return is already
@@ -371,7 +373,7 @@ public:
       next.parameter[r] = parameter_.sample(r);
       next.dequant[r] = dequant_.sample(r);
     }
-    enqueue_all(in, next.fault);
+    enqueue_all(in);
     readiness(next, true);
     quiet_ = empty_edge && !out_.fault;
     return out_;
@@ -400,25 +402,40 @@ private:
     ComputeInstruction command;
     std::uint16_t tag;
   };
-  template <class T>
-  std::optional<T> pop(std::deque<T> &q, bool launch, bool &fault) {
-    if (!launch)
-      return {};
-    if (q.empty()) {
-      fault = true;
-      return {};
+  // Each instruction port is a bounded FIFO. The read happens before the
+  // write, so a full queue can replace its oldest word on a launch edge.
+  // A non-reset flush preserves both counters and all resident words.
+  template<class T> class CommandQueue {
+    std::vector<T> storage_;
+    std::size_t first_ = 0, count_ = 0;
+
+  public:
+    explicit CommandQueue(std::size_t depth) : storage_(depth) {}
+    void clear() { first_ = count_ = 0; }
+    bool empty() const { return count_ == 0; }
+    bool ready() const { return count_ < storage_.size(); }
+
+    std::optional<T> pop(bool launch, bool &fault) {
+      if (!launch) return {};
+      if (empty()) {
+        fault = true;
+        return {};
+      }
+      const auto word = storage_[first_];
+      if (++first_ == storage_.size()) first_ = 0;
+      --count_;
+      return word;
     }
-    auto t = q.front();
-    q.pop_front();
-    return t;
-  }
-  template <class T>
-  void enqueue(std::deque<T> &q, const std::optional<T> &value, bool &fault) {
-    if (!value || q.size() >= c_.queue_depth)
-      return;
-    q.push_back(*value);
-  }
-  void enqueue_all(const Input &in, bool &fault) {
+
+    void enqueue(const std::optional<T>& word) {
+      if (!word || !ready()) return;
+      auto slot = first_ + count_;
+      if (slot >= storage_.size()) slot -= storage_.size();
+      storage_[slot] = *word;
+      ++count_;
+    }
+  };
+  void enqueue_all(const Input &in) {
     if (in.compute_enqueue)
       in.compute_enqueue->encode();
     if (in.load_enqueue)
@@ -429,18 +446,18 @@ private:
       in.dequant_enqueue->encode();
     if (in.backend_enqueue)
       in.backend_enqueue->encode(c_);
-    enqueue(compute_queue_, in.compute_enqueue, fault);
-    enqueue(load_queue_, in.load_enqueue, fault);
-    enqueue(parameter_queue_, in.parameter_enqueue, fault);
-    enqueue(dequant_queue_, in.dequant_enqueue, fault);
-    enqueue(backend_queue_, in.backend_enqueue, fault);
+    compute_queue_.enqueue(in.compute_enqueue);
+    load_queue_.enqueue(in.load_enqueue);
+    parameter_queue_.enqueue(in.parameter_enqueue);
+    dequant_queue_.enqueue(in.dequant_enqueue);
+    backend_queue_.enqueue(in.backend_enqueue);
   }
   void readiness(Output &o, bool run) const {
-    o.enqueue_ready = {compute_queue_.size() < c_.queue_depth,
-                       load_queue_.size() < c_.queue_depth,
-                       parameter_queue_.size() < c_.queue_depth,
-                       dequant_queue_.size() < c_.queue_depth,
-                       backend_queue_.size() < c_.queue_depth};
+    o.enqueue_ready = {compute_queue_.ready(),
+                       load_queue_.ready(),
+                       parameter_queue_.ready(),
+                       dequant_queue_.ready(),
+                       backend_queue_.ready()};
     const bool busy =
         load_.sample(0) ? (!load_.sample(0)->column && c_.columns * c_.outputs > 1)
                      : remaining_[0] > 1;
@@ -542,11 +559,11 @@ private:
   ResultReturn returns_;
   std::vector<std::size_t> remaining_;
   std::vector<LoadInstruction> load_word_;
-  std::deque<ComputeInstruction> compute_queue_;
-  std::deque<LoadInstruction> load_queue_;
-  std::deque<ParamLoadInstruction> parameter_queue_;
-  std::deque<DequantInstruction> dequant_queue_;
-  std::deque<BackendInstruction> backend_queue_;
+  CommandQueue<ComputeInstruction> compute_queue_;
+  CommandQueue<LoadInstruction> load_queue_;
+  CommandQueue<ParamLoadInstruction> parameter_queue_;
+  CommandQueue<DequantInstruction> dequant_queue_;
+  CommandQueue<BackendInstruction> backend_queue_;
   std::uint16_t tag_ = 0;
   bool quiet_ = false, external_accumulator_ = false;
   Output out_;

@@ -3199,7 +3199,10 @@ private:
     std::size_t repeat_2d_outer_{0};
     std::size_t repeat_2d_cooldown_{0};
     std::size_t notification_tokens_{0};
-    std::deque<TaggedNotification> synchronized_notifications_{};
+    // The live set is the small transport flight window. Retain capacity
+    // across empty windows and walk it contiguously when ageing tokens.
+    // There is no new limit and erase keeps arrival order for equal tags.
+    std::vector<TaggedNotification> synchronized_notifications_{};
     std::size_t fetch_pc_{0};
     std::size_t program_end_pc_{0};
     std::size_t fetched_count_{0};

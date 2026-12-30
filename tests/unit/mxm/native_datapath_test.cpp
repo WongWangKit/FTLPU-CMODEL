@@ -345,7 +345,46 @@ static void accumulation_bits() {
   }
 }
 
+static void command_fifo() {
+  for (unsigned depth : {1u, 3u, 8u}) {
+    Config cfg;
+    cfg.queue_depth = depth;
+    MxmCore core(cfg);
+    MxmCore::Input in;
+    in.run = false;
+    auto op = [](unsigned i) {
+      return ComputeInstruction{static_cast<std::uint8_t>(i % 64), bool(i % 3)};
+    };
+    for (unsigned i = 0; i < depth; ++i) {
+      in.compute_enqueue = op(i);
+      const auto& out = core.tick(in);
+      check(!out.fault && !out.launched[0] &&
+            out.enqueue_ready[0] == (i + 1 < depth), "queue fill");
+    }
+    // A full edge with no pop must not change any resident word.
+    in.compute_enqueue = op(55);
+    check(!core.tick(in).enqueue_ready[0], "queue backpressure");
+    in.run = true;
+    in.compute_launch = true;
+    for (unsigned i = 0; i < 257 + depth; ++i) {
+      if (i < 257) in.compute_enqueue = op(i + depth);
+      else in.compute_enqueue.reset();
+      const auto& out = core.tick(in);
+      check(!out.fault && out.launched[0] && out.compute.at(0) &&
+            out.compute[0]->encode() == op(i).encode() &&
+            out.enqueue_ready[0] == (i >= 257), "queue wrap or launch order");
+      core.flush(); // clear the data path before it samples an activation
+    }
+    in.compute_enqueue = op(8);
+    const auto& missing = core.tick(in);
+    check(missing.fault && !missing.launched[0], "empty launch bypass");
+    core.reset();
+    check(core.idle(), "reset kept an instruction");
+  }
+}
+
 int main() try {
+  command_fifo();
   ring_timing();
   accumulation_bits();
   accumulator_reuse();
