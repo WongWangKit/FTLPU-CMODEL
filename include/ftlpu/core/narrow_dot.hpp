@@ -18,6 +18,7 @@ struct NarrowOperand {
   std::int32_t pairs[8], upper[8];
   std::uint64_t magnitude_sum = 0;
   bool compact = false, split = false;
+  std::uint16_t extended_base = 0;
   int base = 0;
 };
 
@@ -52,6 +53,7 @@ inline std::int32_t pair16(int x, int y) {
   return std::bit_cast<std::int32_t>((std::uint32_t(x) & 65535u) | (std::uint32_t(y) << 16));
 }
 inline void prepare_operand(NarrowOperand& out, const std::uint16_t* data) {
+  out.extended_base = 0;
   out.base = narrow_base<16>(data);
   out.compact = out.split = false;
   if (!out.base) return;
@@ -113,6 +115,32 @@ inline __m512i integer_terms(__m512i raw, __m512i exp, int base) {
   return _mm512_mask_sub_epi32(mag,neg,_mm512_setzero_si512(),mag);
 }
 
+// An activation wider than the usual 21-bit spread can still be exact
+// against compact weights. Reuse the four blocks of eight 32-bit words
+// only when base == 0. Each word contains two balanced 13-bit digits.
+inline void prepare_extended(NarrowOperand& out, const std::uint16_t* data, int low) {
+  for (unsigned i=0; i<8; ++i) {
+    auto term = [low](std::uint16_t x) -> std::int64_t {
+      const auto exp = (x >> 7) & 255;
+      if (!exp) return 0;
+      auto v = std::int64_t(128 + (x&127)) << (exp-low);
+      return x & 0x8000 ? -v : v;
+    };
+    auto x = term(data[2*i]), y = term(data[2*i+1]);
+    auto next = [&]() {
+      auto hx = (x+4096)>>13, hy = (y+4096)>>13;
+      const auto v = pair16(int(x-hx*8192),int(y-hy*8192));
+      x = hx; y = hy;
+      return v;
+    };
+    out.pairs[i] = next();
+    out.upper[i] = next();
+    out.coeff[i] = next();
+    out.coeff[i+8] = pair16(int(x),int(y));
+  }
+  out.extended_base = std::uint16_t(low);
+}
+
 __attribute__((target("avx512f")))
 inline void prepare_packet_operand(NarrowOperand& out, const std::uint16_t* data) {
   const auto raw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data)));
@@ -123,7 +151,12 @@ inline void prepare_packet_operand(NarrowOperand& out, const std::uint16_t* data
   const int span = high-low;
   out.base = high == 255 || span > 21 ? 0 : low;
   out.compact = out.split = false;
-  if (!out.base) return;
+  out.extended_base = 0;
+  if (!out.base) {
+    if (high != 255 && span <= 36 && __builtin_cpu_supports("avx512vnni"))
+      prepare_extended(out,data,low);
+    return;
+  }
   const auto values = integer_terms(raw,exp,low);
   _mm512_storeu_si512(out.coeff,values);
   const auto mag = _mm512_abs_epi32(values);
@@ -242,6 +275,35 @@ inline __m512i dot_split(const NarrowOperand& a, const NarrowWeights& b) {
       _mm512_cvt_roundepi64_ps(y,rn),1));
 }
 
+// For 16 terms and weight spread <= 7, activation spread <= 36
+// gives a product exponent distance <= 36+7+1. Even a product with
+// leading bit 15 has all its low bits inside the RTL window at bit 58:
+// maximum - (ex + ey) <= 44. No alignment is lost. The full magnitude
+// is at most 16*255*255*2^43 < 2^63. Each balanced-limb accumulation
+// is bounded by 16*4096*32640 < 2^31, including all partial sums.
+__attribute__((target("avx512f,avx512dq,avx512vnni")))
+inline __m512i dot_extended(const NarrowOperand& a, const NarrowWeights& b) {
+  auto p0 = _mm512_setzero_si512(), p1 = p0, p2 = p0, p3 = p0;
+  for (unsigned i=0; i<8; ++i) {
+    const auto coeff = _mm512_loadu_si512(b.coeff[i]);
+    p0 = _mm512_dpwssd_epi32(p0,_mm512_set1_epi32(a.pairs[i]),coeff);
+    p1 = _mm512_dpwssd_epi32(p1,_mm512_set1_epi32(a.upper[i]),coeff);
+    p2 = _mm512_dpwssd_epi32(p2,_mm512_set1_epi32(a.coeff[i]),coeff);
+    p3 = _mm512_dpwssd_epi32(p3,_mm512_set1_epi32(a.coeff[i+8]),coeff);
+  }
+  auto x = _mm512_cvtepi32_epi64(_mm512_castsi512_si256(p0));
+  auto y = _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(p0,1));
+  for (unsigned i=1; i<4; ++i) {
+    const auto p = i==1 ? p1 : i==2 ? p2 : p3;
+    x = _mm512_add_epi64(x, _mm512_slli_epi64(_mm512_cvtepi32_epi64(_mm512_castsi512_si256(p)),13*i));
+    y = _mm512_add_epi64(y, _mm512_slli_epi64(_mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(p,1)),13*i));
+  }
+  constexpr int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  return _mm512_castps_si512(_mm512_insertf32x8(
+      _mm512_castps256_ps512(_mm512_cvt_roundepi64_ps(x,rn)),
+      _mm512_cvt_roundepi64_ps(y,rn),1));
+}
+
 template<bool Compact>
 __attribute__((target("avx512f,avx512dq")))
 inline __m512i dot_wide(const NarrowOperand& a, const NarrowWeights& b) {
@@ -288,7 +350,13 @@ inline bool narrow_dot(const NarrowOperand& a, const NarrowWeights& b, std::uint
   const int scale = a.base + b.base - 254 - 14;
   // In this interval all nonzero sums, even after complete cancellation
   // except for a single bit, round to normal finite binary32 values.
-  if (!a.base || !b.base || scale < -126 || scale > 65) return false;
+  if (!a.base) {
+    const int wider = a.extended_base + b.base - 254 - 14;
+    if (!a.extended_base || !b.compact || wider < -126 || wider > 64) return false;
+    store_normal_dot(dot_extended(a,b),wider,dst);
+    return true;
+  }
+  if (!b.base || scale < -126 || scale > 65) return false;
   // Same single RNE rounding as pack(). Apply the exact power of two
   // after rounding, preserving +0. SAE ignores the host rounding mode.
   if (b.compact) dot_compact(a,b,scale,dst);

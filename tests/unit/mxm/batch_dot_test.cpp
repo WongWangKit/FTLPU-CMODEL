@@ -187,6 +187,55 @@ static void check_packed_terms() {
               << " split=" << split << " re-expanded=" << expanded << '\n';
 }
 
+static void check_extended_terms() {
+    if (!narrow_available() || !__builtin_cpu_supports("avx512vnni")) return;
+    std::mt19937 rng(0x5c160);
+    std::uint16_t x[16], w[256];
+    std::uint32_t bits[16];
+    NarrowOperand a{};
+    NarrowWeights b{};
+    const auto saved = _mm_getcsr();
+    for (unsigned t=0; t<24000; ++t) {
+        const int span = 22 + int(t % 15);
+        const unsigned head = t % 16;
+        const int scale = (t/15)%4 == 0 ? -126 : (t/15)%4 == 1 ? 64 : int(rng()%191)-126;
+        const int low = (scale + 268) / 2, base = scale + 268 - low;
+        auto word = [&](int e) { return std::uint16_t((e<<7) | (rng()&0x807f)); };
+        for(auto& r : x) r = word(low+int(rng()%(span+1)));
+        for(auto& r : w) r = word(base+int(rng()%8));
+        x[0] = word(low);
+        x[15] = word(low+span);
+        w[0] = word(base);
+        w[255] = word(base+7);
+        if (t%7==0) {
+            x[1] = 0x807f; // DAZ
+            w[17] = 0;
+        } else if (t%7==1) {
+            for (int i=2;i<16;++i) x[i] = std::uint16_t(((low+span)<<7)|127);
+            for (int i=2;i<256;++i) w[i] = std::uint16_t(((base+7)<<7)|127);
+        } else if (t%7==2) {
+            x[14]=x[15];
+            for (unsigned i=1;i<16;i+=2) x[i]=x[i-1]^0x8000;
+            for (unsigned i=1;i<256;i+=2) w[i]=w[i-1];
+        }
+        _mm_setcsr((saved & ~0xe040u) | ((t&3)<<13) | ((t%13==0)?0x8040u:0));
+        prepare_packet_operand(a,x);
+        prepare_packet_weights(b,w,head);
+        if (a.extended_base!=low || !b.compact || !narrow_dot(a,b,bits))
+            throw std::logic_error("extended exponent pair not encoded");
+        for (unsigned j=0; j<16; ++j) {
+            auto ref = dot(x, {w+16*((j+head)&15),16});
+            if (ref.bits!=bits[j] || ref.alignment_lost)
+                throw std::logic_error("extended signed dot mismatch");
+        }
+        x[15]=word(t%2?low+37:255);
+        prepare_packet_operand(a,x);
+        if (a.extended_base || narrow_dot(a,b,bits))
+            throw std::logic_error("stale extended encoding");
+    }
+    _mm_setcsr(saved);
+}
+
 static void check_add_packet() {
     if (!narrow_available()) return;
     std::mt19937 rng(0x5861);
@@ -380,6 +429,7 @@ int main() {
     if (narrow_available()) check_aligned_finish();
     check_packet_encoding();
     check_packed_terms();
+    check_extended_terms();
     check_activation_line();
     check_cells();
     if (__builtin_cpu_supports("avx2")) {
