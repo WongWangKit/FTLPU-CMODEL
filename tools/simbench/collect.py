@@ -7,7 +7,7 @@ import re
 import struct
 import shlex
 from standalone import project
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 MXM = ["MXM." + name + ".Compute" for name in ("E0", "E1", "W0", "W1")]
@@ -152,6 +152,50 @@ def compare_edges(before, after):
                 index += len(x)//fmt.size
     return index
 
+def endpoint_coverage(path, edges, *, require_all=True):
+    """Read sidecar v2. Issue edges are physical, queue clocks can restart."""
+    fields = {'c2c_tx': 1, 'c2c_rx': 4, 'c2c_dma': 3, 'sxm_permute': 2, 'sxm_transpose': 2}
+    counts, switches = Counter(), Counter()
+    unknown_pc = (1 << 64) - 1
+    last = -1
+    busy = set()
+    with path.open('r', encoding='ascii') as file:
+        for i, row in enumerate(file, 1):
+            parts = row.rstrip('\n').split('\t')
+            key = f'{path}:{i}'
+            require(row.endswith('\n') and len(parts) >= 6, f'truncated issue at {key}')
+            edge, kind, side, clock, pc, *attrs = parts
+            require(kind in fields and len(attrs) == fields[kind], f'bad endpoint at {key}')
+            edge, side, clock, pc = (int(x) for x in (edge, side, clock, pc))
+            require(last <= edge < edges and 0 <= edge and side in (0, 1),
+                    f'bad edge or side at {key}')
+            require(0 <= pc < unknown_pc and 0 <= clock and all(int(a) >= 0 for a in attrs),
+                    f'bad payload or missing PC at {key}')
+            if edge != last:
+                last = edge
+                busy.clear()
+            require((side, kind) not in busy, f'duplicate issue at {key}')
+            busy.add((side, kind))
+            counts[kind] += 1
+            switches[f'{kind}.{side}'] += 1
+    if require_all:
+        require(counts['c2c_dma'] and counts['c2c_rx'] and counts['c2c_tx']
+                and (counts['sxm_permute'] or counts['sxm_transpose']), 'missing SXM or C2C coverage')
+    return dict(path=str(path), sha256=file_hash(path), bytes=path.stat().st_size,
+                counts=dict(counts), by_port=dict(switches), total=sum(counts.values()))
+
+
+def compare_endpoints(a, b):
+    with a.open('rb') as left, b.open('rb') as right:
+        line = 0
+        while True:
+            x, y = left.readline(), right.readline()
+            line += 1
+            require(x == y, f'endpoint issue differs at {line} in {b}: {x[:100]} vs {y[:100]}')
+            if not x:
+                return line - 1
+
+
 def verify_fixture(root):
     image = root/"fixtures/image"
     chain = json.loads((image/"chain.json").read_bytes())
@@ -279,6 +323,11 @@ def read_run(root, run, chain, old):
     if (run/"edge.bin").exists():
         require((run/"edge.bin").stat().st_size==128*edge,"audit incomplete")
         info["edges"]=file_hash(run/"edge.bin")
+        sidecar = run/"edge.bin.issues.tsv"
+        if stage.startswith('auditio-'):
+            require(sidecar.is_file(), f"missing issue record in {run}")
+        if sidecar.is_file():
+            info['endpoints'] = endpoint_coverage(sidecar, edge, require_all=test == "block2")
     return info
 
 
@@ -298,9 +347,11 @@ def collect(root, path, tags, verify_sources=False, repeat_controls=()):
         records.append(read_run(root,run,chain,old))
     require(set(repeat_controls) <= set(tags), "unknown repeat control tag")
     for r in records:
+        reference = ("auditio-base" if r["stage"].startswith("auditio-") else
+                     "auditbase" if "edges" in r else "base")
         controls=[q for q in records if q["case"]==r["case"] and q["mode"]==r["mode"]
                   and q["name"] not in repeat_controls
-                  and q["stage"]==("auditbase" if "edges" in r else "base") and q["host"]==r["host"]]
+                  and q["stage"]==reference and q["host"]==r["host"]]
         require(len(controls)<=1, "duplicate controls")
         if r["name"] in repeat_controls:
             require(len(controls) == 1 and r["stage"] == "base" and
@@ -316,6 +367,12 @@ def collect(root, path, tags, verify_sources=False, repeat_controls=()):
             require({k:v for k,v in p.items() if k!="wall_ns"}==
                     {k:v for k,v in q.items() if k!="wall_ns"},f"Divergent package: {p['key']}")
         if "edges" in r:
+            if 'endpoints' in r:
+                require('endpoints' in before, 'missing endpoint reference')
+                a, b = before['endpoints'], r['endpoints']
+                n = compare_endpoints(root/a['path'], root/b['path'])
+                require(n == a['total'] == b['total'] and a['sha256'] == b['sha256'],
+                        f"endpoint issue mismatch in {r['name']}")
             if r["edges"] != before["edges"]:
                 compare_edges(root/"runs"/before["name"]/"edge.bin",root/"runs"/r["name"]/"edge.bin")
                 raise ValueError("different digests")
@@ -325,8 +382,16 @@ def collect(root, path, tags, verify_sources=False, repeat_controls=()):
     # Disabling diagnostics may only affect host work and exported files.
     # Keep independent timing denominators while cross-checking the run itself.
     by_work = {}
+    observed_edges, observed_issues = {}, {}
     for r in records:
         key = (r['case'], r['cfg'])
+        if 'edges' in r:
+            require(observed_edges.setdefault(key, r['edges']) == r['edges'],
+                    f"physical trace changed in {r['name']}")
+        if 'endpoints' in r:
+            value = r['endpoints']['sha256']
+            require(observed_issues.setdefault(key, value) == value,
+                    f"endpoint trace changed in {r['name']}")
         signature = (r['cycles'], r['page_log'],
                      [(p['key'],p['begin'],p['end'],p['output']) for p in r['packages']])
         require(by_work.setdefault(key, signature) == signature,

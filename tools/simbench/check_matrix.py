@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import re
 
-from collect import compare_edges, file_hash, require
+from collect import compare_edges, compare_endpoints, endpoint_coverage, file_hash, require
 
 
 def ctest(path):
@@ -53,20 +53,44 @@ def ddr(first, second):
                 **{k: counts[c] for c, k in labels.items()})
 
 
-def audit(stage):
-    source = Path("runs/auditbase-full/edge.bin")
+def audit(stage, endpoints=False):
+    prefix = "auditio-" if endpoints else "audit"
+    directory = Path("runs")
+    def pair(tag, mode):
+        path = directory / f'{prefix}{tag}-{mode}'
+        require((path/'exit').read_text().strip() == '0', f'{path} did not finish')
+        context = (path/'context.txt')
+        if context.is_file():
+            run = context.read_text().splitlines()
+            require(run[:2] == [prefix+tag, mode] and run[3:5] == [path.name, '12'],
+                    f'unmatched measurement case in {context}')
+        return path/'edge.bin'
+    source = pair("base", "full")
     answer = dict(baseline=str(source), sha256=file_hash(source), bytes=source.stat().st_size)
     require(answer["bytes"] > 0 and answer["bytes"] % 128 == 0, "partial audit")
     answer['cycles'] = answer["bytes"]//128
     variants = []
+    controls = []
     for mode in ("full", "off"):
-        folder = Path("runs") / ("audit"+stage+"-"+mode)
-        require((folder/'exit').read_text().strip() == "0", f"{mode} failed")
-        target = folder / 'edge.bin'
-        compare_edges(source, target)
+        reference = pair("base", mode)
+        require(file_hash(reference) == answer['sha256'], "full and off physical traces differ")
+        controls.append(str(reference))
+        target = pair(stage, mode)
+        compare_edges(reference, target)
         require(file_hash(target) == answer['sha256'], f"audit {mode} digest mismatch")
         variants.append(str(target))
+    answer["controls"] = controls
     answer["matched"] = variants
+    if endpoints:
+        primary = Path(controls[0]+'.issues.tsv')
+        details = endpoint_coverage(primary, answer['cycles'])
+        details['matched'] = []
+        for candidate in controls[1:] + variants:
+            path = Path(candidate+'.issues.tsv')
+            require(compare_endpoints(primary, path) == details['total'],
+                    f'issue count in {path}')
+            details['matched'].append(str(path))
+        answer['endpoints'] = details
     return answer
 
 
@@ -74,6 +98,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("stage")
     ap.add_argument("output", type=Path)
+    ap.add_argument("--endpoints", action="store_true",
+                    help="require auditio- runs with actual SXM and C2C issues on both sides")
     ap.add_argument("--baseline", type=Path, nargs=4, default=[
         Path("logs/test-ref32-32v1-ref.log"), Path("logs/test-ref32-32v2-ref.log"),
         Path("logs/test-oldfit-max-fifo32v1-original.log"), Path("logs/oldfitc.log")])
@@ -91,7 +117,7 @@ def main():
         prefix = f"logs/replay/{args.stage}-{label}-"
         memory[machine] = ddr(Path(prefix+'baseline.txt'), Path(prefix+args.stage+'.txt'))
         print(machine, memory[machine]['edges'], 'DDR edges')
-    result = dict(stage=args.stage, ctest=reports, ddr=memory, audit=audit(args.stage))
+    result = dict(stage=args.stage, ctest=reports, ddr=memory, audit=audit(args.stage, args.endpoints))
     print(result['audit']['cycles'], 'instrumented device cycles')
     args.output.write_text(json.dumps(result, indent=2)+'\n')
 

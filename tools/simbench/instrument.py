@@ -19,6 +19,25 @@ def instrument(root):
             text = text.replace(anchor, anchor + "\n" + code if after else code + "\n" + anchor)
         path.write_text('#include "ftlpu/simbench_log.hpp"\n' + text)
 
+    # A queue clock can pause or reset. Capture its PC and clock on the
+    # global physical edge, only after the actual issue succeeds.
+    endpoints = [
+        ("c2cs[hemisphere]->tx()", "c2c_tx", "c2c_tx", "stream_index"),
+        ("c2cs[hemisphere]->rx()", "c2c_rx", "c2c_rx",
+         "stream_index consumer.hemisphere consumer.mem_slice consumer.mem_bank"),
+        ("c2c_dmas[hemisphere]->", "c2c_dma", "c2c_dma", "direction ddr4_address vector_count"),
+        ("sxms[hemisphere]", "sxm_transpose", "transpose", "opcode shift_distance"),
+        ("sxms[hemisphere]", "sxm_permute", "permute", "opcode shift_distance"),
+    ]
+    def issue_rule(unit, kind, op, names):
+        action = unit if unit.endswith("->") else unit + "."
+        anchor = f"                {action}issue(*{op});"
+        args = ", ".join(f"{op}->{name}" for name in names.split())
+        hook = (f'                simbench::endpoint(hemisphere, "{kind}", '
+                f'{kind}_queues_[hemisphere], {args});')
+        return anchor, hook, True
+
+    change("system/icu", [issue_rule(*e) for e in endpoints])
     change("system/c2c_dma_system", [
         ("        ddr4_.tick();",
          "        simbench::edge(cycle_,chip_.compute_frozen(),chip_.icu().compute_enabled(),chip_.icu().common_barrier_holding(),ddr4_);", True),

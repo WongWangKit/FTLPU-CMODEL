@@ -3,6 +3,7 @@
 // participates. The profiled and timed binaries do not contain these hooks.
 #pragma once
 #include <array>
+#include <string>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,12 +39,37 @@ inline thread_local U side;
 inline std::vector<std::array<U,17>> west;
 struct Sink {
     std::FILE *out=nullptr;
-    Sink() {
+    explicit Sink(const char* suffix = "") {
         auto *name=std::getenv("SIMBENCH_EVENT_FILE");
-        if (!name || !(out=std::fopen(name,"wb"))) std::abort();
+        if (!name || !(out=std::fopen((std::string(name)+suffix).c_str(),"wb"))) std::abort();
     }
     ~Sink() { if (std::fclose(out)) std::abort(); }
 };
+// Log accepted endpoint commands, including those active during compute
+// freezes. The edge ordinal spans the entire session, independent of each
+// queue's local clock. This companion file leaves the v1 row ABI intact.
+inline U edge_number{};
+inline Sink& endpoint_log() {
+    static Sink sink(".issues.tsv");
+    return sink;
+}
+template<class Queue, class... Detail>
+inline void endpoint(U side_id, const char* kind, const Queue& q, Detail... fields) {
+    static Sink& sink = endpoint_log();
+    const auto& t = q.last_trace();
+    const auto emit = [&](U v) {
+        if (std::fprintf(sink.out, "\t%llu", static_cast<unsigned long long>(v)) < 0)
+            std::abort();
+    };
+    if (std::fprintf(sink.out, "%llu\t%s", static_cast<unsigned long long>(edge_number), kind) < 0)
+        std::abort();
+    emit(side_id);
+    emit(t.cycle);
+    emit(t.issue_pc.value_or(~std::size_t{}));
+    (emit(static_cast<U>(fields)), ...);
+    if (std::fputc('\n', sink.out) == EOF) std::abort();
+}
+
 template<class Mem>
 inline void issue(U s, U b, U t, const Mem& op) {
     if (side == 1) {
@@ -109,6 +135,7 @@ template<class Dram> inline void edge(U cycle,bool frozen,bool enabled,bool held
     const U row[] = {cycle,ddr.a,ddr.b,ddr.n,mem.a,mem.b,mem.n,
         mxm.a,mxm.b,mxm.n,vxm.a,vxm.b,vxm.n,system_edge.a,system_edge.b,system_edge.n};
     if (std::fwrite(row,sizeof(row),1,sink.out)!=1) std::abort();
+    ++edge_number;
     ddr={};mem={};mxm={};vxm={};system_edge={};
 }
 }
