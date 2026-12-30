@@ -154,6 +154,7 @@ public:
     if (c.terms == 16 && c.outputs == 16 && fp::narrow_available()) {
       packets_.resize(c.rows*c.columns);
       packet_weights_.resize(packets_.size());
+      packet_registers_.resize(PacketPipe::planes*packets_.size());
       activation_lines_.reserve(c.rows);
       for (std::size_t r=0; r<c.rows; ++r) activation_lines_.emplace_back(c.columns);
     } else
@@ -188,6 +189,7 @@ public:
     backend_.reset();
     returns_.reset();
 #ifdef FTLPU_X86_DOT
+    packet_phase_ = {};
     for (std::size_t i=0; i<packets_.size(); ++i)
       packets_[i].reset(packet_weights_[i]);
     for (auto& line : activation_lines_) line.reset();
@@ -347,6 +349,9 @@ public:
       else if (remaining_[r])
         --remaining_[r];
     }
+#ifdef FTLPU_X86_DOT
+    if (!packets_.empty()) packet_phase_.advance();
+#endif
     std::optional<TaggedCompute> tc;
     if (compute_pop)
       tc = TaggedCompute{*compute_pop, tag_++};
@@ -469,6 +474,8 @@ private:
   Config c_;
 #ifdef FTLPU_X86_DOT
   std::vector<PacketPipe> packets_;
+  PacketPipe::Phase packet_phase_;
+  std::vector<PacketPipe::Payload> packet_registers_;
   std::vector<PacketPipe::Banks> packet_weights_;
   std::vector<PacketPipe::ActivationLine> activation_lines_;
   // Packet storage exists only after narrow_available() checked both CPU
@@ -494,6 +501,16 @@ private:
     line.advance(a);
     load.assign(w);
     const bool gradual = fp::gradual_underflow();
+    const auto pitch = packets_.size();
+    // Derive the lines once per row. Reads of the old below port and
+    // writes for this row use the same plane, in reverse row order.
+    auto phase = packet_phase_;
+    auto next = phase;
+    next.advance();
+    auto* const payload = packet_registers_.data() + r*c_.columns;
+    auto* const products = payload + phase.dot * pitch;
+    auto* const sums = payload + phase.sum() * pitch;
+    const auto* const retiring = payload + next.sum() * pitch;
     auto* row = &packets_[r*c_.columns];
     auto* weights = &packet_weights_[r*c_.columns];
     for (std::size_t col = c_.columns; col--;) {
@@ -529,14 +546,15 @@ private:
         }
       }
       auto& cell = row[col];
-      cell.tick(weights[col], line.at(col),
+      cell.tick(phase, products[col], sums[col], weights[col], line.at(col),
                 col ? row[col-1].weight : load,
-                r ? (row-c_.columns)[col].partial() : PacketPipe::Register{},
+                r ? (row-c_.columns)[col].partial(phase, *(sums+col-c_.columns))
+                  : PacketPipe::Register{},
                 col == c_.columns-1, gradual);
       out_.fault |= cell.fault;
       if (r == c_.rows-1) {
         auto& top = out_.top[col];
-        const auto& reg = cell.partial();
+        const auto& reg = cell.partial(next, retiring[col]);
         if (reg.mask==0xffff) {
           if (!top) activate_batch(top);
           for (unsigned i=0;i<16;++i) (*top)[i] = Value{reg.bits[i],reg.tag,false};

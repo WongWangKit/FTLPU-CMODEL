@@ -119,12 +119,28 @@ public:
     }
   };
   using Banks = std::array<Bank,Config::weight_buffers>;
-  Register partial() const { return {adds_[add_], sums_[add_]}; }
-  Register dot() const { return {dots_[dot_], products_[dot_]}; }
+  // All cells clock on the same array edge. A skipped local update has
+  // no live dot or partial, so its invalid slots can rotate with the rest.
+  struct Phase {
+    unsigned dot{}, add{};
+    void advance() {
+      if (++dot == Config::dot_stages) dot = 0;
+      if (++add == Config::partial_add_stages) add = 0;
+    }
+    unsigned sum() const { return Config::dot_stages + add; }
+  };
+  struct alignas(64) Payload { std::uint32_t bits[16]{}; };
+  static constexpr auto planes = Config::dot_stages + Config::partial_add_stages;
+  Register partial(Phase phase, const Payload& slot) const {
+    return {adds_[phase.add], slot.bits};
+  }
+  Register dot(Phase phase, const Payload& slot) const {
+    return {dots_[phase.dot], slot.bits};
+  }
   bool idle() const { return !activation_valid && !weight.valid && !live_; }
   void reset(Banks& banks) {
     activation_valid = weight.valid = fault = false;
-    dot_ = add_ = live_ = 0;
+    live_ = 0;
     for (auto& w:banks) w.clear();
     for (auto& d:dots_) d.mask = 0;
     for (auto& p:adds_) p.mask = 0;
@@ -135,15 +151,16 @@ public:
   bool fault{};
 
   __attribute__((always_inline))
-  void tick(Banks& banks, const ActivationPort& a, const WeightPort& w,
+  void tick(Phase phase, Payload& product, Payload& sum, Banks& banks,
+            const ActivationPort& a, const WeightPort& w,
             Register below, bool last, bool host_gradual = fp::gradual_underflow()) {
     // The ring phase of an all-invalid pipeline is unobservable. Still
     // sample the vertical port, since an unmatched partial is a fault.
     if (!a.valid && !w.valid && idle() && !below.mask) return;
     // Read the old last stage before it becomes this cycle's insertion
     // slot. The next index is the post-edge output (also for depth one).
-    auto& d = dots_[dot_];
-    auto& p = adds_[add_];
+    auto& d = dots_[phase.dot];
+    auto& p = adds_[phase.add];
     p.tag = d.tag;
     p.mask = d.mask;
     if (below.bits) {
@@ -151,7 +168,7 @@ public:
       fault |= d.mask!=below.mask || wrong;
       p.mask = wrong ? 0 : std::uint16_t(d.mask & below.mask);
     }
-    if (p.mask) fp::add_packet(products_[dot_],below.bits,sums_[add_],host_gradual);
+    if (p.mask) fp::add_packet(product.bits,below.bits,sum.bits,host_gradual);
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
 
@@ -159,13 +176,11 @@ public:
     if (a.valid) {
       auto& bank = banks[a.buffer];
       fault |= bank.count!=16;
-      bank.compute(a,d,products_[dot_]);
+      bank.compute(a,d,product.bits);
       if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
     } else {
       d.mask = 0;
     }
-    if (++dot_==dots_.size()) dot_ = 0;
-    if (++add_==adds_.size()) add_ = 0;
 
     weight.valid = false;
     if (!w.valid) return;
@@ -190,22 +205,24 @@ public:
 private:
   std::array<Status,Config::dot_stages> dots_{};
   std::array<Status,Config::partial_add_stages> adds_{};
-  unsigned dot_{}, add_{}, live_{};
-  // A row of 16 FP32 bits fits one host cache line. Metadata stays hot
-  // while an idle cycle leaves the physically invalid payload untouched.
-  alignas(64) std::uint32_t products_[Config::dot_stages][16]{};
-  alignas(64) std::uint32_t sums_[Config::partial_add_stages][16]{};
+  unsigned live_{};
 };
 
 // A single-cell owner for differential testing. The core lays out vertical
 // pipes contiguously and stores both banks in a separate backing array.
 class PacketCell : public PacketPipe {
   Banks weights_{};
+  Payload storage_[planes];
+  Phase phase_;
 public:
-  void reset() { PacketPipe::reset(weights_); }
+  Register partial() const { return PacketPipe::partial(phase_,storage_[phase_.sum()]); }
+  Register dot() const { return PacketPipe::dot(phase_,storage_[phase_.dot]); }
+  void reset() { phase_ = {}; PacketPipe::reset(weights_); }
   void tick(const ActivationPort& a, const WeightPort& w,
             Register below, bool last) {
-    PacketPipe::tick(weights_, a, w, below, last);
+    PacketPipe::tick(phase_, storage_[phase_.dot], storage_[phase_.sum()],
+                     weights_, a, w, below, last);
+    phase_.advance();
   }
 };
 #endif
