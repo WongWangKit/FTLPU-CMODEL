@@ -25,6 +25,13 @@ for (const tab of Array.from(nodes.cases.items)) {
       for (const k of ['cards','measure','windows','packages','detail']) {
         assert(nodes[k].innerHTML && !/NaN|undefined|Infinity/.test(nodes[k].innerHTML),k);
       }
+      if (tab.textContent==='长序列 FFN') {
+        assert(data.cold);
+        assert(nodes.note.textContent.includes('耗时累加'));
+        assert(nodes.measure.innerHTML.includes('累计秒数'));
+        assert(nodes.subcase.textContent.includes('合成输入'));
+        assert(nodes.detail.innerHTML.includes(data.cold.runs[0].output));
+      }
       if (!nodes.consistency.hidden) {
         assert(nodes.stable.innerHTML.includes('中位加速'));
         assert(!/NaN|undefined|Infinity/.test(nodes.stable.innerHTML));
