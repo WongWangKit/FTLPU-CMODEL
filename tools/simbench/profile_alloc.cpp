@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <execinfo.h>
 
 namespace {
 struct Count {
@@ -18,6 +19,25 @@ constexpr std::size_t slots = 1u << 16;
 constinit Count counts[slots];
 constinit std::atomic<bool> overflow{false};
 
+// Optional diagnostic for sites inside generic allocators and string helpers.
+// Sampling avoids walking the stack for millions of identical allocations.
+// This never changes the exact per-PC counter above.
+constexpr std::size_t sample_limit = 1u << 16;
+struct Sample {
+    void* stack[12];
+    int depth;
+};
+constinit Sample samples[sample_limit];
+constinit std::atomic<std::size_t> sampled{};
+
+__attribute__((noinline)) void sample_callers()
+{
+    static thread_local std::size_t ticks;
+    if (++ticks % 1021 || !std::getenv("SIMBENCH_ALLOC_STACKS")) return;
+    auto i = sampled.fetch_add(1, std::memory_order_relaxed);
+    if (i < sample_limit) samples[i].depth = backtrace(samples[i].stack, 12);
+}
+
 void record(void* ip, std::size_t bytes) {
     const auto pc = reinterpret_cast<std::uintptr_t>(ip);
     auto h = (pc * UINT64_C(11400714819323198485)) >> 48;
@@ -27,6 +47,7 @@ void record(void* ip, std::size_t bytes) {
         if (!key && c.key.compare_exchange_strong(key, pc, std::memory_order_relaxed))
             key = pc;
         if (key == pc) {
+            sample_callers();
             c.calls.fetch_add(1, std::memory_order_relaxed);
             c.bytes.fetch_add(bytes, std::memory_order_relaxed);
             return;
@@ -49,6 +70,18 @@ __attribute__((destructor)) void write_histogram() {
                          static_cast<unsigned long long>(c.bytes.load()));
     }
     if (std::fclose(out)) std::abort();
+    if (const char* path = std::getenv("SIMBENCH_ALLOC_STACKS")) {
+        out = std::fopen(path, "wx");
+        if (!out) std::abort();
+        auto n = sampled.load();
+        if (n > sample_limit) n = sample_limit;
+        for (std::size_t i = 0; i < n; ++i) {
+            for (int j = 0; j < samples[i].depth; ++j)
+                std::fprintf(out, "%p ", samples[i].stack[j]);
+            std::fputc('\n', out);
+        }
+        if (std::fclose(out)) std::abort();
+    }
 }
 }
 
