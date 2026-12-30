@@ -5,6 +5,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 using namespace ftlpu::rtl::fp;
 
