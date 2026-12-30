@@ -340,5 +340,42 @@ int main()
                     == 0x5a);
     }
 
+    // A run of consecutive reads must reach every tile once, even when
+    // SRAM is idle but the final registered response is still pending.
+    for (bool registered : {false, true}) {
+        using Array = ftlpu::MemArrayModel;
+        auto batch = std::make_unique<Array>(ftlpu::MemStreamPortMap::BetweenBoundaries(),
+            Array::MissingStreamPolicy::Error,
+            registered ? Array::ReadTiming::RegisteredR1 : Array::ReadTiming::Main);
+        batch->enable_bank_events();
+        ftlpu::StreamRegisterFabric fabric(ftlpu::hw::kMemBoundaryStreamRegisterColumns, true);
+        const auto column = batch->ports().output_column(kMemSlice, stream.direction());
+        constexpr auto tiles = ftlpu::hw::kTileRows;
+        constexpr auto count = 2 * tiles + 5;
+        for (std::size_t t = 0; t < count + tiles + 1; ++t) {
+            if (t < count) {
+                for (std::size_t tile = 0; tile < tiles; ++tile)
+                    batch->set_sram_lane_byte(kMemSlice, 0, tile, t, 0,
+                        static_cast<std::uint8_t>(t + tile * 11));
+                batch->enqueue_instruction(kMemSlice, 0, ftlpu::MemInstruction::Read(t, stream));
+            }
+            fabric.begin_cycle();
+            batch->evaluate(fabric, false);
+            fabric.commit_cycle();
+            std::size_t segments = 0;
+            for (std::size_t tile = 0; tile < tiles; ++tile) {
+                const auto issue = t - tile - registered;
+                assert(fabric.segment_valid(column, tile, stream) == (issue < count));
+                if (issue >= count) continue;
+                ++segments;
+                const auto& cell = fabric.cell(column, tile, 0, stream);
+                assert(cell.data == static_cast<std::uint8_t>(issue + tile * 11));
+                assert(cell.vector_tag == (t - registered) * tiles + tile);
+            }
+            assert(fabric.last_cycle_activity().east_staged_writes == segments * ftlpu::hw::kLanesPerTile);
+        }
+        assert(batch->idle() && fabric.empty());
+    }
+
     return 0;
 }

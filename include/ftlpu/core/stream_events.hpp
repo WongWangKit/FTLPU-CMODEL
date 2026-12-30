@@ -17,8 +17,25 @@ class StreamEvents {
     // can forward its slot (including to several destinations) without
     // copying all lane records at every hop. Partial merges own fresh slots.
     struct Payload {
-        StreamTileSegment cells{};
+        StreamPayloadTileSegment bytes{};
+        std::uint64_t tag{};
         unsigned references{};
+        bool packed{}, transport{};
+        mutable bool expanded{};
+        mutable StreamTileSegment cells{};
+
+        // A MEM/C2C vector segment is one event. Expand only for a consumer
+        // which actually needs the per-lane representation.
+        const StreamTileSegment& view() const {
+            if (packed && !expanded) {
+                for (std::size_t i = 0; i < bytes.size(); ++i) {
+                    cells[i] = StreamCell::Valid(bytes[i], i + 1 == bytes.size(), tag);
+                    cells[i].transport = transport;
+                }
+                expanded = true;
+            }
+            return cells;
+        }
     };
     std::deque<Payload> payloads_{1}; // slot zero is the all-invalid sentinel
     std::vector<unsigned> free_;
@@ -60,7 +77,7 @@ class StreamEvents {
         }
     };
     Frame current_, next_;
-    StreamTileSegment& allocate(Segment& s, bool complete) {
+    Payload& allocate(Segment& s, bool complete) {
         if (!s.slot) {
             if (free_.empty()) {
                 s.slot = static_cast<unsigned>(payloads_.size());
@@ -70,9 +87,11 @@ class StreamEvents {
                 free_.pop_back();
                 if (!complete) payloads_[s.slot].cells = {};
             }
-            payloads_[s.slot].references = 1;
+            auto& p = payloads_[s.slot];
+            p.references = 1;
+            p.packed = p.expanded = false;
         }
-        return payloads_[s.slot].cells;
+        return payloads_[s.slot];
     }
     void release(Frame& frame) {
         for (const auto& s : frame.live)
@@ -94,8 +113,8 @@ class StreamEvents {
         if (d.valid & mask) throw std::logic_error("Fast SR forwarding collision");
         d.valid |= mask;
         d.transport |= mask & s.transport;
-        auto& dst = allocate(d, mask == all);
-        const auto& src = payloads_[s.slot].cells;
+        auto& dst = allocate(d, mask == all).cells;
+        const auto& src = payloads_[s.slot].view();
         for (; mask; mask &= mask-1) {
             const auto lane = std::countr_zero(mask);
             dst[lane] = src[lane];
@@ -147,7 +166,10 @@ public:
         return segment(col,tile,stream)[lane];
     }
     const StreamTileSegment& segment(std::size_t col, std::size_t tile, StreamId stream) const {
-        return payloads_[current_.lookup(key(col,tile,stream)).slot].cells;
+        return payloads_[current_.lookup(key(col,tile,stream)).slot].view();
+    }
+    Mask valid_lanes(std::size_t col, std::size_t tile, StreamId stream) const {
+        return current_.lookup(key(col, tile, stream)).valid;
     }
     bool valid(std::size_t col, std::size_t tile, StreamId stream, bool unconsumed, bool staged=false) const {
         const auto& s = (staged ? next_ : current_).lookup(key(col,tile,stream));
@@ -159,7 +181,7 @@ public:
         if (s.valid & bit) throw std::logic_error("Fast SR overlapping lane writes");
         s.valid |= bit;
         if (value.transport) s.transport |= bit;
-        allocate(s, false)[lane] = value;
+        allocate(s, false).cells[lane] = value;
     }
     void write_payload(std::size_t col, std::size_t tile, StreamId stream,
                        const StreamPayloadTileSegment& values, std::uint64_t tag, bool transport) {
@@ -167,11 +189,40 @@ public:
         if (s.valid) throw std::logic_error("Fast SR overlapping segment write");
         s.valid = all;
         s.transport = transport ? all : 0;
-        auto& cells = allocate(s, true);
-        for (std::size_t l = 0; l < hw::kLanesPerTile; ++l) {
-            cells[l] = StreamCell::Valid(values[l], l + 1 == hw::kLanesPerTile, tag);
-            cells[l].transport = transport;
+        auto& p = allocate(s, true);
+        p.packed = true;
+        p.bytes = values;
+        p.tag = tag;
+        p.transport = transport;
+    }
+    bool read_payload(std::size_t col, std::size_t tile, StreamId stream, bool consume,
+                      StreamPayloadTileSegment& bytes, std::uint64_t& tag, bool& transport) {
+        const auto id = current_.index[key(col, tile, stream)];
+        if (!id) return false;
+        auto& s = current_.live[id - 1];
+        if (s.valid != all) return false;
+        if (consume) s.consumed = all;
+        const auto& p = payloads_[s.slot];
+        transport = s.transport == all;
+        if (p.packed) {
+            bytes = p.bytes;
+            tag = p.tag;
+        } else {
+            tag = p.cells.front().vector_tag;
+            for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = p.cells[i].data;
         }
+        return true;
+    }
+    // Read the current frame only. A consumer may broadcast the same segment
+    // more than once. A partial segment is neither consumed nor returned.
+    const StreamTileSegment* read_complete(std::size_t col, std::size_t tile,
+                                           StreamId stream, bool consume) {
+        const auto id = current_.index[key(col, tile, stream)];
+        if (!id) return nullptr;
+        auto& s = current_.live[id - 1];
+        if (s.valid != all) return nullptr;
+        if (consume) s.consumed = all;
+        return &payloads_[s.slot].view();
     }
     void consume_all(std::size_t col, std::size_t tile, StreamId stream) {
         const auto i = current_.index[key(col, tile, stream)];

@@ -176,7 +176,13 @@ public:
     next.validate(); c_ = next;
   }
 
-  const Output &tick(const Input &in, const Streams &streams = {}, bool timing = false) {
+  const Output &tick(const Input &in, const Streams &streams = {}, bool timing = false,
+                     const Consume* valid_lanes = nullptr) {
+    if (valid_lanes && !timing) throw std::logic_error("MXM lane masks require timing mode");
+    const auto ready = [&](std::size_t s, std::size_t count) {
+      const auto mask = lane_mask(count);
+      return valid_lanes ? ((*valid_lanes)[s] & mask) == mask : available(streams[s], count);
+    };
     Output o;
     o.fault = out_.fault;
     const bool direct = in.dequant && in.dequant->format == WeightFormat::Bf16Direct;
@@ -194,12 +200,12 @@ public:
       const auto &lo = streams[Config::raw_weight_lo];
       const auto &hi = streams[Config::raw_weight_hi];
       o.accepted = !in.dequant->parameter_buffer && !collision &&
-                   available(lo, c_.terms) && available(hi, c_.terms);
+                   ready(Config::raw_weight_lo, c_.terms) && ready(Config::raw_weight_hi, c_.terms);
       if (o.accepted) {
         o.consume[Config::raw_weight_lo] = o.consume[Config::raw_weight_hi] = lane_mask(c_.terms);
         raw.emplace();
         raw->buffer = in.weight_buffer;
-        for (unsigned l = 0; l < c_.terms; ++l)
+        for (unsigned l = 0; !timing && l < c_.terms; ++l)
           raw->values.push_back(std::uint16_t((*hi[l] << 8) | *lo[l]));
       }
     } else if (in.dequant) {
@@ -209,11 +215,12 @@ public:
       const auto required = packed ? (c_.terms + 1) / 2 : c_.terms;
       const auto &q = streams[c_.weight_q_stream];
       o.accepted = !collision && p && format_matches(format, *p) &&
-                   available(q, required);
+                   ready(c_.weight_q_stream, required);
       if (o.accepted) {
         o.consume[c_.weight_q_stream] = lane_mask(required);
         Weight x;
         x.buffer = in.weight_buffer;
+        if (!timing && p->lanes.empty()) throw std::logic_error("MXM timing parameters have no values");
         if (!timing) x.values.reserve(c_.terms);
         for (std::size_t lane = 0; !timing && lane < c_.terms; ++lane) {
           const auto raw = packed ? (*q[lane / 2] >> ((lane % 2) * 4)) & 15
@@ -226,7 +233,7 @@ public:
       }
     }
     if (in.load && !collision)
-      o.parameter_accepted = load(*in.load, streams, o.consume);
+      o.parameter_accepted = load(*in.load, streams, o.consume, valid_lanes);
     o.fault |= (in.dequant && !o.accepted) || (in.load && !o.parameter_accepted);
     o.weight = pipe_.tick(std::move(w));
     if (const auto &direct_out = direct_pipe_.tick(std::move(raw))) {
@@ -278,7 +285,7 @@ private:
                     cmd.scale_mode == WeightScaleMode::NvFp4);
   }
   bool load(ParamLoadInstruction command, const Streams &streams,
-            Consume &consume) {
+            Consume &consume, const Consume* valid_lanes) {
     const bool explicit_zero = command.zero_mode == WeightZeroMode::Int8;
     const bool block = command.scale_mode == WeightScaleMode::NvFp4;
     if (command.zero_mode != WeightZeroMode::Implicit &&
@@ -295,11 +302,13 @@ private:
     const auto count = parameter_bytes(command);
     const auto &bindings = c_.weight_parameter_streams;
     for (unsigned byte = 0; byte < count; ++byte)
-      if (!available(streams[bindings[byte]], c_.terms))
+      if (valid_lanes ? (((*valid_lanes)[bindings[byte]] & lane_mask(c_.terms)) != lane_mask(c_.terms))
+                      : !available(streams[bindings[byte]], c_.terms))
         return false;
-    Parameters p{command.scale_mode, explicit_zero,
-                 std::vector<LaneParameters>(c_.terms)};
-    for (std::size_t lane = 0; lane < c_.terms; ++lane) {
+    // A timing-only MXM retains the scale format and buffer lifetime.
+    Parameters p{command.scale_mode, explicit_zero, {}};
+    if (!valid_lanes) p.lanes.resize(c_.terms);
+    for (std::size_t lane = 0; lane < p.lanes.size(); ++lane) {
       auto &entry = p.lanes[lane];
       for (unsigned byte = 0; byte < scale_bytes; ++byte)
         entry.scale |= std::uint32_t(*streams[bindings[byte]][lane]) << (8 * byte);

@@ -136,7 +136,53 @@ static void bank_conflict() {
   check(acc.memory(0) == ones && acc.memory(2) == ones, "conflicting write was committed");
 }
 
+static void timing_masks() {
+  Config cfg;
+  const auto all = static_cast<std::uint32_t>((std::uint64_t{1} << cfg.terms) - 1);
+  const auto packed = static_cast<std::uint32_t>((std::uint64_t{1} << ((cfg.terms + 1) / 2)) - 1);
+  WeightDequantizer dq(cfg);
+  WeightDequantizer::Consume valid{};
+  const auto &ids = cfg.weight_parameter_streams;
+  valid[ids[0]] = all;
+  valid[ids[1]] = all - 1;
+  check(dq.tick({ParamLoadInstruction{}}, {}, true, &valid).fault, "partial scale accepted");
+  dq.reset();
+  valid[ids[1]] = all;
+  check(dq.tick({ParamLoadInstruction{}}, {}, true, &valid).parameter_accepted, "masked scale");
+  valid[cfg.weight_q_stream] = packed;
+  const auto &o = dq.tick({{}, DequantInstruction{WeightFormat::Fp4E2M1, false}}, {}, true, &valid);
+  check(!o.fault && o.accepted && o.consume[cfg.weight_q_stream] == packed, "packed mask");
+  check(dq.tick({{}, DequantInstruction{}}, {}, true, &valid).fault, "partial INT8 accepted");
+  dq.reset();
+  valid[Config::raw_weight_lo] = valid[Config::raw_weight_hi] = all;
+  const DequantInstruction raw{WeightFormat::Bf16Direct, false};
+  check(dq.tick({{}, raw}, {}, true, &valid).accepted, "direct BF16 mask");
+  valid[Config::raw_weight_hi] &= ~1u;
+  check(dq.tick({{}, raw}, {}, true, &valid).fault, "partial high byte accepted");
+  bool rejected = false;
+  try { dq.tick({}, {}, false, &valid); } catch (const std::logic_error &) { rejected = true; }
+  check(rejected, "numeric mode accepted masks");
+}
+
+static void command_wave_wrap() {
+  CommandWave<unsigned> wave(3, 2);
+  for (unsigned t = 0; t < 30; ++t) {
+    wave.tick(t < 24 && t % 3 ? std::optional<unsigned>{t} : std::nullopt);
+    for (unsigned r = 0; r < 3; ++r) {
+      const unsigned source = t - 2 * r;
+      check(wave.row(r) == (source < 24 && source % 3 ?
+            std::optional<unsigned>{source} : std::nullopt), "command wave slip");
+    }
+    check(wave.idle() == (t == 0 || t >= 28), "command wave drain");
+  }
+  wave.tick(7);
+  wave.reset();
+  check(wave.idle() && !wave.row(0), "command wave reset");
+}
+
 int main() try {
+  command_wave_wrap();
+  timing_masks();
   ingress(WeightFormat::Int8, 1, 5);
   ingress(WeightFormat::Fp4E2M1, 0x22, 5);
   ingress(WeightFormat::Fp8E4M3Fn, 0x38, 5);

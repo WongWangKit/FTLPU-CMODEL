@@ -8,6 +8,11 @@ namespace ftlpu {
 // either travels through MEM under program control or through the SL FIFOs.
 // There is one local shift array per SL, including on FIFO targets.
 class SxmSlice {
+    std::size_t idle_edges_{};
+    void wake() {
+        local_.cycle_ += idle_edges_;
+        idle_edges_ = 0;
+    }
     SxmMemBuffered local_;
     std::unique_ptr<SxmFifoTranspose> fifo_;
 
@@ -25,13 +30,14 @@ public:
         return fifo_ ? SxmTransposeArchitecture::Fifo : SxmTransposeArchitecture::MemBuffered;
     }
     const SxmStreamPortMap& ports() const noexcept { return local_.ports(); }
-    std::size_t cycle() const noexcept { return local_.cycle(); }
-    bool idle() const noexcept { return local_.idle() && (!fifo_ || fifo_->idle()); }
+    std::size_t cycle() const noexcept { return local_.cycle() + idle_edges_; }
+    bool idle() const noexcept { return idle_edges_ || (local_.idle() && (!fifo_ || fifo_->idle())); }
     void advance_idle(std::size_t n) {
         if (!idle()) throw std::logic_error("cannot skip active SXM");
-        local_.cycle_ += n;
+        idle_edges_ += n;
     }
     void reset() {
+        idle_edges_ = 0;
         local_.reset();
         if (fifo_) fifo_ = std::make_unique<SxmFifoTranspose>();
     }
@@ -41,6 +47,7 @@ public:
         return (!fifo_ || fifo_->idle()) && local_.can_issue(op);
     }
     void issue(const SxmInstruction& op) {
+        wake();
         if (op.opcode == SxmOpcode::FifoTranspose) {
             if (!fifo_) throw std::invalid_argument("FifoTranspose requires sxm.transpose_architecture=fifo");
             if (!local_.idle()) throw std::logic_error("SXM local pipeline still active");
@@ -51,6 +58,7 @@ public:
         }
     }
     void evaluate(StreamRegisterFabric& fabric) {
+        wake();
         if (fifo_ && !fifo_->idle()) {
             ports().validate_for(fabric);
             if (!fabric.cycle_open()) throw std::logic_error("SXM requires an open SR cycle");

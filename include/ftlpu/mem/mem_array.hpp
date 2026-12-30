@@ -738,6 +738,14 @@ public:
         if (!fabric.cycle_open()) {
             throw std::logic_error("MemArrayModel::evaluate requires an open SR cycle");
         }
+        if (bank_events_ && !capture_trace && idle()) {
+            executed_mem_.clear();
+            executed_instructions_.clear();
+            last_control_trace_.reset();
+            capture_trace_ = false;
+            advance_empty(1);
+            return;
+        }
 
         executed_mem_.clear();
         executed_instructions_.clear();
@@ -747,11 +755,11 @@ public:
         read_responses_.clear();
         pending_compute_read_ = false;
         pending_transport_read_ = false;
-        for (const auto& response : staged_read_responses_) {
-            StreamOutputPort output(fabric, response.sr_column,
-                response.stream.direction(), "MEM Read");
-            output.write_payload_segment(response.tile, response.stream.index(),
-                response.bytes, response.vector_tag);
+        if (bank_events_ && fabric.segment_events_enabled() && !staged_read_responses_.empty())
+            fabric.stage_read_batch(staged_read_responses_);
+        else for (const auto& response : staged_read_responses_) {
+            fabric.stage_payload_segment(response.sr_column, response.tile, response.stream,
+                response.bytes, response.vector_tag, "MEM Read");
         }
         last_control_trace_.reset();
         capture_trace_ = capture_trace;
@@ -1007,8 +1015,7 @@ private:
             if (instruction.transport_generation) pending_transport_read_ = true;
             else pending_compute_read_ = true;
         } else {
-            StreamOutputPort output(fabric, sr_column, stream.direction(), "MEM Read");
-            output.write_payload_segment(tile, stream.index(), bytes, vector_tag);
+            fabric.stage_payload_segment(sr_column, tile, stream, bytes, vector_tag, "MEM Read");
         }
 
         // Keep execution trace at the SRAM sampling edge. The response and
@@ -1040,25 +1047,25 @@ private:
         const auto stream = instruction.stream_id();
         const auto sr_column = ports_.input_column(mem_slice, stream.direction());
         StreamPayloadTileSegment bytes{};
-        StreamInputPort input(
-            fabric,
-            sr_column,
-            stream.direction(),
-            "MEM Write");
         std::uint64_t vector_tag = 0;
-
-        if (input.segment_valid(tile, stream.index())) {
-            const auto segment = instruction.preserve_stream
-                ? input.peek_segment(tile, stream.index())
-                : input.consume_segment(tile, stream.index());
-            vector_tag = segment.front().vector_tag;
-            if (instruction.transport_generation
-                && !std::all_of(segment.begin(), segment.end(),
-                    [](const auto& cell) { return cell.transport; }))
-                throw std::logic_error("transport MEM write consumed computation SR data");
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                bytes[lane] = segment[lane].data;
+        const bool sparse = fabric.segment_events_enabled();
+        bool transport = false;
+        if (sparse ? fabric.read_event_payload(sr_column, tile, stream, !instruction.preserve_stream,
+                                               bytes, vector_tag, transport)
+                   : fabric.segment_valid(sr_column, tile, stream)) {
+            if (!sparse) {
+                const auto segment = fabric.segment(sr_column, tile, stream);
+                if (!instruction.preserve_stream)
+                    fabric.consume_segment(sr_column, tile, stream, "MEM Write");
+                vector_tag = segment.front().vector_tag;
+                if (instruction.transport_generation)
+                    transport = std::all_of(segment.begin(), segment.end(),
+                        [](const auto& cell) { return cell.transport; });
+                for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                    bytes[lane] = segment[lane].data;
             }
+            if (instruction.transport_generation && !transport)
+                throw std::logic_error("transport MEM write consumed computation SR data");
             if (!instruction.preserve_stream && (!bank_events_ || capture_trace_)) {
                 consumed_mem_.push_back(MemTransfer {
                     MemTransfer::Kind::StoreStreamToSram,
@@ -1074,6 +1081,7 @@ private:
             // selected stream may update SRAM.
             return;
         } else if (missing_stream_policy_ == MissingStreamPolicy::Error) {
+            StreamInputPort input(fabric, sr_column, stream.direction(), "MEM Write");
             std::string valid_streams;
             for (std::size_t candidate = 0;
                  candidate < hw::kStreamsPerDirection; ++candidate) {
@@ -1177,13 +1185,21 @@ private:
             else ++it->count;
         }
         if (instruction.transport_generation) {
-            auto found = std::find_if(transport_commits_.begin(), transport_commits_.end(),
-                [&](const auto& s) { return s.generation == instruction.transport_generation
-                    && s.launch == instruction.transport_launch
-                    && s.slice == mem_slice && s.bank == bank; });
-            if (found == transport_commits_.end() || found->committed >= found->expected)
+            // Adjacent tiles and successive vectors normally share a commit
+            // owner. Recheck the complete key even after a clear or reset.
+            const auto matches = [&](const auto& s) {
+                return s.generation == instruction.transport_generation &&
+                    s.launch == instruction.transport_launch && s.slice == mem_slice && s.bank == bank;
+            };
+            auto& index = commit_index_[mem_slice][bank];
+            if (index >= transport_commits_.size() || !matches(transport_commits_[index])) {
+                const auto found = std::find_if(transport_commits_.begin(), transport_commits_.end(), matches);
+                index = static_cast<std::size_t>(found - transport_commits_.begin());
+            }
+            if (index >= transport_commits_.size() ||
+                transport_commits_[index].committed >= transport_commits_[index].expected)
                 throw std::logic_error("unbound or duplicate transport SRAM commit");
-            ++found->committed;
+            ++transport_commits_[index].committed;
             ++last_transport_commit_segments_;
         }
         if (capture_trace_) {
@@ -1296,6 +1312,7 @@ private:
         std::uint64_t expected, committed;
     };
     std::vector<TransportCommitState> transport_commits_{};
+    std::array<std::array<std::size_t, hw::kMemBanksPerSlice>, hw::kMemSliceColumns> commit_index_{};
     std::size_t last_transport_commit_segments_{0};
     std::uint64_t expert_output_generation_{},expert_output_task_{},expert_output_segments_{};
     struct ControlPending {std::size_t slice,bank,tile,row,remaining;bool write;StreamPayloadTileSegment bytes;};

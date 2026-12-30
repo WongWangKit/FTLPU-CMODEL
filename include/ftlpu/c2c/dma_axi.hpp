@@ -66,6 +66,7 @@ public:
 
     void reset()
     {
+        dormant_ = false;
         quiet_cycles_ = 0;
         cycle_trace_.clear(); events_.clear();
         for (auto& queue : queues_) queue.clear();
@@ -110,6 +111,7 @@ public:
 
     bool idle() const noexcept
     {
+        if (dormant_) return true;
         if(!input_.empty()) return false;
         for (std::size_t stream = 0; stream < stream_count_; ++stream) {
             if (!queues_[stream].empty() || !ports_[stream].contexts.empty())
@@ -119,6 +121,7 @@ public:
     }
 
     bool drained() const noexcept {
+        if (dormant_) return true;
         if (!idle()) return false;
         for (std::size_t stream=0;stream<stream_count_;++stream)
             if (!inbound_[stream].empty() || !outbound_[stream].empty()) return false;
@@ -188,6 +191,7 @@ public:
         if (!can_send(stream)) {
             throw std::logic_error("C2C DMA TX FIFO is full");
         }
+        dormant_ = false;
         outbound_[stream].push_back(std::move(vector));
     }
 
@@ -230,6 +234,7 @@ public:
     bool awaiting_response() const {
         if (cycle_trace_enabled_ || !input_.empty() || ddr4_.response_pending() ||
             pending_completion_notifications_ || !pending_completion_sync_tags_.empty()) return false;
+        if (dormant_) return true;
         for (std::size_t s=0; s<stream_count_; ++s) {
             const auto& p = ports_[s];
             if (!queues_[s].empty() || p.ar || p.held_read || p.held_write ||
@@ -243,6 +248,9 @@ public:
         return true;
     }
     void advance_wait(std::size_t n) {
+        cycle_ += n;
+        quiet_cycles_ += n;
+        if (dormant_) return;
         cycle_trace_.clear(); events_.clear();
         last_beat_.reset();
         last_read_request_.reset();
@@ -253,16 +261,22 @@ public:
             p.rx_reserved = p.reads.size();
             p.ar_busy = p.rid;
         }
-        cycle_ += n;
-        quiet_cycles_ += n;
     }
     std::uint64_t quiet_cycles() const noexcept { return quiet_cycles_; }
     void tick_events() {
-        if (awaiting_response()) advance_wait(1);
-        else tick();
+        if (!awaiting_response()) return tick();
+        advance_wait(1);
+        // After an empty edge there is no port-local deadline. The next
+        // descriptor, TX vector, DDR response or trace request wakes us.
+        if (!dormant_) {
+            for (std::size_t s = 0; s < stream_count_; ++s)
+                if (!ports_[s].contexts.empty() || !ports_[s].reads.empty()) return;
+            dormant_ = true;
+        }
     }
     void tick()
     {
+        dormant_ = false;
         cycle_trace_.clear(); events_.clear();
         last_beat_.reset();
         last_read_request_.reset();
@@ -400,6 +414,7 @@ private:
     }
 
     void enqueue_validated(const C2cDmaInstruction& instruction) {
+        dormant_ = false;
         input_.push_back(instruction);
         ++stats_.offered;
     }
@@ -654,6 +669,7 @@ private:
     std::size_t pending_completion_notifications_{0};
     std::deque<std::uint32_t> pending_completion_sync_tags_{};
     std::size_t cycle_{0};
+    bool dormant_{};
     std::uint64_t quiet_cycles_{};
     std::optional<std::uint64_t> last_read_request_{};
     bool load_credit_wait_{false};

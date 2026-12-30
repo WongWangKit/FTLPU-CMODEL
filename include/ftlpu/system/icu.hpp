@@ -1746,8 +1746,9 @@ public:
                 native_mxm_configure_[mxm] = false;
             }
             if (!q.done()) {
-                if (event_dispatch_ && q.quiet_edges(1)) q.advance_quiet(1);
-                else { mxms[mxm].issue(q.tick()); any = true; }
+                if (event_dispatch_ && q.sleep_edge()) continue;
+                mxms[mxm].issue(q.tick());
+                any = true;
             }
         }
 
@@ -2102,10 +2103,8 @@ private:
     bool issue_vxm_queues(VxmSlice& vxm, std::ostream* os)
     {
         bool issued = false;
-        if (!native_vxm_queue_.done()) {
-            if (event_dispatch_ && native_vxm_queue_.quiet_edges(1))
-                native_vxm_queue_.advance_quiet(1);
-            else if (auto command = native_vxm_queue_.tick(vxm.command_ready())) {
+        if (!native_vxm_queue_.done() && !(event_dispatch_ && native_vxm_queue_.sleep_edge())) {
+            if (auto command = native_vxm_queue_.tick(vxm.command_ready())) {
                 vxm.issue_native(*command);
                 issued = true;
             }

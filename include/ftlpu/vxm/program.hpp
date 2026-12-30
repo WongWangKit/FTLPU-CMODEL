@@ -139,7 +139,7 @@ public:
       throw std::logic_error("native VXM program not prepared");
     prepared_ = false;
     active_ = true;
-    cycle_ = index_ = outer_ = 0;
+    cycle_ = wake_ = index_ = outer_ = 0;
   }
   std::size_t quiet_edges(std::size_t limit) const {
     if (!active_) return limit;
@@ -147,8 +147,20 @@ public:
         : dictionary_.calls[index_].start + std::uint64_t(outer_) * dictionary_.calls[index_].period;
     return due > cycle_ ? std::min<std::size_t>(limit, due - cycle_) : 0;
   }
+  // Cache the first non-quiet edge in this queue's enabled clock domain.
+  // A compute HOLD freezes this clock; an entire chip jump advances it.
+  bool sleep_edge() {
+    if (cycle_ >= wake_) {
+      const auto gap = quiet_edges(SIZE_MAX);
+      if (!gap) return false;
+      wake_ = cycle_ + gap;
+    }
+    ++cycle_;
+    return true;
+  }
   void advance_quiet(std::size_t n) { if (active_) cycle_ += n; }
   std::optional<VxmCommand> tick(bool ready) {
+    wake_ = 0;
     if (!active_)
       return {};
     std::optional<VxmCommand> command;
@@ -190,7 +202,7 @@ private:
   VxmDictionary dictionary_;
   std::uint32_t outer_{};
   VxmProgram program_;
-  std::uint64_t cycle_{};
+  std::uint64_t cycle_{}, wake_{};
   std::size_t index_{};
   std::uint32_t rows_{1};
   bool active_{}, prepared_{};

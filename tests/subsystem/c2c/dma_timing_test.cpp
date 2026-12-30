@@ -1,5 +1,6 @@
 #include "ftlpu/c2c/axi_profile.hpp"
 #include "ftlpu/c2c/dma.hpp"
+#include "ftlpu/c2c/slice.hpp"
 
 #include <array>
 #include <cstdint>
@@ -34,6 +35,69 @@ C2cVector pattern(std::size_t i)
     for (auto& tile : v.payload)
         for (auto& byte : tile) byte = static_cast<std::uint8_t>(++i);
     return v;
+}
+
+#if FTLPU_DETAILED_DMA
+void dormant_dma() {
+    Ddr4Model ddr(comparison_config());
+    C2cDmaEngine dma(ddr, 16, 1, 0);
+    for (unsigned i = 0; i < 100; ++i) {
+        dma.tick_events();
+        ddr.tick_events();
+        check(dma.drained() && dma.cycle() == i + 1, "dormant DMA clock");
+    }
+    check(dma.quiet_cycles() == 100, "dormant edge count");
+    dma.send(pattern(8));
+    check(!dma.drained() && !dma.awaiting_response(), "TX did not wake dormant DMA");
+    dma.reset();
+    dma.tick_events();
+    dma.issue(C2cDmaInstruction::Load(4096, 1));
+    check(!dma.idle() && !dma.awaiting_response(), "descriptor did not wake dormant DMA");
+    dma.reset();
+    dma.tick_events();
+    dma.enable_cycle_trace(true);
+    check(!dma.awaiting_response(), "trace request did not wake dormant DMA");
+}
+#endif
+
+void shared_replay() {
+    struct Source {
+        unsigned index{};
+        bool receive_ready(std::size_t) const { return index < 23; }
+        C2cVector pop_received(std::size_t) {
+            auto v = pattern(index);
+            v.vector_tag = ++index;
+            return v;
+        }
+    } source;
+    C2cRxSlice rx({0, StreamDirection::West}, "ring", true);
+    rx.issue(C2cInstruction::Receive(0, Hemisphere::East, 0, 0, false, 0, 23));
+    StreamRegisterFabric fabric(1, true);
+    const auto stream = StreamId::West(0);
+    std::vector<unsigned> accepted;
+    for (unsigned t = 0; t < 40 + hw::kTileRows; ++t) {
+        fabric.begin_cycle();
+        rx.evaluate_shared(fabric, source, 1, [t](const auto&) { return t % 5 != 2; },
+            [&](const auto& n) {
+                accepted.push_back(t);
+                check(n.vector_tag == accepted.size(), "RX tag order");
+            });
+        fabric.commit_cycle();
+        for (unsigned tile = 0; tile < hw::kTileRows; ++tile) {
+            unsigned tag = 0;
+            for (unsigned i = 0; i < accepted.size(); ++i)
+                if (t == accepted[i] + 1 + tile) tag = i + 1;
+            check(fabric.segment_valid(0, tile, stream) == bool(tag), "RX bubble or tile slip");
+            if (!tag) continue;
+            const auto expected = pattern(tag - 1);
+            for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+                const auto& cell = fabric.cell(0, tile, l, stream);
+                check(cell.transport && cell.vector_tag == tag && cell.data == expected.payload[tile][l],
+                      "RX tile payload or ownership");
+            }
+        }
+    }
+    check(rx.idle() && accepted.size() == 23 && rx.completed_instruction_count(0) == 1, "RX drain");
 }
 
 void contiguous_load(std::size_t count)
@@ -121,6 +185,10 @@ void seed_replay(bool write)
 } // namespace
 
 int main() try {
+#if FTLPU_DETAILED_DMA
+    dormant_dma();
+#endif
+    shared_replay();
     contiguous_load(1);
     contiguous_load(64);
     seed_replay(false);

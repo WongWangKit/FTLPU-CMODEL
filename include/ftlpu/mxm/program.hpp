@@ -268,7 +268,7 @@ public:
   void launch() {
     if (!ready_ || active_)
       throw std::logic_error("native MXM program is not prepared");
-    cycle_ = 0;
+    cycle_ = wake_ = 0;
     cursor_ = decoded_ = 0;
     active_ = true;
     ready_ = false;
@@ -284,10 +284,22 @@ public:
       for (const auto &ctx : slots) if (ctx.remaining) bound(ctx.next);
     return limit;
   }
+  // Cache the first non-quiet edge in this queue's enabled clock domain.
+  // A compute HOLD freezes this clock; an entire chip jump advances it.
+  bool sleep_edge() {
+    if (cycle_ >= wake_) {
+      const auto gap = quiet_edges(SIZE_MAX);
+      if (!gap) return false;
+      wake_ = cycle_ + gap;
+    }
+    ++cycle_;
+    return true;
+  }
   void advance_quiet(std::size_t n) { if (active_) cycle_ += n; }
   std::size_t decoded_macros() const noexcept { return decoded_; }
   const MxmProgram &program() const { return program_; }
   rtl::MxmCore::Input tick() {
+    wake_ = 0;
     rtl::MxmCore::Input in;
     if (!active_)
       return in;
@@ -362,7 +374,7 @@ private:
   std::size_t cursor_{}, decoded_{};
   MxmProgram program_;
   std::uint32_t rows_{1};
-  std::uint64_t cycle_{};
+  std::uint64_t cycle_{}, wake_{};
   bool buffer_{}, ready_{}, active_{};
 };
 // ProgramLoader payload, little-endian 32-bit words. These are scheduling

@@ -181,13 +181,14 @@ public:
   void reset() {
     std::fill(rows_.begin(), rows_.end(), Row{});
     std::fill(wave_.begin(), wave_.end(), Commands{});
-    cycle_ = 0;
+    idle_edges_ = cycle_ = 0;
   }
   void advance_idle(std::size_t n) {
     if (!idle()) throw std::logic_error("cannot skip active quantizer");
-    cycle_ += n;
+    idle_edges_ += n;
   }
   bool idle() const {
+    if (idle_edges_) return true;
     return std::none_of(wave_.begin() + 1, wave_.end(),
                         [](auto &q) { return q.load || q.execute; }) &&
            std::all_of(rows_.begin(), rows_.end(), [](auto &r) {
@@ -200,6 +201,10 @@ public:
   void tick(StreamRegisterFabric &fabric, std::size_t column,
             std::optional<QuantInstruction> issue = {},
             std::optional<QuantScaleLoadInstruction> load = {}, bool timing = false) {
+    // Only tick() can inject into the quantizer. No pending write can
+    // cross an idle span. Materialize the local clock at the next wake.
+    cycle_ += idle_edges_;
+    idle_edges_ = 0;
     if (issue || load) {
       if (rows_.size() > hw::kTileRows || lanes < 4 || lanes % 2)
         throw std::invalid_argument("unsupported quantization SR geometry");
@@ -383,6 +388,6 @@ private:
   }
   std::vector<Row> rows_;
   std::vector<Commands> wave_;
-  std::size_t cycle_ = 0;
+  std::size_t cycle_ = 0, idle_edges_ = 0;
 };
 } // namespace ftlpu::rtl

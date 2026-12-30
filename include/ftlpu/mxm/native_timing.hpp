@@ -11,11 +11,13 @@ namespace ftlpu::rtl {
 // partial sums or the down/left register chain.
 class MxmTiming {
   struct Return { std::uint64_t due; std::uint16_t tag; };
-  struct Wave { std::uint64_t due; std::size_t cell; bool buffer, weight; };
+  struct Wave { std::size_t cell; bool buffer, weight; };
   using Fill = std::array<std::size_t, Config::weight_buffers>;
   std::vector<Fill> fill_, last_read_;
   std::vector<std::deque<Return>> returns_;
-  std::deque<Wave> waves_;
+  // Only one hop per enabled edge. Compact survivors in stable order so
+  // returning waves stay ahead of next-edge ingress, including collisions.
+  std::vector<Wave> waves_;
   std::uint64_t now_{};
 public:
   explicit MxmTiming(const Config& c) : fill_(c.rows*c.columns), last_read_(fill_.size()), returns_(c.columns) {}
@@ -52,12 +54,11 @@ public:
   // Existing activations advance every column. Weights advance only
   // after the source buffer is full. Check reads before same-edge writes.
   void ingress(const Config& c, std::size_t row, bool buffer, bool weight) {
-    waves_.push_back({now_, row*c.columns, buffer, weight});
+    waves_.push_back({row*c.columns, buffer, weight});
   }
   void advance(const Config& c) {
-    while (!waves_.empty() && waves_.front().due == now_) {
-      auto e = waves_.front();
-      waves_.pop_front();
+    std::size_t next = 0;
+    for (auto e : waves_) {
       auto& count = fill_[e.cell][e.buffer];
       if (!e.weight && count != c.outputs)
         throw std::logic_error("Fast MXM activation before weight ready");
@@ -67,12 +68,11 @@ public:
         throw std::logic_error("Fast MXM same-buffer activation and load");
       if (e.weight && count < c.outputs) { ++count; continue; }
       if ((e.cell+1)%c.columns) {
-        // Advance after all same-edge inputs, including fresh row ingress.
         ++e.cell;
-        ++e.due;
-        waves_.push_back(e);
+        waves_[next++] = e;
       }
     }
+    waves_.resize(next);
     ++now_;
   }
 };

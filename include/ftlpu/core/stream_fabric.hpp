@@ -58,6 +58,7 @@ public:
         if (sparse) enable_segment_events();
     }
 
+    bool segment_events_enabled() const noexcept { return events_.enabled(); }
     void enable_segment_events() {
         if (!empty() || cycle_open_) throw std::logic_error("enable SR events before issue");
         events_.enable(column_count());
@@ -262,6 +263,30 @@ public:
         return true;
     }
 
+    std::uint64_t event_valid_lanes(std::size_t column, std::size_t tile, StreamId stream) const {
+        check_location(column, tile, 0, stream);
+        if (!events_.enabled()) throw std::logic_error("SR segment events not enabled");
+        return events_.valid_lanes(column, tile, stream);
+    }
+
+    bool read_event_payload(std::size_t column, std::size_t tile, StreamId stream, bool consume,
+                            StreamPayloadTileSegment& bytes, std::uint64_t& tag, bool& transport) {
+        require_open_cycle();
+        check_location(column, tile, 0, stream);
+        if (!events_.enabled()) throw std::logic_error("SR segment events not enabled");
+        return events_.read_payload(column, tile, stream, consume, bytes, tag, transport);
+    }
+
+    // A borrowed view is valid until fabric commit. Timing clients that
+    // only need validity, tags or payload bytes need not copy lane records.
+    const StreamTileSegment* read_event_segment(std::size_t column, std::size_t tile,
+                                                StreamId stream, bool consume) {
+        require_open_cycle();
+        check_location(column, tile, 0, stream);
+        if (!events_.enabled()) throw std::logic_error("SR segment events not enabled");
+        return events_.read_complete(column, tile, stream, consume);
+    }
+
     std::string last_segment_cycles(
         std::size_t column, std::size_t tile, StreamId stream) const
     {
@@ -270,8 +295,7 @@ public:
         std::string result;
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             if (!result.empty()) result += ",";
-            const auto value = last_staged_cycle_[
-                encode_cell(column, tile, lane, stream)];
+            const auto value = last_staged_cycle_[event_segment_base(column, tile, stream) + lane];
             result += value == std::numeric_limits<std::size_t>::max()
                 ? "none" : std::to_string(value);
         }
@@ -302,7 +326,7 @@ public:
             ++current_activity_.staged_writes;
             (stream.direction() == StreamDirection::East
                 ? current_activity_.east_staged_writes : current_activity_.west_staged_writes)++;
-            last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
+            last_staged_cycle_[event_segment_base(column, tile, stream) + lane] = cycle_ + 1;
             return;
         }
         auto& destination = select(next_[column].lanes[tile][lane], stream);
@@ -325,7 +349,7 @@ public:
         select(next_producers_[column].lanes[tile][lane], stream) =
             classify_producer(producer);
         next_cells_.push_back(encode_cell(column, tile, lane, stream));
-        last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
+        last_staged_cycle_[event_segment_base(column, tile, stream) + lane] = cycle_ + 1;
         ++current_activity_.staged_writes;
         if (stream.direction() == StreamDirection::East)
             ++current_activity_.east_staged_writes;
@@ -346,6 +370,25 @@ public:
         }
     }
 
+    // Group same-edge registered MEM returns. Never move a sample across
+    // a cycle boundary. Each tile still owns its own collision check and tag.
+    template<class Range>
+    void stage_read_batch(const Range& responses) {
+        require_open_cycle();
+        if (!events_.enabled()) throw std::logic_error("SR segment events not enabled");
+        std::size_t east = 0;
+        for (const auto& r : responses) {
+            check_location(r.sr_column, r.tile, 0, r.stream);
+            events_.write_payload(r.sr_column, r.tile, r.stream, r.bytes, r.vector_tag, false);
+            east += r.stream.direction() == StreamDirection::East;
+            std::fill_n(last_staged_cycle_.data() + event_segment_base(r.sr_column, r.tile, r.stream),
+                        hw::kLanesPerTile, cycle_ + 1);
+        }
+        current_activity_.staged_writes += responses.size() * hw::kLanesPerTile;
+        current_activity_.east_staged_writes += east * hw::kLanesPerTile;
+        current_activity_.west_staged_writes += (responses.size() - east) * hw::kLanesPerTile;
+    }
+
     void stage_payload_segment(
         std::size_t column,
         std::size_t tile,
@@ -363,8 +406,8 @@ public:
             if (transport_ingress) current_activity_.c2c_staged_writes += hw::kLanesPerTile;
             (stream.direction() == StreamDirection::East ? current_activity_.east_staged_writes
                 : current_activity_.west_staged_writes) += hw::kLanesPerTile;
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-                last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
+            std::fill_n(last_staged_cycle_.data() + event_segment_base(column, tile, stream),
+                        hw::kLanesPerTile, cycle_ + 1);
             return;
         }
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -669,6 +712,12 @@ private:
         case ProducerKind::Other: return "other functional producer";
         }
         return "unknown";
+    }
+
+    // Sparse events stage complete segments on the common path. Keep their
+    // diagnostic timestamps adjacent, independently of dense cell layout.
+    static std::size_t event_segment_base(std::size_t column, std::size_t tile, StreamId stream) {
+        return ((column * hw::kTileRows + tile) * hw::kStreams + stream.packed()) * hw::kLanesPerTile;
     }
 
     static std::size_t encode_cell(

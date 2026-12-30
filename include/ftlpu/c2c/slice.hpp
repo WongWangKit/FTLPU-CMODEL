@@ -384,6 +384,8 @@ public:
         for (auto& active : stream_active_) active.reset();
         for (auto& ingress : shared_ingress_) ingress.reset();
         for (auto& pipeline : shared_pipelines_) pipeline = {};
+        origins_ = {};
+        pending_ = {};
         completed_instructions_ = {};
     }
 
@@ -411,6 +413,7 @@ private:
             throw std::invalid_argument("C2C RX accepts only Receive instructions");
         }
         if (indexed_transport_) {
+            pending_.at(instruction.stream_index) = true;
             stream_queues_[instruction.stream_index].push_back(
                 std::move(instruction));
         } else {
@@ -421,6 +424,8 @@ private:
 public:
     bool idle() const noexcept
     {
+        if (indexed_transport_)
+            return std::none_of(pending_.begin(), pending_.end(), [](bool b) { return b; });
         const auto stream_queues_idle = std::all_of(
             stream_queues_.begin(), stream_queues_.end(),
             [](const auto& queue) { return queue.empty(); })
@@ -459,10 +464,22 @@ public:
         auto output = StreamOutputPort(
             fabric, endpoint_.column, endpoint_.direction, name_, true);
         for (std::size_t stream = 0; stream < stream_count; ++stream) {
+            if (!pending_[stream]) continue;
+            // One vector event supplies all successive SLs. Its slot lives
+            // through the final tile, independent of new DMA backpressure.
             auto& pipeline = shared_pipelines_[stream];
-            for (std::size_t tile = hw::kTileRows - 1; tile > 0; --tile)
-                pipeline[tile] = std::move(pipeline[tile - 1]);
-            pipeline[0] = std::move(shared_ingress_[stream]);
+            auto& origin = origins_[stream];
+            if (fabric.segment_events_enabled()) {
+                origin = origin ? origin - 1 : hw::kTileRows - 1;
+            } else {
+                if (origin) {
+                    std::rotate(pipeline.begin(), pipeline.begin() + origin, pipeline.end());
+                    origin = 0;
+                }
+                for (std::size_t tile = hw::kTileRows - 1; tile > 0; --tile)
+                    pipeline[tile] = std::move(pipeline[tile - 1]);
+            }
+            pipeline[origin] = std::move(shared_ingress_[stream]);
             shared_ingress_[stream].reset();
 
             auto& active = stream_active_[stream];
@@ -499,14 +516,18 @@ public:
                 }
             }
 
+            bool live = active || shared_ingress_[stream] || !stream_queues_[stream].empty();
             for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-                const auto& stage = pipeline[tile];
+                const auto slot = origin + tile;
+                const auto& stage = pipeline[slot < hw::kTileRows ? slot : slot - hw::kTileRows];
                 if (!stage.has_value()) continue;
+                live = true;
                 output.write_payload_segment(tile,
                     stage->instruction.fabric_stream_index,
                     stage->vector.payload[tile],
                     stage->vector.vector_tag);
             }
+            pending_[stream] = live;
         }
     }
 
@@ -597,6 +618,8 @@ private:
         shared_ingress_{};
     std::array<std::array<std::optional<ActiveReceive>, hw::kTileRows>,
         hw::kC2cStreamsPerDirection> shared_pipelines_{};
+    std::array<std::size_t, hw::kC2cStreamsPerDirection> origins_{};
+    std::array<bool, hw::kC2cStreamsPerDirection> pending_{};
     std::array<std::size_t, hw::kC2cStreamsPerDirection>
         completed_instructions_{};
 };

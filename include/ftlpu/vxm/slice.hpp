@@ -53,7 +53,7 @@ public:
     route_lanes_ = {};
     input_sources_.fill(Hemisphere::East);
     output_destinations_.fill(Hemisphere::East);
-    owner_ = cycle_ = command_cycle_ = 0;
+    idle_edges_ = owner_ = cycle_ = command_cycle_ = 0;
     active_ = false;
     topk_ = {};
     weights_ = {};
@@ -69,17 +69,20 @@ public:
   bool command_ready() const { return !owner_ && idle(); }
   void advance_idle(std::size_t n) {
     if (!command_ready()) throw std::logic_error("cannot skip active VXM");
-    for (auto &v : outputs_) v.clear();
-    required_ = {};
-    issued_stages_ = {};
-    arithmetic_stages_ = {};
-    topk_was_active_ = false;
-    cycle_ += n;
+    if (!idle_edges_) {
+      for (auto &v : outputs_) v.clear();
+      required_ = {};
+      issued_stages_ = {};
+      arithmetic_stages_ = {};
+      topk_was_active_ = false;
+    }
+    idle_edges_ += n;
   }
   void issue_native(const VxmCommand &c, std::uint64_t owner = 0) {
     if (owner_ != owner || !idle())
       throw std::logic_error("native VXM command port busy/owned");
     validate_vxm_command(c);
+    wake();
     command_ = c;
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
     if (c.columns)
@@ -176,7 +179,7 @@ public:
   const auto &required_streams_at(std::size_t t) const {
     return required_.at(t);
   }
-  std::size_t cycle() const { return cycle_; }
+  std::size_t cycle() const { return cycle_ + idle_edges_; }
   std::array<bool, 32> tile_required(std::size_t t) const {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
     if (command_.columns)
@@ -189,6 +192,7 @@ public:
     return std::ranges::any_of(r, [](bool b) { return b; });
   }
   void prepare_cycle(bool timing = false) {
+    wake();
     for (unsigned t = 0; t < kTileCount; ++t) {
       required_[t].reset();
       valid_[t] = 0;
@@ -271,6 +275,7 @@ public:
   std::uint16_t arithmetic_stages(std::size_t sl) const { return arithmetic_stages_.at(sl); }
   void tick(std::ostream *os = nullptr,
             std::optional<std::size_t> log_tile = {}, bool timing = false) {
+    wake();
     sampled_ = {};
     if (timing && (topk_.active() || !weights_.idle() || owner_))
       throw std::logic_error("Fast does not support dynamic VXM routing");
@@ -420,7 +425,11 @@ private:
   VxmRouteTopK topk_;
   VxmRouteWeightArithmetic weights_;
   VxmCommand command_;
-  std::uint64_t owner_{}, cycle_{}, command_cycle_{};
+  void wake() {
+    cycle_ += idle_edges_;
+    idle_edges_ = 0;
+  }
+  std::uint64_t owner_{}, cycle_{}, command_cycle_{}, idle_edges_{};
   bool active_{}, topk_was_active_{};
 };
 } // namespace ftlpu

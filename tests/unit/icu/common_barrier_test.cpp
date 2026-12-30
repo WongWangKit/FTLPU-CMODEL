@@ -140,6 +140,33 @@ void physical_response_and_context_hold()
     Queue raw;
     raw.load_raw_macro(IcuMacroQueueKind::Mem, make_read_image(true));
     while (!raw.raw_macro_ready()) raw.prefetch_raw_macro();
+    Queue sleeping, physical;
+    for (auto* q : {&sleeping, &physical}) {
+        q->push_nop(50);
+        q->push_instruction(MemInstruction::Read(23, 0));
+    }
+    std::size_t slept = 0;
+    for (unsigned logical = 0; logical < 51; ++logical) {
+        if (logical == 9) {
+            physical.hold_compute_cycle();
+            sleeping.hold_compute_cycle();
+        }
+        const auto expected = physical.tick();
+        if (sleeping.cycle() <= logical) {
+            const auto gap = sleeping.quiet_edges(logical < 9 ? 9 - logical : 100);
+            if (gap) {
+                sleeping.advance_quiet(gap);
+                slept += gap;
+            } else {
+                const auto actual = sleeping.tick();
+                require(bool(actual) == bool(expected) && (!actual || actual->address == expected->address),
+                        "NOP wake issued at a different edge");
+            }
+        } else require(!expected, "jumped over native issue");
+    }
+    require(slept && sleeping.cycle() == physical.cycle() && sleeping.done() && physical.done(),
+            "NOP sleep changed drain");
+
     Queue native;
     native.push_nop(50);
     std::vector<std::pair<std::size_t, std::size_t>> issued;

@@ -62,5 +62,51 @@ int main()
     }
     assert(collision);
 
+    ftlpu::StreamRegisterFabric sparse(2, true);
+    sparse.begin_cycle();
+    sparse.stage_payload_segment(0, 0, stream, {}, 456, "test");
+    sparse.stage_write(0, 1, 0, stream, ftlpu::StreamCell::Valid(7), "test");
+    sparse.commit_cycle();
+    sparse.begin_cycle();
+    assert(sparse.event_valid_lanes(0, 1, stream) == 1);
+    assert(!sparse.read_event_segment(0, 1, stream, true));
+    const auto* view = sparse.read_event_segment(0, 0, stream, false);
+    assert(view && view->front().vector_tag == 456);
+    assert(sparse.read_event_segment(0, 0, stream, true) == view);
+    assert(sparse.read_event_segment(0, 0, stream, true) == view);
+    sparse.stage_payload_segment(0, 0, stream, {}, 789, "test");
+    sparse.stage_linear_links();
+    assert(view->front().vector_tag == 456);
+    sparse.commit_cycle();
+    assert(sparse.event_valid_lanes(1, 0, stream) == 0);
+    assert(sparse.event_valid_lanes(1, 1, stream) == 1);
+    assert(sparse.cell(0, 0, 0, stream).vector_tag == 789);
+    sparse.begin_cycle();
+    ftlpu::StreamPayloadTileSegment payload{};
+    payload[0] = 93;
+    sparse.stage_payload_segment(0, 0, stream, payload, 42, "test", true);
+    sparse.commit_cycle();
+    sparse.begin_cycle();
+    ftlpu::StreamPayloadTileSegment bytes{};
+    std::uint64_t tag{};
+    bool transport{};
+    assert(sparse.read_event_payload(0, 0, stream, false, bytes, tag, transport));
+    assert(bytes == payload && tag == 42 && transport);
+    sparse.consume(0, 0, 0, stream, "partial");
+    sparse.stage_linear_links();
+    sparse.commit_cycle();
+    sparse.begin_cycle();
+    assert(!sparse.read_event_payload(1, 0, stream, true, bytes, tag, transport));
+    assert(!sparse.cell(1, 0, 0, stream).valid);
+    assert(sparse.cell(1, 0, 1, stream).transport);
+    assert(sparse.cell(1, 0, 1, stream).vector_tag == 42);
+    for (std::size_t l = 0; l < ftlpu::hw::kLanesPerTile; ++l)
+        sparse.stage_write(0, 0, l, stream, ftlpu::StreamCell::Valid(9, false, 7), "lanes");
+    sparse.commit_cycle();
+    sparse.begin_cycle();
+    assert(sparse.read_event_payload(0, 0, stream, true, bytes, tag, transport));
+    assert(bytes[0] == 9 && tag == 7 && !transport);
+    sparse.commit_cycle();
+
     return 0;
 }

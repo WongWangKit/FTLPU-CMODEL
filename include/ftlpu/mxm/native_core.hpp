@@ -52,24 +52,26 @@ public:
   CommandWave(std::size_t rows, std::size_t interval)
       : rows_(rows), interval_(interval), stages_(1 + (rows - 1) * interval) {}
   const std::optional<T> &row(std::size_t r) const {
-    return stages_.at(r * interval_);
+    if (r >= rows_) throw std::out_of_range("MXM command row");
+    auto index = origin_ + r * interval_;
+    if (index >= stages_.size()) index -= stages_.size();
+    return stages_[index];
   }
   void tick(std::optional<T> v = {}) {
-    for (std::size_t s = stages_.size() - 1; s; --s)
-      stages_[s] = std::move(stages_[s - 1]);
-    stages_[0] = std::move(v);
+    if (!live_ && !v) return;
+    origin_ = origin_ ? origin_ - 1 : stages_.size() - 1;
+    live_ -= stages_[origin_].has_value();
+    live_ += v.has_value();
+    stages_[origin_] = std::move(v);
   }
   void reset() {
-    for (auto &s : stages_)
-      s.reset();
+    origin_ = live_ = 0;
+    for (auto &s : stages_) s.reset();
   }
-  bool idle() const {
-    for (const auto &s : stages_) if (s) return false;
-    return true;
-  }
+  bool idle() const { return live_ == 0; }
 
 private:
-  std::size_t rows_, interval_;
+  std::size_t rows_, interval_, origin_{}, live_{};
   std::vector<std::optional<T>> stages_;
 };
 // Full native array -> downward/left return -> independent accumulator banks.
@@ -194,7 +196,9 @@ public:
     if (!idle()) throw std::logic_error("enable Fast before MXM issue");
     fast_ = true;
   }
-  const Output &tick(const Input &in) {
+  const Output &tick(const Input &in, const std::vector<WeightDequantizer::Consume>& valid_lanes = {}) {
+    if (!valid_lanes.empty() && (!fast_ || valid_lanes.size() != c_.rows))
+      throw std::logic_error("invalid Fast MXM lane-mask geometry");
     if (!in.run) {
       flush();
       enqueue_all(in, out_.fault);
@@ -234,7 +238,7 @@ public:
         capture_[col] = timing_.capture(col);
     }
     std::vector<Supercell::Output> before;
-    const Streams absent;
+    static const Streams absent{};
     if (!fast_) {
       before.reserve(cells_.size());
       for (const auto &cell : cells_) before.push_back(cell.output());
@@ -252,8 +256,14 @@ public:
       if (load_active)
         di.dequant = dq;
       di.weight_buffer = load_word_[r].weight_buffer;
-      const auto old_weight = dequantizers_[r].output().weight;
-      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent, fast_);
+      const auto& previous = dequantizers_[r].output().weight;
+      // Timing needs only the pre-edge buffer ID. Full still owns its
+      // weight payload until all cells have evaluated this edge.
+      const bool weight_arrived = previous.has_value();
+      const bool weight_buffer = weight_arrived && previous->buffer;
+      const auto old_weight = fast_ ? std::nullopt : previous;
+      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent,
+                                            fast_, valid_lanes.empty() ? nullptr : &valid_lanes[r]);
       next.weight_consume.push_back(d.consume);
       next.fault = next.fault || d.fault;
       if (fast_) {
@@ -261,7 +271,7 @@ public:
           if (r >= in.activation.size() || !in.activation[r]) next.fault = true;
           timing_.ingress(c_, r, cmd->command.weight_buffer, false);
         }
-        if (old_weight) timing_.ingress(c_, r, old_weight->buffer, true);
+        if (weight_arrived) timing_.ingress(c_, r, weight_buffer, true);
       } else for (std::size_t col = 0; col < c_.columns; ++col) {
         Supercell::Input ci;
         const auto p = r * c_.columns + col;

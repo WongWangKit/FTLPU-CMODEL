@@ -52,20 +52,30 @@ public:
     }
     auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
     pending_.reset();
-    if (timing_) in.weight.swap(weight_scratch_);
+    const bool sparse = timing_ && fabric.segment_events_enabled() && config_.terms == hw::kLanesPerTile;
+    if (sparse) {
+      valid_lanes_.resize(config_.rows);
+      in.activation.swap(activation_scratch_);
+      in.activation.clear();
+    } else {
+      valid_lanes_.clear();
+      in.weight.resize(config_.rows);
+    }
     in.activation.resize(config_.rows);
-    in.weight.resize(config_.rows);
     StreamInputPort weight(fabric, weight_column, weight_direction, timing_ ? "MXM weights" : "native MXM weights");
     const auto &before = core_.output();
     for (std::size_t r = 0; r < config_.rows; ++r) {
       if (r < before.compute.size() && before.compute[r]) {
         const auto stream = StreamId::from_packed(before.compute[r]->activation_stream);
         StreamInputPort activation(fabric, activation_column, stream.direction(), timing_ ? "MXM activation" : "native MXM activation");
-        if (timing_ && config_.terms == hw::kLanesPerTile) {
-          const auto lo = activation.consume_segment(r, stream.index());
-          const auto hi = activation.consume_segment(r, stream.index() + 1);
+        if (sparse) {
+          const auto next = stream.direction() == StreamDirection::East ?
+              StreamId::East(stream.index()+1) : StreamId::West(stream.index()+1);
+          const auto* lo = fabric.read_event_segment(activation_column, r, stream, true);
+          const auto* hi = fabric.read_event_segment(activation_column, r, next, true);
+          if (!lo || !hi) throw std::logic_error("native MXM activation missing at SL " + std::to_string(r));
           for (std::size_t lane = 0; lane < config_.terms; ++lane)
-            if (!lo[lane].valid || !hi[lane].valid || lo[lane].vector_tag != hi[lane].vector_tag)
+            if ((*lo)[lane].vector_tag != (*hi)[lane].vector_tag)
               throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
           in.activation[r].emplace();
         } else {
@@ -84,16 +94,13 @@ public:
       if ((r < before.parameter.size() && before.parameter[r]) ||
           (r < before.dequant.size() && before.dequant[r])) {
         auto sample = [&](std::size_t s) {
-          auto &bytes = in.weight[r][s];
-          bytes.resize(config_.terms);
-          if (timing_ && config_.terms == hw::kLanesPerTile) {
-            const auto data = weight.peek_segment(r, s);
-            for (std::size_t lane = 0; lane < config_.terms; ++lane) {
-              if (data[lane].valid) bytes[lane] = data[lane].data;
-              else bytes[lane].reset();
-            }
+          if (sparse) {
+            const auto id = weight_direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+            valid_lanes_[r][s] = static_cast<std::uint32_t>(fabric.event_valid_lanes(weight_column, r, id));
             return;
           }
+          auto &bytes = in.weight[r][s];
+          bytes.resize(config_.terms);
           for (std::size_t lane = 0; lane < config_.terms; ++lane) {
             const auto &cell = weight.cell(r, lane, s);
             if (cell.valid) bytes[lane] = cell.data;
@@ -115,14 +122,16 @@ public:
         }
       }
     }
-    const auto &out = core_.tick(in);
-    if (timing_) in.weight.swap(weight_scratch_);
+    const auto &out = core_.tick(in, valid_lanes_);
+    if (sparse) in.activation.swap(activation_scratch_);
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
       for (std::size_t s = 0; s < rtl::Config::streams; ++s) {
         auto mask = out.weight_consume[r][s];
         if (timing_ && mask == (std::uint64_t{1} << hw::kLanesPerTile) - 1)
-          weight.consume_segment(r, s);
+          fabric.consume_segment(weight_column, r,
+              weight_direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s),
+              "MXM weights");
         else for (; mask; mask &= mask - 1)
           weight.consume_cell(r, std::countr_zero(mask), s);
       }
@@ -139,7 +148,8 @@ public:
     }
   }
 private:
-  std::vector<rtl::MxmCore::Streams> weight_scratch_;
+  std::vector<rtl::WeightDequantizer::Consume> valid_lanes_;
+  std::vector<std::optional<std::vector<std::uint16_t>>> activation_scratch_;
   bool timing_{};
   rtl::Config config_;
   rtl::MxmCore core_;

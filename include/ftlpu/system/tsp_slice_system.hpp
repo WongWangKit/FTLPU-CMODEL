@@ -936,7 +936,7 @@ private:
                                 .push_back(link.destination_column);
                         cache.version = selection.version();
                     }
-                    fabric.stage_live_links(cache.destinations);
+                    if (!fabric.empty()) fabric.stage_live_links(cache.destinations);
                 } else {
                     stream_layout_.topology.stage_active_routes(fabric, selection);
                 }
@@ -1004,7 +1004,8 @@ private:
 
         if (c2c_dmas_[hemisphere] != nullptr &&
             (!fast_ || !endpoint->tx().idle() || !endpoint->rx().idle())) {
-            endpoint->tx().evaluate(fabric, *c2c_dmas_[hemisphere]);
+            if (!fast_ || !endpoint->tx().idle())
+                endpoint->tx().evaluate(fabric, *c2c_dmas_[hemisphere]);
             while (const auto request =
                        endpoint->tx().take_mem_read_request()) {
                 const auto& consumer = request->consumer;
@@ -1062,10 +1063,11 @@ private:
                 return true;
 #endif
             };
-            endpoint->rx().evaluate_shared(
-                fabric, *c2c_dmas_[hemisphere],
-                hardware_configuration_.c2c_streams_per_direction,
-                ready, notify);
+            if (!fast_ || !endpoint->rx().idle())
+                endpoint->rx().evaluate_shared(
+                    fabric, *c2c_dmas_[hemisphere],
+                    hardware_configuration_.c2c_streams_per_direction,
+                    ready, notify);
         }
         for(auto& port:peers_[hemisphere]) if(port.endpoint) {
             auto notification=port.endpoint->evaluate(fabric,*port.tx,*port.rx);

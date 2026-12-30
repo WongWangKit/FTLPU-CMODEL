@@ -1060,6 +1060,12 @@ public:
             !pending_mem_macros_.empty()) return 0;
         limit = queue_controls_.quiet_edges(cycle_, limit);
         if (!limit) return 0;
+        // A NOP run can sleep only when this many dispatches leave the
+        // fetch frontier unchanged. Notifications and control deadlines
+        // above still bound the run.
+        if (!raw_macro_mode_ && nop_remaining_ && configured_ && launched_ &&
+            pending_fetches_.empty() && (fetch_pc_ == program_end_pc_ || !free_iq_entries()))
+            return std::min(limit, nop_remaining_);
         if (!raw_macro_mode_) return done() && !nop_remaining_ && !repeat_remaining_ ? limit : 0;
         if (!configured_ || !macro_decoder_) return 0;
         limit = macro_decoder_->quiet_edges(cycle_, limit);
@@ -1073,6 +1079,12 @@ public:
         cycle_ += n;
         last_trace_.cycle = cycle_ - 1;
         last_trace_.action = raw_macro_mode_ ? IcuQueueAction::MacroWait : IcuQueueAction::Idle;
+        if (!raw_macro_mode_ && nop_remaining_) {
+            if (n > nop_remaining_) throw std::logic_error("ICU jump crosses NOP deadline");
+            nop_remaining_ -= n;
+            last_trace_.action = IcuQueueAction::NopWait;
+            last_trace_.iq_before = last_trace_.iq_after = iq_.size();
+        }
         if (raw_macro_mode_) {
             macro_decoder_->advance_quiet(n, active_macro_count_);
             queue_control_physical_cycles_ += n;
@@ -1086,6 +1098,10 @@ public:
         }
         if (batched && can_advance_empty()) {
             fast_empty_edge(true);
+            return std::nullopt;
+        }
+        if (batched && nop_remaining_ && quiet_edges(1)) {
+            advance_quiet(1);
             return std::nullopt;
         }
         auto result=tick(batched);
