@@ -474,6 +474,16 @@ private:
       // A replacement weight consumes the old row before depositing the
       // new one. Warm the host line for that port too, even when the other
       // buffer is computing. Observe only previous-edge valid ports.
+      // The rotated address depends on the write bank's head, which
+      // is a different host line from every payload. Fetch the header
+      // before the dependent prefetch. Observe only old left ports.
+      if (col >= 7) {
+        const auto& writing = row[col-7].weight;
+        if (writing.valid) {
+          const auto& target = weights[col-6][writing.buffer];
+          __builtin_prefetch(&target.head, 1, 3);
+        }
+      }
       if (col >= 4) {
         const auto& arriving = row[col-4].weight;
         if (arriving.valid) {
