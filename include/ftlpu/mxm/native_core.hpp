@@ -287,7 +287,7 @@ public:
     // in out_.returned, and will be consumed before we replace each row.
     returns_.exchange_top(out_.top);
     const Streams absent;
-    std::optional<Activation> ingress;
+    const std::optional<Activation> empty;
     // Both the left and below links must retain the pre-edge value. Visit
     // cells in reverse dependency order instead of cloning the entire array.
     for (std::size_t r = c_.rows; r--;) {
@@ -303,15 +303,16 @@ public:
       if (load_active)
         di.dequant = dq;
       di.weight_buffer = load_word_[r].weight_buffer;
-      if (compute_.sample(r) && r < in.activation.size() && in.activation[r]) {
-        if (!ingress) ingress.emplace();
-        ingress->values = *in.activation[r];
-        ingress->buffer = compute_.sample(r)->command.weight_buffer;
-        ingress->tag = compute_.sample(r)->tag;
-      } else {
-        if (compute_.sample(r)) next.fault = true;
-        ingress.reset();
+      const auto& command = compute_.sample(r);
+      const bool present = command && r < in.activation.size() && in.activation[r];
+      if (present) {
+        sampled_->values = *in.activation[r];
+        sampled_->buffer = command->command.weight_buffer;
+        sampled_->tag = command->tag;
+      } else if (command) {
+        next.fault = true;
       }
+      const auto& ingress = present ? sampled_ : empty;
 #ifdef FTLPU_X86_DOT
       if (!packets_.empty()) {
         const auto& w = dequantizers_[r].output().weight;
@@ -358,7 +359,7 @@ public:
       std::optional<Accumulator::Request> request;
       if (backend_.sample(col))
         request = Accumulator::Request{*backend_.sample(col), {}};
-      next.result[col] = accumulators_[col].tick(request, next.returned[col]);
+      accumulators_[col].tick_into(next.result[col], request, next.returned[col]);
       next.returned[col] = returns_.arrival(col);
       next.fault = next.fault || next.result[col].fault;
     }
@@ -497,6 +498,9 @@ private:
     }
   }
 #endif
+  // Both array implementations latch a copy on entry to the row.
+  // No cell observes this scratch port on a bubble or after flush.
+  std::optional<Activation> sampled_{std::in_place};
   std::vector<Supercell> cells_;
   std::vector<WeightDequantizer> dequantizers_;
   std::vector<Accumulator> accumulators_;

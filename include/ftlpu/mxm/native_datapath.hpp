@@ -428,6 +428,20 @@ public:
   Output tick(std::optional<Request> launch = {},
               const std::optional<std::vector<Value>>& partial = {}) {
     Output o;
+    tick_into(o, launch, partial);
+    return o;
+  }
+
+private:
+  friend class MxmCore;
+  // The core samples the previous result before this call. Reuse its
+  // vector only as storage; all visible metadata belongs to this edge.
+  void tick_into(Output& o, const std::optional<Request>& launch,
+                 const std::optional<std::vector<Value>>& partial) {
+    bool emitted = false;
+    o.bank = {};
+    o.bf16 = false;
+    o.address = o.tag = 0;
     o.fault = fault_;
     // One request per edge, with fixed retirement latency. A bubble never
     // changes the age of another request. Preserve each slot's batch storage.
@@ -519,9 +533,11 @@ public:
             initialized_[cmd.address] = true;
           }
         } else {
-          if (o.values)
-            o.fault = true;
-          o.values = p.result;
+          if (emitted) o.fault = true;
+          emitted = true;
+          if (!o.values) o.values.emplace();
+          // Every lane of this slot is rewritten at its next capture.
+          o.values->swap(p.result);
           o.bf16 = cmd.bf16;
           o.address = cmd.address;
           o.tag = p.request.tag.value_or(0);
@@ -541,11 +557,10 @@ public:
       --used_;
     }
     if (++cursor_ == pending_.size()) cursor_ = 0;
+    if (!emitted) o.values.reset();
     fault_ = o.fault;
-    return o;
   }
 
-private:
   struct Pending {
     bool active = false;
     Request request{};
