@@ -18,7 +18,8 @@ static void drive_scalar(StreamRegisterFabric &fabric, std::size_t row,
                            StreamCell::Valid(std::uint8_t(raw >> (8 * lane))));
 }
 
-static void run(QuantMode mode, bool wide, Hemisphere side) {
+static void run(QuantMode mode, bool wide, Hemisphere side, bool timing) {
+  ActivationQuantizer fast;
   auto model = std::make_unique<CModel>();
   StreamRegisterFabric fabric(1);
   const bool nv = mode == QuantMode::NvFp4Block16;
@@ -30,7 +31,7 @@ static void run(QuantMode mode, bool wide, Hemisphere side) {
   QuantScaleLoadInstruction load{q.scale_format(), 14, false};
   check(QuantScaleLoadInstruction::decode(load.encode()) == load,
         "scale load codec");
-  model->quant_scale_iq(side).enqueue(load.encode());
+  if (!timing) model->quant_scale_iq(side).enqueue(load.encode());
   constexpr float fp4_values[]{0, -0.f, .25f, .75f, 1.25f, 2.5f, -3.5f, 6};
   constexpr unsigned fp4_codes[]{0, 8, 0, 2, 2, 4, 14, 7};
   constexpr float fp8_values[]{0, -0.f, 1.0625f, 1.1875f, -1.0625f, 2, 4, 448};
@@ -38,7 +39,7 @@ static void run(QuantMode mode, bool wide, Hemisphere side) {
   const auto start = 1u;
   for (std::size_t t = 0;
        t < start + beats * 2 + rows + ActivationQuantizer::latency + 2; ++t) {
-    if (t >= start && t < start + 2 * beats)
+    if (!timing && t >= start && t < start + 2 * beats)
       model->quantize_iq(side).enqueue(q.encode());
     for (std::size_t r = 0; r < rows; ++r) {
       const auto exponent = unsigned(r % 3);
@@ -69,7 +70,11 @@ static void run(QuantMode mode, bool wide, Hemisphere side) {
       }
     }
     fabric.begin_cycle();
-    model->tick_quantizer(side, fabric, 0);
+    if (timing)
+      fast.tick(fabric, 0, t >= start && t < start + 2 * beats ? std::optional(q) : std::nullopt,
+                t == 0 ? std::optional(load) : std::nullopt, true);
+    else
+      model->tick_quantizer(side, fabric, 0);
     fabric.commit_cycle();
     for (std::size_t r = 0; r < rows; ++r) {
       int pos = int(t) - int(start + r + ActivationQuantizer::latency);
@@ -83,6 +88,7 @@ static void run(QuantMode mode, bool wide, Hemisphere side) {
       for (std::size_t l = 0; l < n; ++l) {
         check(data[l].valid == present, "data cycle");
         check(scale[l].valid == meta, "scale cycle");
+        if (timing) continue;
         if (present) {
           unsigned expected;
           if (!q.fp4())
@@ -304,7 +310,7 @@ int main() try {
          {QuantMode::Fp8Block32, QuantMode::Fp4Block32, QuantMode::Fp4Block16,
           QuantMode::NvFp4Block16, QuantMode::Fp8Block128})
       for (bool wide : {false, true})
-        run(mode, wide, side);
+        for (bool timing : {false, true}) run(mode, wide, side, timing);
   test_switch();
   test_slot_lifetime();
   test_invalid_and_reset();

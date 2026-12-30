@@ -407,7 +407,20 @@ int main() {
   VxmProgram full;
   for (unsigned i=0;i<4096;++i)
     full.runs.push_back({128*i,old,false});
-  check(encode_vxm_program_image(full).size()==3+4096*25);
+  // Check physical capacity before dictionary compression. The public
+  // encoder represents these identical NVX1 commands as one repeated call.
+  check(encode_plain_vxm_image(full).size()==3+4096*25);
+  const auto repeated = encode_vxm_program_image(full);
+  check(repeated.size() == 4+24+3 && repeated[2] == (kVxmDictionary | 4096));
+  q.install_image(repeated);
+  q.launch();
+  for (unsigned i=0; i<4096; ++i) {
+    const auto gap = q.quiet_edges(128);
+    check(gap == (i ? 127u : 0u));
+    q.advance_quiet(gap);
+    check(q.quiet_edges(1) == 0 && q.tick(true).has_value());
+  }
+  check(q.done());
   full.runs.back().command=large;
   rejects([&] { validate_vxm_program(full); });
   full.runs.pop_back();

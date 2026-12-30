@@ -2,6 +2,7 @@
 
 #include "ftlpu/core/instruction_codec.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -21,30 +22,31 @@ struct IcuPackedActiveMacroContext256 {
 
     std::uint64_t read(std::size_t offset, std::size_t width) const
     {
-        if (width > 64 || offset + width > bit_count)
+        if (width > 64 || offset > bit_count - width)
             throw std::logic_error("invalid packed Active Context read");
         std::uint64_t result = 0;
-        for (std::size_t bit = 0; bit < width; ++bit) {
-            const auto position = offset + bit;
-            result |= static_cast<std::uint64_t>(
-                (words[position / 32] >> (position % 32)) & 1u) << bit;
+        for (std::size_t shift = 0; shift < width;) {
+            const auto pos = offset + shift;
+            const auto count = std::min(width - shift, 32 - pos % 32);
+            const auto mask = (std::uint64_t{1} << count) - 1;
+            result |= ((words[pos / 32] >> (pos % 32)) & mask) << shift;
+            shift += count;
         }
         return result;
     }
 
     void write(std::size_t offset, std::size_t width, std::uint64_t value)
     {
-        if (width > 64 || offset + width > bit_count
+        if (width > 64 || offset > bit_count - width
             || (width < 64 && (value >> width) != 0))
             throw std::logic_error("invalid packed Active Context write");
-        for (std::size_t bit = 0; bit < width; ++bit) {
-            const auto position = offset + bit;
-            const auto mask = std::uint32_t{1} << (position % 32);
-            auto& word = words[position / 32];
-            if (((value >> bit) & 1u) != 0)
-                word |= mask;
-            else
-                word &= ~mask;
+        for (std::size_t shift = 0; shift < width;) {
+            const auto pos = offset + shift;
+            const auto count = std::min(width - shift, 32 - pos % 32);
+            const auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << count) - 1) << (pos % 32);
+            auto& word = words[pos / 32];
+            word = (word & ~mask) | ((static_cast<std::uint32_t>(value >> shift) << (pos % 32)) & mask);
+            shift += count;
         }
     }
 };
@@ -105,14 +107,14 @@ public:
 
     static std::uint32_t issue_cycle(const Packed& packed)
     {
-        return static_cast<std::uint32_t>(packed.read(
-            next_issue_cycle_offset, issue_cycle_bits));
+        static_assert(next_issue_cycle_offset % 32 == 0 && issue_cycle_bits == 32);
+        return packed.words[next_issue_cycle_offset / 32];
     }
 
     static std::uint32_t release_cycle(const Packed& packed)
     {
-        return static_cast<std::uint32_t>(packed.read(
-            final_issue_cycle_offset, issue_cycle_bits));
+        static_assert(final_issue_cycle_offset % 32 == 0 && issue_cycle_bits == 32);
+        return packed.words[final_issue_cycle_offset / 32];
     }
 
     static Packed pack_initial(

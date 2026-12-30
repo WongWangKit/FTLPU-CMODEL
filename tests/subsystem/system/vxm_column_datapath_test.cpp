@@ -37,7 +37,7 @@ static VxmCommand wrapped(unsigned count) {
 
 // Two independent input pairs. Pair 1 arrives 16 edges later than pair 0.
 // Column 0 both emits and forwards its result to both inputs of column 1.
-static void test_wrap(VxmSlice &v, unsigned rows) {
+static void test_wrap(VxmSlice &v, unsigned rows, bool timing = false) {
   const auto c = wrapped(rows);
   std::ostringstream log;
   v.issue_native(c);
@@ -49,7 +49,7 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
   const unsigned last = rows + 20;
   for (unsigned t = 0; t <= last + VxmSlice::kTileCount; ++t) {
     check(!v.command_ready());
-    v.prepare_cycle();
+    v.prepare_cycle(timing);
     for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
       const auto &request = v.required_streams_at(sl);
       const unsigned r = t - sl - 2;
@@ -71,7 +71,7 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
         v.set_stream_inputs(sl, m);
       }
     }
-    v.tick(&log, 0);
+    v.tick(&log, 0, timing);
     for (unsigned sl = 0; sl < VxmSlice::kTileCount; ++sl) {
       const unsigned edge = t - sl;
       const auto &o = v.tile_output(sl);
@@ -86,6 +86,7 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
       check(o.valid[0] == (edge - 19 < rows) && o.valid[8] == (edge - 21 < rows));
       for (auto &out : v.outputs_at(sl)) {
         check(out.stream == 0 || out.stream == 8);
+        if (timing) continue;
         unsigned row = edge - (out.stream == 0 ? 19 : 21);
         for (unsigned l = 0; l < VxmSlice::kLanes; ++l) {
           const auto a = rtl::vxmath::convert(true, F::Bf16, F::Fp32, x(sl, row, l)).bits;
@@ -108,8 +109,9 @@ static void test_wrap(VxmSlice &v, unsigned rows) {
 
 // Verify the physical SR adapter with two east input pairs and a west
 // output. Use adjacent slices across distinct register group boundaries.
-static void test_fabric(unsigned rows, unsigned interval, bool use_exp) {
+static void test_fabric(unsigned rows, unsigned interval, bool use_exp, bool timing = false) {
   auto chip = std::make_unique<TspSliceSystem>();
+  if (timing) chip->enable_fast_timing();
   chip->configure_vxm_input_group_source(0, Hemisphere::East);
   chip->configure_vxm_input_group_source(1, Hemisphere::East);
   chip->configure_vxm_output_block_destination(0, Hemisphere::West);
@@ -162,6 +164,7 @@ static void test_fabric(unsigned rows, unsigned interval, bool use_exp) {
   for (unsigned i = 0; i < 80 + hw::kTileRows + rows * interval; ++i)
     chip->tick({});
   check(chip->vxm_unit().idle() && icu.program_queues_done());
+  if (timing) return;
   for (unsigned r = 0; r < rows; ++r)
     for (unsigned t = 0; t < hw::kTileRows; ++t)
       for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
@@ -650,9 +653,13 @@ int main() {
   test_dual_mxm(true);
   test_fabric(8,8,false);
   test_fabric(320,1,true);
+  test_fabric(8,8,false,true);
+  test_fabric(320,1,true,true);
   auto v = std::make_unique<VxmSlice>();
   test_wrap(*v, 320);
   test_wrap(*v, 1);
+  test_wrap(*v, 320, true);
+  test_wrap(*v, 1, true);
   test_special(*v, 8, 5);
   test_special(*v, 1, 320);
   test_special(*v, 3, 11);

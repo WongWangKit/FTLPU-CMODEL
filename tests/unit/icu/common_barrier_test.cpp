@@ -202,6 +202,60 @@ struct DispatchFixture {
     void tick() { icu.dispatch(mem, vxm, sxm, mxm); }
 };
 
+void simultaneous_deadlines()
+{
+    // Same wheel slot on three queues. Two of the first issues coincide,
+    // the third lies a full revolution later. Each has six more repeats.
+    auto run = [](bool fast, bool overlap) {
+        auto f = std::make_unique<DispatchFixture>();
+        auto& icu = f->icu;
+        constexpr std::array<std::size_t, 3> ids{0, 1, InstructionControlUnit::kMemQueues - 1};
+        for (auto id : ids) {
+            auto words = make_read_image(true);
+            // Three dictionary-count bits precede the first absolute cycle.
+            words[1].lanes[0] ^= (20u ^ (id == 1 ? 145u : 81u)) << 3;
+            icu.mem_iq(id).load_raw_macro(IcuMacroQueueKind::Mem, words);
+        }
+        icu.prime_raw_macro_frontends();
+        if (overlap) {
+            icu.set_transport_overlap_enabled(true);
+            // A fourth physical bank owns a separate transport queue. It
+            // must continue fetching while the three raw queues sleep.
+            icu.mem_transport_iq(2).push_nop(100);
+        }
+        if (fast) {
+            icu.enable_event_dispatch();
+            icu.begin_dispatch_window();
+        }
+        const auto& view = std::as_const(icu);
+        std::vector<std::pair<unsigned, std::size_t>> result;
+        for (unsigned c = 0; c < 172; ++c) {
+            // Re-arm a queue before its deadline. The original entry must
+            // not cause an extra dispatch on the next wheel revolution.
+            if (c == 26) require(icu.mem_iq(0).cycle() == c, "wrong deferred clock");
+            f->tick();
+            icu.advance_barrier_events();
+            for (auto id : ids)
+                if (view.mem_iq(id).last_trace().issue_pc) result.emplace_back(c, id);
+        }
+        if (fast) {
+            icu.end_dispatch_window();
+            require(icu.scheduled_wakes() >= 3, "no simultaneous deadline coverage");
+        }
+        if (overlap)
+            require(icu.mem_transport_iq(2).done() && icu.mem_transport_iq(2).cycle() == 172,
+                    "transport sharing another bank stopped");
+        for (auto id : ids)
+            require(icu.mem_iq(id).cycle() == 172 && icu.mem_iq(id).issued_count() == 7,
+                    "deferred clock or issue count mismatch");
+        return result;
+    };
+    for (bool overlap : {false, true}) {
+        const auto reference = run(false, overlap);
+        require(reference.size() == 21 && run(true, overlap) == reference, "wrong concurrent MEM issues");
+    }
+}
+
 void independent_transport_and_shared_clock()
 {
     auto f = std::make_unique<DispatchFixture>();
@@ -370,6 +424,60 @@ void commits_are_independent_of_compute_and_trace()
         && explicitSource.last_cycle_activity().c2c_staged_writes == 1,
         "debug naming changed physical transport provenance or RX activity");
 }
+void rotating_mem_bank()
+{
+    constexpr auto tiles = hw::kTileRows;
+    MemArrayModel::Bank full, fast;
+    fast.enable_events();
+    const auto issue = [&](unsigned ch, MemInstruction op) {
+        require(full.issue(ch, op) && fast.issue(ch, op), "unexpected MEM stall");
+        require(!full.issue(ch, op) && !fast.issue(ch, op), "double issue accepted");
+    };
+    const auto step = [&] {
+        require(full.busy() == fast.busy(), "MEM idle mismatch");
+        for (unsigned ch = 0; ch < 2; ++ch)
+            for (unsigned t = 0; t < tiles; ++t) {
+                const auto& a = full.instruction(ch,t);
+                const auto& b = fast.instruction(ch,t);
+                require(bool(a) == bool(b) && (!a || (a->address == b->address &&
+                    a->opcode == b->opcode && a->diagonal_phase == b->diagonal_phase)),
+                    "MEM relay slot mismatch");
+            }
+        const auto execute = [](auto& bank) {
+            std::vector<std::size_t> trace;
+            bank.execute([&](auto t, const auto& op) {
+                trace.push_back(t);
+                trace.push_back(op.address);
+            }, [&](auto, const auto&, const auto& bytes) {
+                for (auto b : bytes) trace.push_back(b);
+            }, [](auto t, const auto& op, auto commit) {
+                StreamPayloadTileSegment bytes{};
+                bytes.fill(static_cast<std::uint8_t>(17*t + op.address + 1));
+                commit(bytes);
+            });
+            return trace;
+        };
+        require(execute(full) == execute(fast), "MEM execution order or read mismatch");
+        full.advance();
+        fast.advance();
+    };
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (unsigned n = 0; n <= 2*tiles; ++n) {
+            issue(0, MemInstruction::Read(n % tiles, StreamId::East(0)));
+            if (n % 3) issue(1, MemInstruction::Write(n % tiles, StreamId::West(0)));
+            step();
+        }
+        if (pass == 0) issue(0, MemInstruction::DiagonalRead(tiles-1, StreamId::East(0)));
+        if (pass == 1) issue(0, MemInstruction::Read(0, StreamId::East(0)).with_delay3());
+        for (unsigned n = 0; n < 3*tiles + 1; ++n) step();
+        require(!fast.busy() && !full.busy(), "MEM failed to drain");
+        for (unsigned t = 0; t < tiles; ++t)
+            for (unsigned row = 0; row < tiles; ++row)
+                require(full.sram.read_segment(t,row) == fast.sram.read_segment(t,row),
+                        "MEM rotated write mismatch");
+    }
+}
+
 void held_mem_relays_and_registered_reads()
 {
     auto mem = std::make_unique<MemArrayModel>(MemStreamPortMap::BetweenBoundaries(),
@@ -445,6 +553,8 @@ void reject_hold_conflicts()
 
 int main()
 try {
+    simultaneous_deadlines();
+    rotating_mem_bank();
     held_mem_relays_and_registered_reads();
     reject_hold_conflicts();
     if constexpr(hw::kCommonBarrierCapacity==0) {

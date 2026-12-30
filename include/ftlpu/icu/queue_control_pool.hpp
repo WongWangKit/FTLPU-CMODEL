@@ -80,6 +80,12 @@ public:
     void end_cycle(bool prime=false) {
         if(!capacity_) return;
         if(!open_) throw StaticScheduleError("shared QCTL cycle has no begin edge");
+        // No partition can request a grant once every entry was fetched.
+        // Outstanding responses still arrive at begin_cycle().
+        if (stats_.reads == ram_.size()) {
+            ++cycle_; ++stats_.cycles; open_ = false;
+            return;
+        }
         // One round-robin grant, irrespective of the number of local queues.
         for(auto& q:partitions_) {
             if(wants_read(q)) { if(!q.requesting) {q.requesting=true;q.request_since=cycle_;} }
@@ -103,6 +109,10 @@ public:
         }
         ++cycle_;++stats_.cycles;open_=false;
     }
+    bool quiet() const noexcept { return !open_ && pending_.empty() && stats_.reads == ram_.size(); }
+    void advance_quiet(std::size_t n) {
+        if (capacity_) { cycle_ += n; stats_.cycles += n; }
+    }
     bool primed(Handle h) const {const auto& q=get(h);return q.cache.size()==std::min(cache_depth_,q.count);}
     bool done(Handle h) const {const auto& q=get(h);return q.retired==q.count;}
     std::size_t size(Handle h) const {return get(h).count;}
@@ -120,6 +130,11 @@ public:
     const IcuQueueControl* cached_due(Handle h,std::size_t cycle) const {
         const auto& q=get(h);
         return !q.cache.empty() && q.cache.front().cycle==cycle ? &q.cache.front() : nullptr;
+    }
+    std::size_t cached_gap(Handle h, std::size_t cycle) const {
+        const auto& q = get(h);
+        if (q.cache.empty() || q.cache.front().cycle <= cycle) return 0;
+        return q.cache.front().cycle - cycle;
     }
     void retire(Handle h) {
         auto& q=get(h);

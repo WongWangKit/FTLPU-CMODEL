@@ -6,6 +6,7 @@
 #include "ftlpu/vxm/column_lut.hpp"
 #endif
 #include <bitset>
+#include <bit>
 namespace ftlpu::rtl {
 class VxmTile {
 public:
@@ -53,6 +54,7 @@ public:
       for (auto &b : a)
         b.reset();
     pending_ = {};
+    chain_ = {};
     metadata_ = {};
     completed_ = {};
     token_ = {};
@@ -78,6 +80,8 @@ public:
 #endif
   }
   bool idle() const {
+    if (!configured_) return true;
+    if (chain_.enabled) return chain_.idle();
     for (unsigned s = 0; s < 16; ++s)
       if (pending_[s] || metadata_[s] || completed_[s] || token_[s])
         return false;
@@ -127,22 +131,39 @@ public:
   }
 #endif
   const Output &output() const { return out_; }
-  std::array<bool, 32> required_streams() const {
-    std::array<bool, 32> required{};
-    for (unsigned s=0;s<16;++s) {
-      if (!configured_ || !configuration_.active[s%8] || !pending_[s]) continue;
-      const auto d=VxmLocal::decode(s,configuration_.global.chain,configuration_.words[s%8]);
+  std::uint32_t required_mask() const {
+    if (!configured_) return 0;
+    std::uint32_t mask = 0;
+    auto heads = chain_.enabled ? chain_.pending & chain_.heads : 0xffffu;
+    for (; heads; heads &= heads - 1) {
+      const unsigned s = std::countr_zero(heads);
+      if (!chain_.enabled && (!configured_ || !configuration_.active[s%8] || !pending_[s])) continue;
+      const auto d=chain_.enabled ? chain_.local[s] :
+          VxmLocal::decode(s,configuration_.global.chain,configuration_.words[s%8]);
       if (!d.head) continue;
       const unsigned b=s/2;
-      if(d.lhs==OperandSource::Stream && !lhs_[b][0].ready()) required[4*b]=required[4*b+1]=true;
-      if(d.rhs==OperandSource::Stream && !rhs_[b][0].ready()) required[4*b+2]=required[4*b+3]=true;
+      if(d.lhs==OperandSource::Stream && !lhs_[b][0].ready()) mask |= 3u << (4*b);
+      if(d.rhs==OperandSource::Stream && !rhs_[b][0].ready()) mask |= 3u << (4*b+2);
     }
+    return mask;
+  }
+  std::array<bool, 32> required_streams() const {
+    std::array<bool, 32> required{};
+    for (auto mask = required_mask(); mask; mask &= mask - 1)
+      required[std::countr_zero(mask)] = true;
     return required;
   }
-  const Output &tick(const Input &in) {
+  // The fabric validates every lane before presenting a stream. A single
+  // pair counter suffices for the shared one- or two-beat handshake.
+  const Output &tick_segments(const Input &in, std::uint32_t valid) {
+    return tick_chain(in, &valid);
+  }
+  const Output &tick(const Input &in, bool timing = false) {
+    if (timing) return tick_chain(in, nullptr);
     Output o;
     o.fault = fault_;
-    const auto before_token = token_, before_feedback = feedback_;
+    const auto& before_token = token_;
+    const auto& before_feedback = feedback_;
     auto next_token = token_, next_feedback = feedback_;
     auto next_accumulator = accumulator_;
     auto next_pending = pending_;
@@ -471,6 +492,180 @@ private:
           consumed;
     if (consumed)
       o.consume[stream] = o.consume[stream + 1] = true;
+  }
+  // NVX1 timing follows the same controller handshakes as the numerical tile.
+  // Each bit denotes a whole stage: all lanes must accept a pair together.
+  // Completion, writeback and forwarding are separate edges. A stage may
+  // accept another request on its writeback edge, reading pre-edge state.
+  struct ChainEvents {
+    static constexpr unsigned depth = std::max({
+        vxm_operation_cycles(VxmOperation::Add),
+        vxm_operation_cycles(VxmOperation::Multiply),
+        vxm_operation_cycles(VxmOperation::Special0)});
+    std::array<unsigned, depth> returns{};
+    unsigned slot{}, active{}, heads{}, tails{}, arithmetic{}, last_tail{};
+    unsigned pending{}, inflight{}, completed{}, end{}, tokens{}, token_end{};
+    unsigned feedback{}, accumulators{}, outputs{}, high{}, acc_write{};
+    std::array<VxmLocal, 16> local{};
+    std::array<Phase, 16> phases{};
+    Phase launch{};
+    bool enabled{};
+    bool idle() const {
+      return !(pending | inflight | completed | tokens | outputs);
+    }
+    void bind(const Configuration &cfg) {
+      active = heads = tails = arithmetic = last_tail = 0;
+      for (unsigned s = 0; s < 16; ++s) {
+        if (!cfg.active[s % 8]) continue;
+        const auto bit = 1u << s;
+        const auto d = VxmLocal::decode(s, cfg.global.chain, cfg.words[s % 8]);
+        local[s] = d;
+        active |= bit;
+        if (d.head) heads |= bit;
+        if (d.tail) { tails |= bit; last_tail = bit; }
+        if (d.operation != VxmOperation::Bypass) arithmetic |= bit;
+      }
+    }
+  } chain_;
+
+  const Output &tick_chain(const Input &in, const std::uint32_t *segments) {
+    auto &q = chain_;
+    q.enabled = true;
+    auto &o = out_;
+    o.consume = {};
+    o.valid = {};
+    o.issued_stages = o.arithmetic_stages = 0;
+    o.done = false;
+    const bool can_load = q.idle();
+    const bool can_launch = configured_ && !in.configure && !q.pending && q.tails;
+    const unsigned length = 2u << configuration_.global.chain;
+    for (auto bits = q.outputs; bits; bits &= bits - 1) {
+      const unsigned b = std::countr_zero(bits), mask = 1u << b;
+      if (!in.output_ready[b * 2] || !in.output_ready[b * 2 + 1]) continue;
+      if (configuration_.global.compute == Format::Fp32 && !(q.high & mask))
+        q.high |= mask;
+      else {
+        q.high &= ~mask;
+        q.outputs &= ~mask;
+      }
+    }
+
+    unsigned forward = 0, forward_end = 0, feedback = 0, writes = 0;
+    for (auto bits = q.completed; bits; bits &= bits - 1) {
+      const unsigned s = std::countr_zero(bits), bit = 1u << s;
+      const auto &p = q.phases[s];
+      o.tail[s].reset();
+      if (q.acc_write & bit) {
+        writes |= bit;
+        if (!p.last) continue;
+      }
+      if (!(q.tails & bit)) {
+        forward |= bit << 1;
+        forward_end |= (q.end & bit) << 1;
+      } else if (p.output && (p.last || (p.output_each && !p.accumulate))) {
+        const auto port = 1u << vxmOutputBlock(s);
+        if (q.outputs & port) o.fault = true;
+        q.outputs |= port;
+      } else feedback |= bit;
+    }
+    unsigned lut_ports = 0;
+    for (auto bits = q.pending & (q.heads | q.tokens); bits; bits &= bits - 1) {
+      const unsigned s = std::countr_zero(bits), bit = 1u << s, b = s / 2;
+      const auto &d = q.local[s];
+      const bool acc = acc_write(s, d, q.launch);
+      bool ready = !(q.inflight & bit);
+      if (d.lhs == OperandSource::Immediate || d.rhs == OperandSource::Immediate)
+        ready &= in.immediate[s % 8].has_value();
+      if (d.head) {
+        if (d.lhs == OperandSource::Feedback) ready &= bool(q.feedback & (bit << (length - 1)));
+        if (d.lhs == OperandSource::Stream) ready &= lhs_[b][0].ready();
+        if (d.rhs == OperandSource::Stream) ready &= rhs_[b][0].ready();
+        if (!ready) {
+          const auto accept = [&](unsigned first, unsigned width, auto &lanes) {
+            if (segments) {
+              if (((*segments >> first) & 3u) != 3u) return;
+            } else {
+              for (unsigned l = 0; l < kLanes; ++l)
+                if (!in.stream[first][l] || !in.stream[first + 1][l]) return;
+            }
+            if (lanes[0].tick(0, width))
+              o.consume[first] = o.consume[first + 1] = true;
+          };
+          if (d.lhs == OperandSource::Stream)
+            accept(b * 4, configuration_.global.lhs_bits, lhs_[b]);
+          if (d.rhs == OperandSource::Stream)
+            accept(b * 4 + 2, configuration_.global.rhs_bits, rhs_[b]);
+          continue;
+        }
+        if (d.lhs == OperandSource::Feedback) q.feedback &= ~(bit << (length - 1));
+        lhs_[b][0].reset();
+        rhs_[b][0].reset();
+      } else {
+        if (d.rhs == OperandSource::Accumulator && !(acc && q.launch.first))
+          ready &= bool(q.accumulators & bit);
+        if (!ready) continue;
+        q.tokens &= ~bit;
+      }
+      if (d.operation >= VxmOperation::Special0) {
+        const unsigned fn = s % 4 == 1 ? 0 : d.operation == VxmOperation::Special0 ? 1
+                            : d.operation == VxmOperation::Special1 ? 2 : 3;
+        // configure_lut broadcasts the same configured flag to every lane.
+        if (luts_[0][fn].configured) {
+          if (lut_ports & (1u << fn))
+            throw std::logic_error("Fast cannot resolve data-dependent LUT port sharing");
+          lut_ports |= 1u << fn;
+        }
+      }
+      const bool last = d.head ? (bit << (length - 1)) == q.last_tail && q.launch.last
+                               : bool(q.token_end & bit);
+      q.end = (q.end & ~bit) | (last ? bit : 0u);
+      q.acc_write = (q.acc_write & ~bit) | (acc ? bit : 0u);
+      q.phases[s] = q.launch;
+      q.pending &= ~bit;
+      q.inflight |= bit;
+      q.returns[(q.slot + vxm_operation_cycles(d.operation) - 1) % q.depth] |= bit;
+      o.issued_stages |= static_cast<std::uint16_t>(bit);
+    }
+    o.arithmetic_stages = static_cast<std::uint16_t>(o.issued_stages & q.arithmetic);
+    if ((q.tokens & forward) || (q.feedback & feedback)) o.fault = true;
+    q.tokens |= forward;
+    q.token_end = (q.token_end & ~forward) | forward_end;
+    q.feedback |= feedback;
+    q.accumulators |= writes;
+    q.completed = q.returns[q.slot];
+    q.returns[q.slot] = 0;
+    q.slot = (q.slot + 1) % q.depth;
+    q.inflight &= ~q.completed;
+    o.done = bool(q.completed & q.last_tail & q.end);
+    for (auto bits = q.completed & q.tails; bits; bits &= bits - 1) {
+      const unsigned s = std::countr_zero(bits);
+      if (!(q.acc_write & (1u << s)) || q.phases[s].last) o.tail[s].emplace();
+    }
+    if (in.configure) {
+      if (!can_load) o.fault = true;
+      else {
+        configuration_ = *in.configure;
+        const auto &g = configuration_.global;
+        g.encode();
+        if (g.lhs_bits != (g.lhs == Format::Fp32) || g.rhs_bits != (g.rhs == Format::Fp32))
+          o.fault = true;
+        q.bind(configuration_);
+        configured_ = true;
+        for (auto &block : lhs_) for (auto &x : block) x.reset();
+        for (auto &block : rhs_) for (auto &x : block) x.reset();
+      }
+    }
+    if (in.execute) {
+      if (!can_launch) o.fault = true;
+      else { q.pending = q.active; q.launch = in.phase; }
+    }
+    for (auto bits = q.outputs; bits; bits &= bits - 1) {
+      const auto stream = vxmFirstOutputStream(std::countr_zero(bits));
+      o.valid[stream] = o.valid[stream + 1] = true;
+    }
+    o.configure_ready = q.idle();
+    o.execute_ready = configured_ && !in.configure && !q.pending && q.tails;
+    return o;
   }
   Configuration configuration_{};
   bool configured_ = false, fault_ = false;

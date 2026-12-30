@@ -59,15 +59,29 @@ public:
             }
         }
 
+        RouteSelection(const RouteSelection&) = default;
+        RouteSelection& operator=(const RouteSelection& other) {
+            if (this != &other) {
+                ++version_;
+                enabled_ = other.enabled_;
+                route_names_ = other.route_names_;
+            }
+            return *this;
+        }
+        std::size_t version() const noexcept { return version_; }
         void enable(const std::string& route_name)
         {
             enabled_.at(route_id(route_name)) = true;
+            ++version_;
         }
 
         void disable(const std::string& route_name)
         {
             enabled_.at(route_id(route_name)) = false;
+            ++version_;
         }
+
+        const std::vector<bool>& mask() const noexcept { return enabled_; }
 
         bool enabled(RouteId route) const
         {
@@ -84,6 +98,7 @@ public:
             return it->second;
         }
 
+        std::size_t version_{};
         std::vector<bool> enabled_{};
         std::unordered_map<std::string, RouteId> route_names_{};
     };

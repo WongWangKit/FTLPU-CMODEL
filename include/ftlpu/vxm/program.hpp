@@ -141,6 +141,13 @@ public:
     active_ = true;
     cycle_ = index_ = outer_ = 0;
   }
+  std::size_t quiet_edges(std::size_t limit) const {
+    if (!active_) return limit;
+    const auto due = dictionary_.calls.empty() ? std::uint64_t(program_.runs[index_].start)
+        : dictionary_.calls[index_].start + std::uint64_t(outer_) * dictionary_.calls[index_].period;
+    return due > cycle_ ? std::min<std::size_t>(limit, due - cycle_) : 0;
+  }
+  void advance_quiet(std::size_t n) { if (active_) cycle_ += n; }
   std::optional<VxmCommand> tick(bool ready) {
     if (!active_)
       return {};

@@ -66,6 +66,7 @@ public:
 
     void reset()
     {
+        quiet_cycles_ = 0;
         cycle_trace_.clear(); events_.clear();
         for (auto& queue : queues_) queue.clear();
         for (auto& p:ports_) p={};
@@ -223,6 +224,43 @@ public:
         return stream < stream_count_ ? outbound_[stream].size() : 0;
     }
 
+    // Wake on descriptor admission, AR/AW, a FIFO transition or an
+    // actual DDR response. Never skip a held AXI request or a head-of-line
+    // wait with a buffered out-of-order response.
+    bool awaiting_response() const {
+        if (cycle_trace_enabled_ || !input_.empty() || ddr4_.response_pending() ||
+            pending_completion_notifications_ || !pending_completion_sync_tags_.empty()) return false;
+        for (std::size_t s=0; s<stream_count_; ++s) {
+            const auto& p = ports_[s];
+            if (!queues_[s].empty() || p.ar || p.held_read || p.held_write ||
+                !p.writes.empty() || p.sending || !inbound_[s].empty() || !outbound_[s].empty())
+                return false;
+            for (const auto& c : p.contexts)
+                if (c.store() || c.next != c.inst.vector_count || c.done == c.inst.vector_count)
+                    return false;
+            for (const auto& r : p.reads) if (r.value) return false;
+        }
+        return true;
+    }
+    void advance_wait(std::size_t n) {
+        cycle_trace_.clear(); events_.clear();
+        last_beat_.reset();
+        last_read_request_.reset();
+        load_credit_wait_ = false;
+        for (std::size_t s=0; s<stream_count_; ++s) {
+            auto& p = ports_[s];
+            p.readable = 0;
+            p.rx_reserved = p.reads.size();
+            p.ar_busy = p.rid;
+        }
+        cycle_ += n;
+        quiet_cycles_ += n;
+    }
+    std::uint64_t quiet_cycles() const noexcept { return quiet_cycles_; }
+    void tick_events() {
+        if (awaiting_response()) advance_wait(1);
+        else tick();
+    }
     void tick()
     {
         cycle_trace_.clear(); events_.clear();
@@ -616,6 +654,7 @@ private:
     std::size_t pending_completion_notifications_{0};
     std::deque<std::uint32_t> pending_completion_sync_tags_{};
     std::size_t cycle_{0};
+    std::uint64_t quiet_cycles_{};
     std::optional<std::uint64_t> last_read_request_{};
     bool load_credit_wait_{false};
 };

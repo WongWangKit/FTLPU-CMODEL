@@ -273,6 +273,48 @@ public:
     void start() noexcept { start_requested_ = true; }
     void set_dependencies_ready(bool ready) noexcept { dependencies_ready_ = ready; }
 
+    // During LoadQueue the next transition can come from a descriptor,
+    // the four elastic chains, a pending word commit, or DDR. The caller
+    // separately bounds the interval by the shared DDR horizon.
+    std::size_t quiet_edges(std::size_t cycle, std::size_t limit) const {
+        if (state_ != State::LoadQueue || prefetching_ || !dma_.awaiting_response()) return 0;
+        if (next_ < images_.size()) {
+            const auto& image = images_[next_];
+            if (chain_[owner(image)].images.size() < 2 &&
+                (!barrier(image) || retired_ == next_)) return 0;
+        }
+        for (const auto& pipe : chain_) {
+            if (pipe.images.empty()) continue;
+            const auto i = pipe.images.front();
+            if (stats_.images[i].written_words == images_[i].word_count() ||
+                pipe.bytes.size() >= images_[i].word_bytes()) return 0;
+            // With no new DMA input, the leading packet bounds the shift.
+            // Stop before the edge that moves it into reassembly.
+            for (std::size_t s = pipe.route.size(); s-- > 0;) {
+                if (!pipe.route[s]) continue;
+                limit = std::min(limit, pipe.route.size() - s - 1);
+                break;
+            }
+            if (!pipe.commits.empty()) {
+                if (pipe.commits.front().due <= cycle) return 0;
+                limit = std::min(limit, pipe.commits.front().due - cycle);
+            }
+        }
+        return limit;
+    }
+    void advance_wait(std::size_t n) {
+        for (auto& pipe : chain_) {
+            if (pipe.images.empty() || n >= pipe.route.size()) continue;
+            for (auto s = pipe.route.size() - n; s-- > 0;) {
+                if (!pipe.route[s]) continue;
+                pipe.route[s+n] = std::move(pipe.route[s]);
+                pipe.route[s].reset();
+            }
+        }
+        dma_.advance_wait(n);
+    }
+    bool execution_active() const noexcept { return state_ == State::Started && !prefetching_ && dma_.drained(); }
+
     void tick(std::size_t cycle)
     {
         if(prefetching_) {
@@ -332,15 +374,17 @@ private:
         return C2cDmaInstruction::Load(image.source_address-prefix(image),beats(image),
                                        hw::kPhysicalVectorBytes,ordinal,chain);
     }
+    static bool barrier(const ProgramImage& image) {
+        return image.wait_for_previous || (image.storage != ProgramStorage::Imem &&
+            image.storage != ProgramStorage::NativeVxm && image.storage != ProgramStorage::NativeMxm);
+    }
     void advance_source(std::size_t cycle,std::size_t committed_before,ProgramLoadStatistics& stats_) {
         if(next_<images_.size()) {
             const auto& image=images_[next_];
             const auto c=owner(image);
             auto& pipe=chain_[c];
             // Control directories and configuration depend on earlier stores.
-            bool barrier=image.wait_for_previous || (image.storage!=ProgramStorage::Imem &&
-                image.storage!=ProgramStorage::NativeVxm && image.storage!=ProgramStorage::NativeMxm);
-            if(pipe.images.size()<2 && (!barrier || committed_before==next_) && dma_.can_issue()) {
+            if(pipe.images.size()<2 && (!barrier(image) || committed_before==next_) && dma_.can_issue()) {
                 if(pipe.route.empty()) pipe.route.resize(config_.route_latency_cycles);
                 pipe.images.push_back(next_);
                 stats_.images[next_].chain=c;

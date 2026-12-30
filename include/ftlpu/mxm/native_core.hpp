@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/mxm/native_datapath.hpp"
+#include "ftlpu/mxm/native_timing.hpp"
 namespace ftlpu::rtl {
 using Batch = std::vector<Value>;
 class ResultReturn {
@@ -134,6 +135,7 @@ public:
     dequant_.reset();
     backend_.reset();
     returns_.reset();
+    timing_.reset();
     for (auto &c : cells_)
       c.reset();
     for (auto &d : dequantizers_) {
@@ -158,22 +160,26 @@ public:
     out_.dequant.resize(c_.rows);
     out_.weight_consume.resize(c_.rows);
     readiness(out_, false);
+    if (fast_) timing_idle_ = drained();
   }
   const Output &output() const { return out_; }
-  bool idle() const {
+  bool idle() const { return fast_ ? timing_idle_ : drained(); }
+private:
+  bool drained() const {
     if (!compute_queue_.empty() || !load_queue_.empty() ||
         !parameter_queue_.empty() || !dequant_queue_.empty() ||
         !backend_queue_.empty() || !compute_.idle() || !load_.idle() ||
         !parameter_.idle() || !dequant_.idle() || !backend_.idle() ||
-        !returns_.idle()) return false;
+        (fast_ ? !timing_.idle() : !returns_.idle())) return false;
     for (auto n : remaining_) if (n) return false;
-    for (const auto &c : cells_) if (!c.idle()) return false;
+    if (!fast_) for (const auto &c : cells_) if (!c.idle()) return false;
     for (const auto &d : dequantizers_) if (!d.idle()) return false;
     for (const auto &a : accumulators_) if (!a.idle()) return false;
     for (const auto &t : out_.top) if (t) return false;
     for (const auto &r : out_.result) if (r.values) return false;
     return true;
   }
+public:
   Accumulator &accumulator(std::size_t c) { return accumulators_.at(c); }
   void bind_weight_streams(std::size_t q, const std::array<std::size_t, 5> &parameters) {
     if (!idle()) throw std::logic_error("rebind busy native MXM");
@@ -184,6 +190,10 @@ public:
     c_ = next;
   }
   const ResultReturn &return_fabric() const { return returns_; }
+  void enable_timing() {
+    if (!idle()) throw std::logic_error("enable Fast before MXM issue");
+    fast_ = true;
+  }
   const Output &tick(const Input &in) {
     if (!in.run) {
       flush();
@@ -192,6 +202,14 @@ public:
       return out_;
     }
     Output next;
+    if (fast_) {
+      next = std::move(scratch_);
+      next.weight_consume.clear();
+      next.compute.clear();
+      next.load.clear();
+      next.parameter.clear();
+      next.dequant.clear();
+    }
     next.fault = out_.fault;
     next.top.resize(c_.columns);
     next.result.resize(c_.columns);
@@ -207,13 +225,20 @@ public:
     auto backend_pop = pop(backend_queue_, in.backend_launch, next.fault);
     next.launched = {bool(compute_pop), bool(load_pop), bool(parameter_pop),
                      bool(dequant_pop), bool(backend_pop)};
-    const auto old_top = out_.top;
-    const auto old_return = returns_.output();
+    std::vector<std::optional<Batch>> old_return;
+    if (!fast_) old_return = returns_.output();
+    else {
+      if (compute_pop) timing_.launch(c_, tag_);
+      capture_.resize(c_.columns);
+      for (std::size_t col = 0; col < c_.columns; ++col)
+        capture_[col] = timing_.capture(col);
+    }
     std::vector<Supercell::Output> before;
-    before.reserve(cells_.size());
     const Streams absent;
-    for (const auto &cell : cells_)
-      before.push_back(cell.output());
+    if (!fast_) {
+      before.reserve(cells_.size());
+      for (const auto &cell : cells_) before.push_back(cell.output());
+    }
     for (std::size_t r = 0; r < c_.rows; ++r) {
       const auto arrival = load_.row(r);
       if (arrival)
@@ -228,10 +253,16 @@ public:
         di.dequant = dq;
       di.weight_buffer = load_word_[r].weight_buffer;
       const auto old_weight = dequantizers_[r].output().weight;
-      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent);
+      const auto &d = dequantizers_[r].tick(di, r < in.weight.size() ? in.weight[r] : absent, fast_);
       next.weight_consume.push_back(d.consume);
       next.fault = next.fault || d.fault;
-      for (std::size_t col = 0; col < c_.columns; ++col) {
+      if (fast_) {
+        if (const auto &cmd = compute_.row(r)) {
+          if (r >= in.activation.size() || !in.activation[r]) next.fault = true;
+          timing_.ingress(c_, r, cmd->command.weight_buffer, false);
+        }
+        if (old_weight) timing_.ingress(c_, r, old_weight->buffer, true);
+      } else for (std::size_t col = 0; col < c_.columns; ++col) {
         Supercell::Input ci;
         const auto p = r * c_.columns + col;
         if (col) {
@@ -266,8 +297,11 @@ public:
       else if (remaining_[r])
         --remaining_[r];
     }
-    returns_.tick(old_top);
-    next.returned = returns_.output();
+    if (fast_) timing_.advance(c_);
+    else {
+      returns_.tick(out_.top);
+      next.returned = returns_.output();
+    }
     std::optional<TaggedCompute> tc;
     if (compute_pop)
       tc = TaggedCompute{*compute_pop, tag_++};
@@ -280,7 +314,17 @@ public:
       std::optional<Accumulator::Request> request;
       if (backend_.row(col))
         request = Accumulator::Request{*backend_.row(col), {}};
-      next.result[col] = accumulators_[col].tick(request, old_return[col]);
+      if (fast_) {
+        auto tag = capture_[col];
+        // The accumulator clock is used only for the age of pending entries.
+        if (!request && !tag && accumulators_[col].idle()) {
+          next.result[col] = {};
+          continue;
+        }
+        std::optional<Batch> partial;
+        if (tag) partial.emplace(c_.outputs, Value{0, *tag, false});
+        next.result[col] = accumulators_[col].tick(request, std::move(partial), true);
+      } else next.result[col] = accumulators_[col].tick(request, old_return[col]);
       next.fault = next.fault || next.result[col].fault;
     }
     for (std::size_t r = 0; r < c_.rows; ++r) {
@@ -293,7 +337,9 @@ public:
     }
     enqueue_all(in, next.fault);
     readiness(next, true);
+    if (fast_) scratch_ = std::move(out_);
     out_ = std::move(next);
+    if (fast_) timing_idle_ = drained();
     return out_;
   }
 
@@ -352,6 +398,10 @@ private:
         run && !backend_queue_.empty()};
   }
   Config c_;
+  MxmTiming timing_{c_};
+  bool fast_{}, timing_idle_{true};
+  Output scratch_{};
+  std::vector<std::optional<std::uint16_t>> capture_;
   std::vector<Supercell> cells_;
   std::vector<WeightDequantizer> dequantizers_;
   std::vector<Accumulator> accumulators_;

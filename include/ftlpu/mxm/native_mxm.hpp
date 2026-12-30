@@ -1,12 +1,24 @@
 #pragma once
 #include "ftlpu/mxm/program.hpp"
 #include "ftlpu/core/stream_port.hpp"
+#include <bit>
 
 namespace ftlpu {
 // Whole-chip bridge to the same native model used by RTL block tests.
 class Mxm {
 public:
   bool idle() const { return !pending_ && core_.idle(); }
+  // Native sequencers may deliver an empty input between macro issues.
+  bool occupied() const {
+    if (pending_) {
+      const auto& i = *pending_;
+      if (!i.run || i.compute_enqueue || i.load_enqueue || i.parameter_enqueue ||
+          i.dequant_enqueue || i.backend_enqueue || i.compute_launch || i.load_launch ||
+          i.parameter_launch || i.dequant_launch || i.backend_launch) return true;
+    }
+    return !core_.idle();
+  }
+  void enable_timing() { core_.enable_timing(); timing_ = true; }
   void reset() { core_.reset(); pending_.reset(); }
   rtl::MxmCore &core() { return core_; }
   const rtl::MxmCore &core() const { return core_; }
@@ -34,47 +46,88 @@ public:
   void tick(StreamRegisterFabric &fabric, std::size_t activation_column,
             std::size_t weight_column, StreamDirection weight_direction,
             std::size_t result_column) {
+    if (timing_ && !occupied() && !core_.output().compute.empty()) {
+      pending_.reset();
+      return;
+    }
     auto in = pending_ ? std::move(*pending_) : rtl::MxmCore::Input{};
     pending_.reset();
+    if (timing_) in.weight.swap(weight_scratch_);
     in.activation.resize(config_.rows);
     in.weight.resize(config_.rows);
-    StreamInputPort weight(fabric, weight_column, weight_direction, "native MXM weights");
+    StreamInputPort weight(fabric, weight_column, weight_direction, timing_ ? "MXM weights" : "native MXM weights");
     const auto &before = core_.output();
     for (std::size_t r = 0; r < config_.rows; ++r) {
       if (r < before.compute.size() && before.compute[r]) {
         const auto stream = StreamId::from_packed(before.compute[r]->activation_stream);
-        StreamInputPort activation(fabric, activation_column, stream.direction(), "native MXM activation");
-        std::vector<std::uint16_t> a(config_.terms);
-        for (std::size_t lane = 0; lane < config_.terms; ++lane) {
-          const auto lo = activation.consume_cell(r, lane, stream.index());
-          const auto hi = activation.consume_cell(r, lane, stream.index() + 1);
-          if (!lo.valid || !hi.valid || lo.vector_tag != hi.vector_tag)
-            throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
-          a[lane] = std::uint16_t(lo.data) | (std::uint16_t(hi.data) << 8);
+        StreamInputPort activation(fabric, activation_column, stream.direction(), timing_ ? "MXM activation" : "native MXM activation");
+        if (timing_ && config_.terms == hw::kLanesPerTile) {
+          const auto lo = activation.consume_segment(r, stream.index());
+          const auto hi = activation.consume_segment(r, stream.index() + 1);
+          for (std::size_t lane = 0; lane < config_.terms; ++lane)
+            if (!lo[lane].valid || !hi[lane].valid || lo[lane].vector_tag != hi[lane].vector_tag)
+              throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
+          in.activation[r].emplace();
+        } else {
+          std::vector<std::uint16_t> a;
+          if (!timing_) a.resize(config_.terms);
+          for (std::size_t lane = 0; lane < config_.terms; ++lane) {
+            const auto lo = activation.consume_cell(r, lane, stream.index());
+            const auto hi = activation.consume_cell(r, lane, stream.index() + 1);
+            if (!lo.valid || !hi.valid || lo.vector_tag != hi.vector_tag)
+              throw std::logic_error("native MXM activation missing/misaligned at SL " + std::to_string(r));
+            if (!timing_) a[lane] = std::uint16_t(lo.data) | (std::uint16_t(hi.data) << 8);
+          }
+          in.activation[r] = std::move(a);
         }
-        in.activation[r] = std::move(a);
       }
       if ((r < before.parameter.size() && before.parameter[r]) ||
           (r < before.dequant.size() && before.dequant[r])) {
-        for (std::size_t s = 0; s < rtl::Config::streams; ++s) {
+        auto sample = [&](std::size_t s) {
           auto &bytes = in.weight[r][s];
           bytes.resize(config_.terms);
+          if (timing_ && config_.terms == hw::kLanesPerTile) {
+            const auto data = weight.peek_segment(r, s);
+            for (std::size_t lane = 0; lane < config_.terms; ++lane) {
+              if (data[lane].valid) bytes[lane] = data[lane].data;
+              else bytes[lane].reset();
+            }
+            return;
+          }
           for (std::size_t lane = 0; lane < config_.terms; ++lane) {
             const auto &cell = weight.cell(r, lane, s);
             if (cell.valid) bytes[lane] = cell.data;
+            else bytes[lane].reset();
+          }
+        };
+        if (!timing_) {
+          for (std::size_t s = 0; s < rtl::Config::streams; ++s) sample(s);
+        } else {
+          // Only these ports can be referenced by this edge's decoder.
+          if (before.parameter[r])
+            for (auto s : config_.weight_parameter_streams) sample(s);
+          if (before.dequant[r]) {
+            if (before.dequant[r]->format == rtl::WeightFormat::Bf16Direct) {
+              sample(rtl::Config::raw_weight_lo);
+              sample(rtl::Config::raw_weight_hi);
+            } else sample(config_.weight_q_stream);
           }
         }
       }
     }
     const auto &out = core_.tick(in);
+    if (timing_) in.weight.swap(weight_scratch_);
     if (out.fault) throw std::logic_error("native MXM timing/data/backend fault");
     for (std::size_t r = 0; r < config_.rows; ++r)
-      for (std::size_t s = 0; s < rtl::Config::streams; ++s)
-        for (std::size_t lane = 0; lane < config_.terms; ++lane)
-          if (out.weight_consume[r][s] & (std::uint32_t{1} << lane))
-            weight.consume_cell(r, lane, s);
+      for (std::size_t s = 0; s < rtl::Config::streams; ++s) {
+        auto mask = out.weight_consume[r][s];
+        if (timing_ && mask == (std::uint64_t{1} << hw::kLanesPerTile) - 1)
+          weight.consume_segment(r, s);
+        else for (; mask; mask &= mask - 1)
+          weight.consume_cell(r, std::countr_zero(mask), s);
+      }
     const auto result = StreamId::from_packed(result_stream_);
-    StreamOutputPort output(fabric, result_column, result.direction(), "native MXM result");
+    StreamOutputPort output(fabric, result_column, result.direction(), timing_ ? "MXM result" : "native MXM result");
     for (std::size_t col = 0; col < config_.columns; ++col) {
       const auto &r = out.result[col];
       if (!r.values) continue;
@@ -86,6 +139,8 @@ public:
     }
   }
 private:
+  std::vector<rtl::MxmCore::Streams> weight_scratch_;
+  bool timing_{};
   rtl::Config config_;
   rtl::MxmCore core_;
   std::optional<rtl::MxmCore::Input> pending_;

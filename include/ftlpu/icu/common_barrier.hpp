@@ -121,6 +121,11 @@ public:
         return enabled_;
     }
 
+    void advance_run(std::size_t n) {
+        if (configured_ || !enabled_) throw StaticScheduleError("cannot jump a barrier");
+        physical_cycle_ += n;
+        logical_cycle_ += n;
+    }
     void end_cycle()
     {
         ++physical_cycle_;

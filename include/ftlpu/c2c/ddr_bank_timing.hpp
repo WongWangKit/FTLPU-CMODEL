@@ -120,6 +120,40 @@ struct DdrBankTiming {
         }
     }
 
+    // No arbitration and no refresh start on the skipped interior edges.
+    // Discard all unused bandwidth, retaining only the fractional phase
+    // and the owner of the next odd byte. Use normal begin() on the last
+    // edge, including when that edge is a refresh boundary.
+    template<class Config>
+    void advance_quiet(std::size_t first, std::size_t last, const Config& c) {
+        if (first < last) begin(first++, c); // initialize staggered beat phases
+        const auto n = last - first;
+        if (n) {
+            const auto hz = c.lpu_clock_hz;
+            const auto rate = c.peak_bandwidth_bytes_per_second;
+            const auto max = std::numeric_limits<std::uint64_t>::max();
+            const bool whole = stripe_bytes % hw::kPhysicalVectorBytes == 0 &&
+                c.beat_bytes == hw::kPhysicalVectorBytes && hz <= max / (channels * c.beat_bytes);
+            const auto denominator = whole ? hz * channels * c.beat_bytes : hz;
+            const auto step = rate % denominator;
+#if FTLPU_DETAILED_DMA
+            if (c.ideal) return begin(last, c);
+#endif
+            if (step && n > (max - denominator) / step) {
+                // Unusually large clocks or intervals. Keep arithmetic exact.
+                for (; first < last; ++first) allocate_bandwidth(c);
+            } else if (whole) {
+                for (auto& phase : beat_phase) phase = (phase + n * step) % denominator;
+            } else {
+                const auto sum = remainder + n * step;
+                remainder = sum % hz;
+                const auto odd = ((n % 2) * ((rate / hz) % 2) + sum / hz) % 2;
+                extra_channel ^= static_cast<unsigned>(odd);
+            }
+        }
+        begin(last, c);
+    }
+
     template<class Config>
     void begin(std::size_t edge, const Config& c) {
         winners.fill({});

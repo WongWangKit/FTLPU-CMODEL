@@ -15,11 +15,39 @@ void require(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
 }
 
+void packed_fields()
+{
+    using Context = ftlpu::IcuPackedActiveMacroContext256;
+    for (std::size_t width = 0; width <= 64; ++width) {
+        const auto mask = width == 64 ? UINT64_MAX : (std::uint64_t{1} << width) - 1;
+        for (std::size_t offset = 0; offset + width <= Context::bit_count; ++offset) {
+            Context context;
+            context.words.fill(0xa35bc912u);
+            auto expected = context.words;
+            const auto value = std::uint64_t{0xa4ed2fc7185b60d3ULL} & mask;
+            for (std::size_t i = 0; i < width; ++i) {
+                const auto bit = offset + i;
+                auto& word = expected[bit / 32];
+                word &= ~(std::uint32_t{1} << (bit % 32));
+                word |= static_cast<std::uint32_t>((value >> i) & 1u) << (bit % 32);
+            }
+            context.write(offset, width, value);
+            require(context.words == expected && context.read(offset, width) == value,
+                    "packed macro field changed adjacent bits or bit order");
+        }
+    }
+    Context context;
+    bool rejected = false;
+    try { context.write(255, 2, 1); } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "out-of-range packed macro field was accepted");
+}
+
 } // namespace
 
 int main()
 try {
     using namespace ftlpu;
+    packed_fields();
     using Queue = DistributedIcuQueue<MemInstruction, 96, 32, 8>;
     auto prime = [](auto& q) {
         for (unsigned n = 0; !q.raw_macro_ready(); ++n) {
@@ -44,6 +72,44 @@ try {
         {11, 116}, {13, 117}, {15, 118}},
         "ICU macro emitted incorrect cycles or addresses");
     require(queue.done(), "ICU macro queue did not complete");
+
+    // Alternating stream identifiers force separate descriptors. The
+    // admission window remains closed for many wheel revolutions.
+    // Use the target's physical queue for this longer image. The compact
+    // 32-word fixture above is only for the two short sequences.
+    InstructionControlUnit::MemIcu scalar, events;
+    constexpr std::size_t records = 11;
+    for (std::size_t i = 0; i < records; ++i) {
+        const IcuMacroSchedule schedule{1000 + 100 * i, 2, 2, 1, 1, 1, 0,
+                                         IcuInductionTarget::MemAddress};
+        for (auto* q : {&scalar, &events})
+            q->push_macro(schedule, MemInstruction::Read(100 + i, i % 2));
+    }
+    prime(scalar);
+    prime(events);
+    std::size_t batches = 0, skipped = 0;
+    while (events.cycle() < 3000) {
+        const auto gap = events.quiet_edges(3000 - events.cycle());
+        if (gap) {
+            for (std::size_t n = 0; n < gap; ++n)
+                require(!scalar.tick(), "skipped a MEM issue");
+            events.advance_quiet(gap);
+            skipped += gap;
+        } else {
+            auto a = scalar.tick(), b = events.tick(&batches);
+            require(bool(a) == bool(b) && (!a || a->address == b->address),
+                    "different raw macro issue");
+        }
+    }
+    const auto& a = scalar.macro_decoder_statistics();
+    const auto& b = events.macro_decoder_statistics();
+    require(skipped > 0 && a.decoder_ddb_stall_cycles > 0 && batches == records && events.done() && scalar.done() &&
+            a.cycles == b.cycles && a.ddb_occupancy_samples == b.ddb_occupancy_samples &&
+            a.decoder_ddb_stall_cycles == b.decoder_ddb_stall_cycles &&
+            a.reservoir_occupancy_bit_samples == b.reservoir_occupancy_bit_samples &&
+            a.timing_window_block_cycles == b.timing_window_block_cycles &&
+            a.active_occupancy_samples == b.active_occupancy_samples,
+            "Fast changed decoder timing or accounting");
 
     Queue interleaved;
     interleaved.push_macro(IcuMacroSchedule {

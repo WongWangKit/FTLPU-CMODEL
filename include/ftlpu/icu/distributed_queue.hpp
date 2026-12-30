@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 
 #include "ftlpu/c2c/icu_instruction.hpp"
 #include "ftlpu/icu/instruction.hpp"
@@ -447,6 +448,8 @@ public:
         if (active_macro_storage_)
             for (auto& context : *active_macro_storage_) context.reset();
         active_macro_count_ = 0;
+        active_slots_ = 0;
+        next_macro_issue_ = SIZE_MAX;
         macro_remaining_points_ = 0;
         peak_active_macros_ = 0;
         synchronized_instruction_.reset();
@@ -1034,12 +1037,58 @@ public:
         }
     }
 
-    std::optional<FuncInstruction> dispatch_next()
+    // Empty physical queues have no fetch, decoder, or event to advance.
+    // Preserve the logical clock and never bypass an armed control.
+    bool can_advance_empty() const {
+        if (task_owned_ || raw_macro_mode_ || !raw_imem_.empty() || !imem_.empty() ||
+            !pending_mem_macros_.empty() || !synchronized_notifications_.empty() ||
+            synchronized_instruction_ || !iq_.empty() || !pending_fetches_.empty() ||
+            !queue_controls_.done() || active_macro_count_) return false;
+        return true;
+    }
+    void fast_empty_edge(bool enabled) {
+        notify_emitted_ = false;
+        last_trace_.cycle = cycle_;
+        last_trace_.action = enabled ? IcuQueueAction::Idle : IcuQueueAction::ProgramPaused;
+        cycle_ += enabled;
+    }
+
+    // A quiet queue has neither a control operation nor a fetch in flight.
+    // Stop before the first issue, including simultaneous issue conflicts.
+    std::size_t quiet_edges(std::size_t limit) const {
+        if (task_owned_ || notify_emitted_ || !synchronized_notifications_.empty() ||
+            !pending_mem_macros_.empty()) return 0;
+        limit = queue_controls_.quiet_edges(cycle_, limit);
+        if (!limit) return 0;
+        if (!raw_macro_mode_) return done() && !nop_remaining_ && !repeat_remaining_ ? limit : 0;
+        if (!configured_ || !macro_decoder_) return 0;
+        limit = macro_decoder_->quiet_edges(cycle_, limit);
+        if (cycle_ < queue_control_end_cycle_)
+            limit = std::min(limit, static_cast<std::size_t>(queue_control_end_cycle_ - cycle_ - 1));
+        if (!active_macro_count_) return limit;
+        return next_macro_issue_ > cycle_ ? std::min(limit, next_macro_issue_ - cycle_) : 0;
+    }
+    void advance_quiet(std::size_t n) {
+        last_trace_ = {};
+        cycle_ += n;
+        last_trace_.cycle = cycle_ - 1;
+        last_trace_.action = raw_macro_mode_ ? IcuQueueAction::MacroWait : IcuQueueAction::Idle;
+        if (raw_macro_mode_) {
+            macro_decoder_->advance_quiet(n, active_macro_count_);
+            queue_control_physical_cycles_ += n;
+        }
+    }
+
+    std::optional<FuncInstruction> dispatch_next(std::size_t* batched = nullptr)
     {
         if(task_owned_ && !task_running_) {
             notify_emitted_=false;begin_trace(IcuQueueAction::ProgramPaused);finish_trace();return std::nullopt;
         }
-        auto result=tick();
+        if (batched && can_advance_empty()) {
+            fast_empty_edge(true);
+            return std::nullopt;
+        }
+        auto result=tick(batched);
         if constexpr(std::is_same_v<FuncInstruction,MemInstruction>) {
             if(result && task_output_queue_ && result->opcode==MemOpcode::Write) {
                 result->expert_task_generation=task_parameters_.generation;result->expert_task_id=task_parameters_.task_id;
@@ -1136,10 +1185,10 @@ public:
         ++cycle_;
     }
 
-    std::optional<FuncInstruction> tick()
+    std::optional<FuncInstruction> tick(std::size_t* batched = nullptr)
     {
         ensure_configured();
-        if (raw_macro_mode_) return tick_raw_macro();
+        if (raw_macro_mode_) return tick_raw_macro(batched);
         notify_emitted_ = false;
         begin_trace(IcuQueueAction::Idle);
         commit_ready_fetch();
@@ -2042,7 +2091,7 @@ private:
             decoded->record_index, decoded->admission_cycle);
     }
 
-    std::optional<FuncInstruction> tick_raw_macro()
+    std::optional<FuncInstruction> tick_raw_macro(std::size_t* batched)
     {
         notify_emitted_ = false;
         begin_trace(IcuQueueAction::MacroWait);
@@ -2082,10 +2131,13 @@ private:
         // Contexts visible at the beginning of the cycle may issue. A context
         // decoded in this cycle is written afterwards and becomes visible on
         // the next cycle, matching a one-write-port context RAM without bypass.
-        auto result = issue_active_macro();
-        accept_decoded_macro(macro_decoder_->tick(
-            cycle_, active_macro_count_, MacroContextDepth,
-            earliest_active_macro_release_cycle()), true);
+        auto result = issue_active_macro(batched);
+        if (batched && macro_decoder_->quiet_edges(cycle_, 1))
+            macro_decoder_->advance_quiet(1, active_macro_count_);
+        else
+            accept_decoded_macro(macro_decoder_->tick(
+                cycle_, active_macro_count_, MacroContextDepth,
+                earliest_active_macro_release_cycle()), true);
 
         finish_trace();
         queue_controls_.end_cycle();
@@ -2924,6 +2976,12 @@ private:
         PackedActiveMacro payload{};
         std::size_t pc{0};
         std::size_t admission_cycle{0};
+        // Host lookahead for this one admitted context. Never represents
+        // extra hardware queue capacity or cross-context issue bandwidth.
+        std::vector<std::pair<std::uint32_t, FuncInstruction>> batch{};
+        std::size_t cursor{};
+        bool final_batch{};
+        std::size_t release{};
 
         bool valid() const noexcept
         {
@@ -2932,12 +2990,13 @@ private:
 
         std::size_t issue_cycle() const
         {
+            if (cursor < batch.size()) return batch[cursor].first;
             return ActiveMacroCodec::issue_cycle(payload);
         }
 
         std::size_t release_cycle() const
         {
-            return ActiveMacroCodec::release_cycle(payload);
+            return release;
         }
 
         void reset() noexcept
@@ -2945,6 +3004,9 @@ private:
             payload = {};
             pc = 0;
             admission_cycle = 0;
+            batch.clear();
+            cursor = 0;
+            final_batch = false;
         }
     };
 
@@ -2976,27 +3038,51 @@ private:
             macro.schedule, macro.instruction);
         macro_remaining_points_ += macro.schedule.inner_count
             * macro.schedule.outer_count;
-        *slot = ActiveMacroSlot{
-            std::move(payload), pc, admission_cycle};
+        // A retired slot keeps its lookahead allocation. Reuse that
+        // storage when the physical slot is admitted again.
+        slot->reset();
+        slot->payload = std::move(payload);
+        slot->pc = pc;
+        slot->admission_cycle = admission_cycle;
+        if constexpr (MacroContextDepth <= 64)
+            active_slots_ |= std::uint64_t{1} << (slot - active_macro_storage_->begin());
+        slot->release = ActiveMacroCodec::release_cycle(slot->payload);
+        next_macro_issue_ = std::min(next_macro_issue_, slot->issue_cycle());
         ++active_macro_count_;
         peak_active_macros_ = std::max(
             peak_active_macros_, active_macro_count_);
     }
 
-    std::optional<FuncInstruction> issue_active_macro()
+    std::uint64_t active_slots_{};
+    std::size_t next_macro_issue_{SIZE_MAX};
+    std::optional<FuncInstruction> issue_active_macro(std::size_t* batched)
     {
-        if (active_macro_count_ == 0) {
+        if (active_macro_count_ == 0 || (batched && next_macro_issue_ > cycle_)) {
             last_trace_.action = IcuQueueAction::MacroWait;
             return std::nullopt;
         }
         std::optional<std::size_t> selectedSlot;
-        for (std::size_t slot = 0; slot < MacroContextDepth; ++slot) {
+        next_macro_issue_ = SIZE_MAX;
+        auto slots = active_slots_;
+        for (std::size_t next = 0; next < MacroContextDepth;) {
+            std::size_t slot;
+            if constexpr (MacroContextDepth <= 64) {
+                if (batched) {
+                    if (!slots) break;
+                    slot = std::countr_zero(slots);
+                    slots &= slots - 1;
+                } else slot = next++;
+            } else slot = next++;
             const auto& active = (*active_macro_storage_)[slot];
             if (!active.valid()) continue;
-            if (active.issue_cycle() < cycle_)
+            const auto issue = active.issue_cycle();
+            if (issue < cycle_)
                 throw StaticScheduleError(
                     "ICU macro expansion missed an issue cycle");
-            if (active.issue_cycle() != cycle_) continue;
+            if (issue != cycle_) {
+                next_macro_issue_ = std::min(next_macro_issue_, issue);
+                continue;
+            }
             if (selectedSlot.has_value())
                 throw StaticScheduleError(
                     "overlapping ICU macros issue on the same queue cycle");
@@ -3008,8 +3094,28 @@ private:
             return std::nullopt;
         }
         auto& dueSlot = (*active_macro_storage_)[*selectedSlot];
-        auto due = ActiveMacroCodec::unpack(dueSlot.payload);
-        auto result = due.instruction;
+        FuncInstruction result;
+        bool complete;
+        if (batched) {
+            if (dueSlot.cursor == dueSlot.batch.size()) {
+                dueSlot.batch.clear();
+                dueSlot.cursor = 0;
+                auto state = ActiveMacroCodec::unpack(dueSlot.payload);
+                do {
+                    dueSlot.batch.emplace_back(state.next_issue_cycle, state.instruction);
+                    dueSlot.final_batch = ActiveMacroCodec::advance_after_issue(state);
+                } while (!dueSlot.final_batch && dueSlot.batch.size() < 32);
+                if (!dueSlot.final_batch) dueSlot.payload = ActiveMacroCodec::pack(state);
+            }
+            if (dueSlot.cursor) ++*batched;
+            result = dueSlot.batch[dueSlot.cursor++].second;
+            complete = dueSlot.final_batch && dueSlot.cursor == dueSlot.batch.size();
+        } else {
+            auto due = ActiveMacroCodec::unpack(dueSlot.payload);
+            result = due.instruction;
+            complete = ActiveMacroCodec::advance_after_issue(due);
+            if (!complete) dueSlot.payload = ActiveMacroCodec::pack(due);
+        }
         last_dispatched_ = result;
         last_dispatched_pc_ = dueSlot.pc;
         last_trace_.issue_pc = dueSlot.pc;
@@ -3017,17 +3123,16 @@ private:
         ++issued_count_;
         --macro_remaining_points_;
 
-        const bool complete = ActiveMacroCodec::advance_after_issue(due);
-        if (!complete) {
-            dueSlot.payload = ActiveMacroCodec::pack(due);
-        } else if (raw_macro_mode_ && static_cast<bool>(macro_decoder_)) {
+        if (complete && raw_macro_mode_ && static_cast<bool>(macro_decoder_)) {
             macro_decoder_->record_context_completion(
                 dueSlot.admission_cycle, cycle_);
         }
         if (complete) {
+            if constexpr (MacroContextDepth <= 64)
+                active_slots_ &= ~(std::uint64_t{1} << *selectedSlot);
             dueSlot.reset();
             --active_macro_count_;
-        }
+        } else next_macro_issue_ = std::min(next_macro_issue_, dueSlot.issue_cycle());
         return result;
     }
 
@@ -3035,7 +3140,8 @@ private:
     {
         // Active Context RAM is shallow in hardware; this models the parallel
         // minimum reduction across its statically known release-cycle fields.
-        if (active_macro_count_ == 0) return std::nullopt;
+        // Admission consults the release deadline only at full occupancy.
+        if (active_macro_count_ < MacroContextDepth) return std::nullopt;
         std::optional<std::size_t> result;
         for (const auto& active : *active_macro_storage_) {
             if (!active.valid()) continue;

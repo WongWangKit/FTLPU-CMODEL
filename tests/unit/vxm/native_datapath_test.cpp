@@ -65,7 +65,31 @@ void log_latency(unsigned stage, Format format) {
 // The head adds two inputs and subsequent stages forward the result.
 void concurrent_chains(Format format, unsigned chain) {
   const unsigned length = 2u << chain;
-  VxmTile tile;
+  VxmTile tile, timing, segments;
+  const auto step = [&](const VxmTile::Input &input) -> const VxmTile::Output & {
+    const auto &a = tile.tick(input);
+    const auto &b = timing.tick(input, true);
+    std::uint32_t valid = 0;
+    for (unsigned s = 0; s < 32; ++s)
+      if (std::ranges::all_of(input.stream[s], [](auto x) { return x.has_value(); }))
+        valid |= 1u << s;
+    auto edge = input;
+    edge.stream = {};
+    const auto &c = segments.tick_segments(edge, valid & segments.required_mask());
+    check(a.done == c.done && a.fault == c.fault && a.execute_ready == c.execute_ready &&
+          a.configure_ready == c.configure_ready && a.consume == c.consume && a.valid == c.valid &&
+          a.issued_stages == c.issued_stages && a.arithmetic_stages == c.arithmetic_stages &&
+          tile.idle() == segments.idle() && tile.required_mask() == segments.required_mask(),
+          "VXM segment handshake mismatch");
+    check(a.done == b.done && a.fault == b.fault &&
+          a.configure_ready == b.configure_ready && a.execute_ready == b.execute_ready &&
+          a.issued_stages == b.issued_stages && a.arithmetic_stages == b.arithmetic_stages &&
+          a.valid == b.valid && a.consume == b.consume && tile.idle() == timing.idle() &&
+          tile.required_streams() == timing.required_streams(), "Fast VXM edge mismatch");
+    for (unsigned s = 0; s < 16; ++s)
+      check(bool(a.tail[s]) == bool(b.tail[s]), "Fast VXM tail mismatch");
+    return a;
+  };
   VxmTile::Input in;
   auto &cfg = in.configure.emplace();
   cfg.global.chain = chain;
@@ -74,10 +98,10 @@ void concurrent_chains(Format format, unsigned chain) {
   cfg.active.fill(true);
   for (unsigned h = 0; h < 8; h += length)
     cfg.words[h] = unsigned(VxmOperation::Add);
-  check(!tile.tick(in).fault && tile.tick({}).execute_ready, "pair config");
+  check(!step(in).fault && step({}).execute_ready, "pair config");
   in = {};
   in.execute = true;
-  check(!tile.tick(in).fault, "pair launch");
+  check(!step(in).fault, "pair launch");
   const auto raw = [format](float x) {
     return vxmath::narrow(std::bit_cast<std::uint32_t>(x), format);
   };
@@ -89,14 +113,14 @@ void concurrent_chains(Format format, unsigned chain) {
         const float x = 1 + s / 2 + l;
         in.stream[s][l] = std::uint8_t(raw(x) >> (16 * beat + 8 * (s % 2)));
       }
-    const auto &out = tile.tick(in);
+    const auto &out = step(in);
     check(!out.fault, "chain input fault");
     for (unsigned s = 0; s < 32; ++s)
       check(out.consume[s] == (s % (2 * length) < 4), "wrong chain input stream");
   }
   unsigned seen = 0, done = 0;
   for (unsigned c = 0; c < 16 * length && !tile.idle(); ++c) {
-    const auto &out = tile.tick({});
+    const auto &out = step({});
     check(!out.fault, "pair evaluation fault");
     done += out.done;
     const bool emitting = out.valid[length - 2];
@@ -114,6 +138,86 @@ void concurrent_chains(Format format, unsigned chain) {
     seen += emitting;
   }
   check(seen == beats && done == 1 && tile.idle(), "pair drain");
+}
+
+// Incomplete first beat, two resident phases and stalled FP32 output.
+// The accumulator is not visible until the edge after writeback.
+void timed_accumulator() {
+  VxmTile full, fast, segments;
+  unsigned count = 0, done = 0;
+  for (unsigned edge = 0; edge < 48; ++edge) {
+    VxmTile::Input in;
+    if (edge == 0) {
+      auto &c = in.configure.emplace();
+      c.global.compute = Format::Fp32;
+      c.active[0] = c.active[1] = true;
+      c.words[0] = unsigned(VxmOperation::Multiply);
+      c.words[1] = unsigned(VxmOperation::Add) | (3u << 3);
+    }
+    if (edge == 2 || edge == 13) {
+      in.execute = true;
+      in.phase = {edge == 2, edge == 13, true, true, false};
+    }
+    for (auto &stream : in.stream) stream.fill(0);
+    if (edge == 3) in.stream[1][0].reset();
+    in.output_ready.fill(edge >= 24);
+    const auto &a = full.tick(in);
+    const auto &b = fast.tick(in, true);
+    const auto &c = segments.tick_segments(in, segments.required_mask() & (edge == 3 ? ~2u : ~0u));
+    check(a.consume == c.consume && a.valid == c.valid && a.done == c.done &&
+          a.arithmetic_stages == c.arithmetic_stages && !c.fault, "partial segment or stall mismatch");
+    check(!a.fault && !b.fault && a.done == b.done && a.consume == b.consume &&
+          a.valid == b.valid && a.execute_ready == b.execute_ready &&
+          a.issued_stages == b.issued_stages && full.idle() == fast.idle(),
+          "Fast VXM accumulator or output stall mismatch");
+    count += std::popcount(a.arithmetic_stages);
+    done += a.done;
+  }
+  check(count == 8 && done == 1 && full.idle(), "accumulator phases missing");
+}
+
+void timed_feedback() {
+  VxmTile full, fast;
+  unsigned done = 0, emissions = 0;
+  for (unsigned edge = 0; edge < 36; ++edge) {
+    VxmTile::Input in;
+    if (edge == 0 || edge == 15) {
+      auto &c = in.configure.emplace();
+      c.active[0] = c.active[1] = true;
+      // First pair uses immediates. The next pair reads retained feedback.
+      c.words[0] = edge == 0 ? 0x28 : 0x30;
+    }
+    if (edge == 2 || edge == 17) {
+      in.execute = true;
+      in.phase.output = edge == 17;
+    }
+    if (edge != 3) in.immediate[0] = 0;
+    const auto &a = full.tick(in);
+    const auto &b = fast.tick(in, true);
+    check(!a.fault && !b.fault && a.done == b.done && a.valid == b.valid &&
+          a.issued_stages == b.issued_stages && a.execute_ready == b.execute_ready &&
+          full.idle() == fast.idle(), "Fast VXM feedback mismatch");
+    done += a.done;
+    emissions += a.valid[0];
+  }
+  check(done == 2 && emissions == 1 && fast.idle(), "feedback lost at configuration");
+  fast.reset();
+  fast.configure_lut(0, 0, 0, 0, 0x3c00);
+  VxmTile::Input config;
+  auto &c = config.configure.emplace();
+  c.active[0] = c.active[1] = true;
+  c.words[0] = 0x28;
+  c.words[1] = unsigned(VxmOperation::Special0);
+  fast.tick(config, true);
+  fast.tick({}, true);
+  VxmTile::Input launch;
+  launch.execute = true;
+  fast.tick(launch, true);
+  VxmTile::Input op;
+  op.immediate[0] = 0;
+  // Both mirrored stages need the same LUT port. Timing alone cannot
+  // prove that one of the two data-dependent requests can be omitted.
+  reject([&] { for (unsigned edge = 0; edge < 16; ++edge) fast.tick(op, true); });
 }
 
 template<class Word = MemPort::Word>
@@ -165,6 +269,8 @@ int main() try {
     for (unsigned chain = 0; chain < 3; ++chain)
       concurrent_chains(format, chain);
   }
+  timed_accumulator();
+  timed_feedback();
   native_ports();
   schedule();
   std::cout << "VXM native ALU, mirrored chains and program timing passed\n";

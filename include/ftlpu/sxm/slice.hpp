@@ -27,6 +27,10 @@ public:
     const SxmStreamPortMap& ports() const noexcept { return local_.ports(); }
     std::size_t cycle() const noexcept { return local_.cycle(); }
     bool idle() const noexcept { return local_.idle() && (!fifo_ || fifo_->idle()); }
+    void advance_idle(std::size_t n) {
+        if (!idle()) throw std::logic_error("cannot skip active SXM");
+        local_.cycle_ += n;
+    }
     void reset() {
         local_.reset();
         if (fifo_) fifo_ = std::make_unique<SxmFifoTranspose>();

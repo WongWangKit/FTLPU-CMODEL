@@ -211,6 +211,7 @@ private:
 public:
     void reset_execution_state()
     {
+        quiet_cycles_ = 0;
         requests_.clear();
         active_.clear();
         read_completions_.clear();
@@ -242,6 +243,45 @@ public:
     }
     bool drained() const noexcept {
         return idle() && read_completions_.empty() && write_completions_.empty();
+    }
+    // No DDR command or data arbitration is observable before the
+    // earliest registered response. Unscheduled commands and writes
+    // always use the full bank/port arbitration path.
+    std::size_t quiet_edges(std::size_t limit) const noexcept {
+        if (!config_.bank_timing || !requests_.empty()) return 0;
+        if (limit > 1 && config_.refresh_cycles) {
+            const std::size_t interval = config_.refresh_interval;
+            for (auto offset : {interval, interval / 2})
+                limit = std::min(limit, interval - (cycle_ % interval + interval - offset) % interval);
+        }
+        for (const auto& a : active_) {
+            if (!a.scheduled || a.write() || a.due <= cycle_) return 0;
+            limit = std::min(limit, a.due - cycle_);
+        }
+        for (const auto& b : responses_) {
+            if (b.due <= cycle_) return 0;
+            limit = std::min(limit, b.due - cycle_);
+        }
+        return limit;
+    }
+    bool response_pending() const noexcept {
+        return !read_completions_.empty() || !write_completions_.empty() || !grants_.empty();
+    }
+    void advance_quiet(std::size_t n) {
+        if (!n || quiet_edges(n) != n) throw std::logic_error("skipped DDR arbitration");
+        last_beat_.reset();
+        grants_.clear();
+        accepted_.fill(false);
+        // Age the bandwidth phase and perform refresh, even if every
+        // port is asleep. Unused channel credits may never accumulate.
+        banks_.advance_quiet(cycle_ + 1, cycle_ + n, config_);
+        cycle_ += n;
+        quiet_cycles_ += n;
+    }
+    std::uint64_t quiet_cycles() const noexcept { return quiet_cycles_; }
+    void tick_events() {
+        if (quiet_edges(1)) advance_quiet(1);
+        else tick();
     }
     const std::optional<BeatTrace>& last_beat() const noexcept
     {
@@ -867,6 +907,7 @@ private:
     std::optional<BeatTrace> last_beat_{};
     RequestId next_request_id_{1};
     std::size_t cycle_{0};
+    std::uint64_t quiet_cycles_{};
     std::uint64_t bandwidth_remainder_{0};
     std::size_t round_robin_cursor_{0};
     std::uint64_t read_bytes_transferred_{0};

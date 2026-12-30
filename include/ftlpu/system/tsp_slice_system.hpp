@@ -18,10 +18,12 @@
 #include "ftlpu/system/hardware_configuration.hpp"
 #include "ftlpu/system/icu.hpp"
 #include "ftlpu/system/stream_topology_builder.hpp"
+#include "ftlpu/system/unit_activity.hpp"
 #include "ftlpu/vxm/slice.hpp"
 #include <algorithm>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -55,9 +57,21 @@ public:
         bool capture_mem_trace{false};
     };
 
-    explicit TspSliceSystem(SystemHardwareConfiguration hardware = {})
+    // Only the fixed, compiled wiring is shared. Route selections belong to
+    // the individual chip. A slot is checked out by move (never by alias).
+    using Fabrics = std::array<StreamRegisterFabric, hw::kHemispheres>;
+    class StreamWorkspace {
+        friend class TspSliceSystem;
+        std::optional<Fabrics> slots_[2];
+        std::size_t hits_[2]{};
+    public:
+        std::size_t hits(bool fast) const noexcept { return hits_[fast]; }
+    };
+
+    explicit TspSliceSystem(SystemHardwareConfiguration hardware = {},
+                            bool fast = false, StreamWorkspace* workspace = nullptr)
         : hardware_configuration_(hardware)
-        , stream_layout_(make_configured_stream_layout())
+        , stream_layout_(configured_layout())
         , active_stream_routes_ {
             stream_layout_.topology.default_route_selection(),
             stream_layout_.topology.default_route_selection(),
@@ -66,10 +80,7 @@ public:
             MemArrayModel(stream_layout_.mem_ports),
             MemArrayModel(stream_layout_.mem_ports),
         }
-        , streams_ {
-            StreamRegisterFabric(stream_layout_.topology.column_count()),
-            StreamRegisterFabric(stream_layout_.topology.column_count()),
-        }
+        , streams_(acquire_fabrics(fast, workspace))
         , sxms_ {
             SxmSlice(stream_layout_.sxm_ports, SystemHardwareConfiguration::sxm_transpose_architecture),
             SxmSlice(stream_layout_.sxm_ports, SystemHardwareConfiguration::sxm_transpose_architecture),
@@ -95,6 +106,15 @@ public:
             }
         }
         configure_hardware(hardware_configuration_);
+        if (fast) enable_fast_timing();
+    }
+
+    // The caller must discard this chip immediately after return. No loader,
+    // memory contents, queue, callback or activity record survives the call.
+    void recycle_streams(StreamWorkspace& workspace) && {
+        require_phase(CyclePhase::Idle, "recycling stream storage");
+        for (auto& fabric : streams_) fabric.reset();
+        workspace.slots_[fast_].emplace(std::move(streams_));
     }
 
     void configure_hardware(SystemHardwareConfiguration hardware)
@@ -372,22 +392,112 @@ public:
         tick(sinks);
     }
 
+    // Select once on a fresh device: Fast storage contains timing tokens
+    // and must never become the input to a numerical invocation.
+    void enable_fast_timing() {
+        if (cycle_ || fast_) throw std::logic_error("Fast requires a fresh chip");
+        for (auto& mxm : mxms_) mxm.enable_timing();
+        icu_.enable_event_dispatch();
+        for (auto& mem : mems_) mem.enable_bank_events();
+        for (auto& fabric : streams_) fabric.enable_segment_events();
+        fast_ = true;
+    }
+    bool fast_timing() const noexcept { return fast_; }
+    void start_unit_activity() {
+        activity_ = {};
+        ready_activity_ = {};
+        collecting_activity_ = true;
+    }
+    void mark_output_ready() {
+        if (collecting_activity_) ready_activity_ = activity_;
+    }
+    const UnitActivity& ready_activity() const noexcept { return ready_activity_; }
+
+    // Host-side attribution only. Never consulted for scheduling or readiness.
+    struct HostProfile {
+        using Clock = std::chrono::steady_clock;
+        bool enabled{};
+        std::uint64_t ticks{}, dispatch_ns{}, routing_ns{}, mxm_ns{}, vxm_ns{},
+            commit_ns{}, loader_ns{}, ddr_ns{}, mxm_idle_entry_ns{}, vxm_idle_entry_ns{},
+            mxm_idle_entries{}, vxm_idle_entries{};
+        // Subintervals of commit_ns, summed across both hemispheres.
+        std::uint64_t mem_ns{}, sxm_ns{}, c2c_ns{}, routes_ns{}, fabric_ns{}, end_ns{};
+
+        static std::uint64_t lap(Clock::time_point& start) {
+            const auto now = Clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start);
+            start = now;
+            return elapsed.count();
+        }
+    };
+
+    void enable_host_profile(bool enabled = true) { host_profile_ = HostProfile{enabled}; }
+    const HostProfile& host_profile() const noexcept { return host_profile_; }
+
     void tick(LogSinks sinks)
     {
+        auto& p = host_profile_;
+        HostProfile::Clock::time_point mark{};
+        if (p.enabled) {
+            ++p.ticks;
+            mark = HostProfile::Clock::now();
+        }
         begin_cycle_phase(sinks);
         dispatch_phase(sinks);
+        if (collecting_activity_) observe_busy();
+        if (p.enabled) p.dispatch_ns += HostProfile::lap(mark);
         if (compute_frozen_) {
             // Leave command inputs, MAC/ACC, LUT pipelines, column delays
             // and all tile-local clocks at precisely the edge before C.
             for (auto& fabric : streams_) fabric.hold_compute_cells();
             phase_ = CyclePhase::VxmEvaluated;
         } else {
-            routing_phase(sinks.icu);
+            if (!fast_ || !icu_.routing_iq().done() || !icu_.routing_descriptors().empty())
+                routing_phase(sinks.icu);
+            bool mxmIdle = false, vxmIdle = false;
+            if (p.enabled) {
+                p.routing_ns += HostProfile::lap(mark);
+                // An idle pipeline can accept new work on this edge. These
+                // buckets are not a bound on safely skippable cycles.
+                mxmIdle = std::all_of(mxms_.begin(), mxms_.end(),
+                    [](const auto& unit) { return unit.idle(); });
+                vxmIdle = vxm_.idle();
+                mark = HostProfile::Clock::now();
+            }
             mxm_phase(sinks);
+            if (p.enabled) {
+                const auto ns = HostProfile::lap(mark);
+                p.mxm_ns += ns;
+                if (mxmIdle) { ++p.mxm_idle_entries; p.mxm_idle_entry_ns += ns; }
+            }
             vxm_phase(sinks);
+            if (p.enabled) {
+                const auto ns = HostProfile::lap(mark);
+                p.vxm_ns += ns;
+                if (vxmIdle) { ++p.vxm_idle_entries; p.vxm_idle_entry_ns += ns; }
+            }
+        }
+        if (collecting_activity_) {
+            if (!compute_frozen_) {
+                for (std::size_t i=0; i<mxms_.size(); ++i) {
+                    const auto& compute = mxms_[i].core().output().compute;
+                    activity_.observe(activity_.compute[i], !compute.empty() && bool(compute.front()));
+                }
+                const auto stages = vxm_.arithmetic_stages(0);
+                for (auto bits = stages; bits; bits &= bits - 1) {
+                    const auto stage = static_cast<std::size_t>(std::countr_zero(bits));
+                    if (stage < activity_.arithmetic.size()) activity_.observe(activity_.arithmetic[stage], true);
+                }
+            }
+            ++activity_.ticks;
         }
         mem_sxm_commit_phase(sinks);
+        const auto endStart = p.enabled ? HostProfile::Clock::now() : HostProfile::Clock::time_point{};
         end_cycle_phase();
+        if (p.enabled) {
+            p.commit_ns += HostProfile::lap(mark);
+            p.end_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(mark - endStart).count();
+        }
     }
 
     // Per-program opt-in. The runtime selects the mixed native ABI. As with
@@ -401,6 +511,7 @@ public:
     }
 
     bool compute_frozen() const noexcept { return compute_frozen_; }
+
 
     std::size_t cycle() const
     {
@@ -503,6 +614,7 @@ public:
         for (auto& sxm : sxms_) sxm.reset();
         for (auto& mxm : mxms_) mxm.reset();
         icu_.reset();
+        icu_.reset_batch_statistics();
         for (auto& counts : passive_bridge_transfer_counts_) counts.fill(0);
         for (auto& cycles : last_passive_bridge_cycles_) cycles.fill(0);
         loads_={};
@@ -732,6 +844,18 @@ private:
         phase_ = CyclePhase::Dispatched;
     }
 
+    void observe_busy() {
+        for (std::size_t i=0; i<mxms_.size(); ++i)
+            activity_.observe(activity_.mxm[i], mxms_[i].occupied());
+        activity_.observe(activity_.vxm, !vxm_.idle());
+        for (std::size_t h=0; h<hw::kHemispheres; ++h) {
+            activity_.observe(activity_.mem[h], !mems_[h].idle());
+            activity_.observe(activity_.sxm[h], !sxms_[h].idle());
+            activity_.observe(activity_.sr[h], !streams_[h].empty());
+            activity_.observe(activity_.dma[h], c2c_dmas_[h] && !c2c_dmas_[h]->drained());
+        }
+    }
+
     void mxm_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::Dispatched, "evaluating MXM");
@@ -742,17 +866,28 @@ private:
     void vxm_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::MxmEvaluated, "evaluating VXM");
-        vxm_.prepare_cycle();
-        transfer_mem_edges_to_vxm(sinks);
-        vxm_.tick(sinks.vxm, sinks.vxm_log_tile);
-        vxm_.consume_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
-        transfer_vxm_to_mem_edges(sinks);
+        if (fast_ && vxm_.idle()) vxm_.advance_idle(1);
+        else {
+            vxm_.prepare_cycle(fast_);
+            transfer_mem_edges_to_vxm(sinks);
+            vxm_.tick(sinks.vxm, sinks.vxm_log_tile, fast_);
+            vxm_.consume_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
+            transfer_vxm_to_mem_edges(sinks);
+        }
         for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
             auto& iq = icu_.quantize_iq(static_cast<Hemisphere>(h));
-            auto command = icu_.compute_enabled() ? iq.dispatch_next() : std::nullopt;
+            const auto dispatch = [&](auto& queue) {
+                if (fast_ && queue.can_advance_empty()) {
+                    queue.fast_empty_edge(true);
+                    return decltype(queue.dispatch_next()){};
+                }
+                return queue.dispatch_next();
+            };
+            auto command = icu_.compute_enabled() ? dispatch(iq) : std::nullopt;
             auto& scale_iq = icu_.quant_scale_iq(static_cast<Hemisphere>(h));
-            auto load = icu_.compute_enabled() ? scale_iq.dispatch_next() : std::nullopt;
-            quantizers_[h].tick(streams_[h], stream_layout_.vxm_input.column, command, load);
+            auto load = icu_.compute_enabled() ? dispatch(scale_iq) : std::nullopt;
+            if (fast_ && !command && !load && quantizers_[h].idle()) quantizers_[h].advance_idle(1);
+            else quantizers_[h].tick(streams_[h], stream_layout_.vxm_input.column, command, load, fast_);
         }
         transfer_unconsumed_streams_across_vxm(sinks);
         phase_ = CyclePhase::VxmEvaluated;
@@ -770,19 +905,44 @@ private:
                 }
 
                 const bool trace = sinks.mem != nullptr || sinks.capture_mem_trace;
+                auto& p = host_profile_;
+                HostProfile::Clock::time_point mark{};
+                if (p.enabled) mark = HostProfile::Clock::now();
                 if (compute_frozen_) {
                     mems_[hemisphere].evaluate_transport_only(fabric, trace);
                 } else {
                     mems_[hemisphere].evaluate(fabric, trace);
-                    sxms_[hemisphere].evaluate(fabric);
+                }
+                if (p.enabled) p.mem_ns += HostProfile::lap(mark);
+                if (!compute_frozen_) {
+                    if (fast_ && sxms_[hemisphere].idle()) sxms_[hemisphere].advance_idle(1);
+                    else sxms_[hemisphere].evaluate(fabric);
+                    if (p.enabled) p.sxm_ns += HostProfile::lap(mark);
                 }
                 loads_[hemisphere].commit(mems_[hemisphere], cycle_);
+                if (p.enabled) p.mem_ns += HostProfile::lap(mark);
                 if (has_c2c(static_cast<Hemisphere>(hemisphere))) {
                     evaluate_c2c(hemisphere, fabric);
+                    if (p.enabled) p.c2c_ns += HostProfile::lap(mark);
                 }
-                stream_layout_.topology.stage_active_routes(
-                    fabric, active_stream_routes_[hemisphere]);
+                const auto& selection = active_stream_routes_[hemisphere];
+                if (fast_) {
+                    auto& cache = routes_[hemisphere];
+                    if (cache.destinations.empty() || cache.version != selection.version()) {
+                        const auto links = stream_layout_.topology.active_links(selection);
+                        cache.destinations.assign(fabric.column_count(), {});
+                        for (const auto& link : links)
+                            cache.destinations.at(link.source_column)[link.direction == StreamDirection::West]
+                                .push_back(link.destination_column);
+                        cache.version = selection.version();
+                    }
+                    fabric.stage_live_links(cache.destinations);
+                } else {
+                    stream_layout_.topology.stage_active_routes(fabric, selection);
+                }
+                if (p.enabled) p.routes_ns += HostProfile::lap(mark);
                 fabric.commit_cycle();
+                if (p.enabled) p.fabric_ns += HostProfile::lap(mark);
 
                 if (sinks.mem != nullptr) {
                     mems_[hemisphere].log_cycle(
@@ -815,7 +975,11 @@ private:
              ++hemisphere) {
             auto* dma = c2c_dmas_[hemisphere];
             if (dma == nullptr) continue;
-            dma->tick();
+#if FTLPU_DETAILED_DMA
+            if (fast_) dma->tick_events();
+            else
+#endif
+                dma->tick();
             bool internal_weight_completion=false;
             if (const auto tag = dma->take_completion_sync_tag()) {
                 internal_weight_completion=expert_weights_.matches(hemisphere,*tag);
@@ -838,7 +1002,8 @@ private:
     {
         auto& endpoint = c2cs_[hemisphere];
 
-        if (c2c_dmas_[hemisphere] != nullptr) {
+        if (c2c_dmas_[hemisphere] != nullptr &&
+            (!fast_ || !endpoint->tx().idle() || !endpoint->rx().idle())) {
             endpoint->tx().evaluate(fabric, *c2c_dmas_[hemisphere]);
             while (const auto request =
                        endpoint->tx().take_mem_read_request()) {
@@ -1003,7 +1168,7 @@ private:
     void transfer_mem_edges_to_vxm(LogSinks sinks)
     {
         if (!vxm_.topk().active()) {
-            vxm_.read_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction);
+            vxm_.read_streams(streams_, stream_layout_.vxm_input.column, stream_layout_.vxm_input.direction, fast_);
             return;
         }
         for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
@@ -1112,15 +1277,21 @@ private:
             const auto source_index = transfer.source_fabric;
             const auto destination_index = transfer.destination_fabric;
             const auto source = static_cast<Hemisphere>(source_index);
+            const auto& source_fabric = streams_[source_index];
+            if (fast_ && !source_fabric.may_forward_from(transfer.source.column)) continue;
             auto destination = StreamOutputPort(
                 streams_[destination_index],
                 transfer.destination.column,
                 transfer.destination.direction,
                 transfer.name);
-            const auto& source_fabric = streams_[source_index];
+
             for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-                for (std::size_t stream = 0;
-                     stream < hw::kStreamsPerDirection; ++stream) {
+                const bool sparse = fast_ && hw::kStreamsPerDirection <= 64;
+                auto live = sparse ? source_fabric.live_streams(transfer.source.column,
+                    tile, transfer.source.direction) : 0;
+                for (std::size_t next = 0; sparse ? live != 0 : next < hw::kStreamsPerDirection;) {
+                    const std::size_t stream = sparse ? std::countr_zero(live) : next++;
+                    if (sparse) live &= live - 1;
                     // The VXM output and passive bypass share one boundary
                     // mux.  A result produced in this cycle owns its output
                     // byte; an unrelated value on the same numbered input
@@ -1151,7 +1322,7 @@ private:
                         continue;
                     }
 
-                    if (!source_fabric.segment_available_for_forwarding(
+                    if (!sparse && !source_fabric.segment_available_for_forwarding(
                             transfer.source.column, tile, stream_id)) continue;
 
                     for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -1199,6 +1370,10 @@ private:
                     "VXM output");
                 for (std::size_t byte = 0; byte < output.byte_count; ++byte) {
                     const auto stream = output.stream + byte;
+                    if (fast_) {
+                        stream_output.write_payload_segment(tile, stream, {});
+                        continue;
+                    }
                     for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
                         stream_output.write_cell(
                             tile, lane, stream,
@@ -1324,7 +1499,21 @@ private:
     std::optional<RoutingInstruction> routing_pending_{};
     std::size_t routing_descriptor_due_{};
     SystemHardwareConfiguration hardware_configuration_{};
-    StreamLayout stream_layout_;
+    static const StreamLayout& configured_layout() {
+        static const auto layout = make_configured_stream_layout();
+        return layout;
+    }
+    static Fabrics acquire_fabrics(bool fast, StreamWorkspace* workspace) {
+        if (workspace && workspace->slots_[fast]) {
+            auto result = std::move(*workspace->slots_[fast]);
+            workspace->slots_[fast].reset();
+            ++workspace->hits_[fast];
+            return result;
+        }
+        const auto columns = configured_layout().topology.column_count();
+        return {StreamRegisterFabric(columns, fast), StreamRegisterFabric(columns, fast)};
+    }
+    const StreamLayout& stream_layout_;
     std::array<StreamTopology::RouteSelection, hw::kHemispheres>
         active_stream_routes_;
     std::array<MemArrayModel, hw::kHemispheres> mems_;
@@ -1332,6 +1521,47 @@ private:
     VxmSlice vxm_{};
     std::array<rtl::ActivationQuantizer, hw::kHemispheres> quantizers_;
     std::array<SxmSlice, hw::kHemispheres> sxms_;
+#if FTLPU_DETAILED_DMA
+    bool quiet_load() const {
+        return icu_.quiet_loading() && quiet_datapath();
+    }
+    bool quiet_datapath() const {
+        if (!fast_ || phase_ != CyclePhase::Idle || !program_resources_drained() ||
+            !vxm_.command_ready()) return false;
+        for (const auto& side : peers_)
+            for (const auto& port : side) if (port.endpoint) return false;
+        for (auto* dma : c2c_dmas_) if (!dma || !dma->awaiting_response()) return false;
+        return true;
+    }
+
+    // Only the loader owns the bus. No instruction can launch on these edges.
+    void advance_quiet_load(std::size_t n) {
+        icu_.advance_quiet_load(n);
+        advance_empty_datapath(n);
+    }
+    void advance_empty_datapath(std::size_t n) {
+        vxm_.advance_idle(n);
+        for (std::size_t h = 0; h < hw::kHemispheres; ++h) {
+            mems_[h].advance_empty(n);
+            streams_[h].advance_empty(n);
+            sxms_[h].advance_idle(n);
+            quantizers_[h].advance_idle(n);
+            c2c_dmas_[h]->advance_wait(n);
+        }
+        cycle_ += n;
+        if (collecting_activity_) activity_.ticks += n;
+        if (host_profile_.enabled) host_profile_.ticks += n;
+    }
+#endif
+    friend class C2cDmaSystem;
+    HostProfile host_profile_{};
+    bool fast_{}, collecting_activity_{};
+    UnitActivity activity_{}, ready_activity_{};
+    struct RouteCache {
+        std::size_t version{};
+        StreamRegisterFabric::Destinations destinations;
+    };
+    std::array<RouteCache, hw::kHemispheres> routes_{};
     std::array<Mxm, kMxmCount> mxms_{};
     InstructionControlUnit icu_{};
     bool compute_hold_enabled_{false};

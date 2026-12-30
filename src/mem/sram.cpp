@@ -55,8 +55,13 @@ StreamPayloadTileSegment Sram::read_segment(std::size_t tile, std::size_t row) c
     const auto byte_offset = tile_byte_offset(tile);
     check_row(row);
     StreamPayloadTileSegment result{};
-    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-        result[lane] = byte(row, byte_offset + lane);
+    const auto base = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    if constexpr (kPageBytes % kBytesPerTileSegment == 0) {
+        if (const auto& page = pages_[base / kPageBytes])
+            std::copy_n(page->data() + base % kPageBytes, result.size(), result.data());
+    } else {
+        for (std::size_t lane = 0; lane < result.size(); ++lane)
+            result[lane] = byte(row, byte_offset + lane);
     }
     return result;
 }
@@ -68,8 +73,15 @@ void Sram::write_segment(
 {
     const auto byte_offset = tile_byte_offset(tile);
     check_row(row);
-    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-        set_byte(row, byte_offset + lane, values[lane]);
+    const auto base = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    if constexpr (kPageBytes % kBytesPerTileSegment == 0) {
+        const auto page = base / kPageBytes;
+        if (!pages_[page] && std::all_of(values.begin(), values.end(), [](auto b) { return !b; }))
+            return;
+        std::copy(values.begin(), values.end(), ensure_page(page).data() + base % kPageBytes);
+    } else {
+        for (std::size_t lane = 0; lane < values.size(); ++lane)
+            set_byte(row, byte_offset + lane, values[lane]);
     }
 }
 

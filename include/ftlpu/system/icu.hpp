@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <set>
 
 #include "ftlpu/c2c/dma.hpp"
@@ -494,6 +495,13 @@ public:
     bool program_queues_done() const {
         bool done=common_barriers_.done() && native_vxm_queue_.done();
         for (const auto& q : native_mxm_queues_) done &= q.done();
+        if (event_dispatch_) {
+            if (!done) return false;
+            for (const auto& q : c2c_dma_queues_) if (!q.done()) return false;
+            for (const auto& q : c2c_rx_queues_) if (!q.done()) return false;
+            for (const auto& q : c2c_tx_queues_) if (!q.done()) return false;
+            for (const auto& q : mem_queues_) if (!q.done()) return false;
+        }
         const_cast<InstructionControlUnit*>(this)->for_each_program_queue([&](const auto& q){done &= q.done();});
         for(const auto& packet:pending_c2c_dma_raw_words_) done &= !packet.has_value();
         return done;
@@ -773,6 +781,7 @@ public:
     MemIcu& mem_transport_iq(std::size_t queue)
     {
         check_mem_queue(queue);
+        materialize_mem(queue);
         if (mem_transport_queues_.empty())
             mem_transport_queues_ = std::vector<MemIcu>(kMemQueues);
         return mem_transport_queues_[queue];
@@ -1233,6 +1242,68 @@ public:
         throw std::logic_error("unknown tagged ICU location kind");
     }
 
+    void enable_event_dispatch() noexcept { event_dispatch_ = true; }
+    std::size_t batched_issues() const noexcept { return batched_issues_; }
+    void reset_batch_statistics() noexcept { batched_issues_ = deferred_mem_edges_ = scheduled_wakes_ = 0; }
+    // Enabled only within a synchronous runtime call with a fixed image.
+    // A dormant queue has no externally visible action before its deadline.
+    // Catch up before a mutable access, barrier, global jump or caller return.
+    void begin_dispatch_window() { window_ = true; }
+    void end_dispatch_window() {
+        materialize_all_mem();
+        window_ = false;
+    }
+    // Standalone transfers also run a fixed queue image until the wait
+    // returns. Only the outermost scope owns the deferred queue clocks.
+    class DispatchWindow {
+        InstructionControlUnit* owner_;
+    public:
+        explicit DispatchWindow(InstructionControlUnit& icu)
+            : owner_(icu.event_dispatch_ && !icu.window_ ? &icu : nullptr) {
+            if (owner_) owner_->begin_dispatch_window();
+        }
+        DispatchWindow(const DispatchWindow&) = delete;
+        DispatchWindow& operator=(const DispatchWindow&) = delete;
+        ~DispatchWindow() { if (owner_) owner_->end_dispatch_window(); }
+    };
+    std::uint64_t deferred_mem_edges() const { return deferred_mem_edges_; }
+    std::uint64_t scheduled_wakes() const { return scheduled_wakes_; }
+    std::size_t quiet_run_edges(std::size_t limit) {
+        if (!event_dispatch_ || program_loading_ || !program_issue_enabled_ || !compute_enabled_ ||
+            common_barriers_.configured() || !queue_control_pool_.quiet() ||
+            !barrier_events_.empty() || !routing_descriptors_.empty() || !routing_queue_.done() ||
+            transport_overlap_enabled_ || program_queues_done()) return 0;
+        for (auto& packet : pending_c2c_dma_raw_words_) if (packet) return 0;
+        for (auto b : queue_control_transport_enabled_) if (b) return 0;
+        for (auto b : native_mxm_configure_) if (b) return 0;
+        limit = native_vxm_queue_.quiet_edges(limit);
+        for (const auto& q : native_mxm_queues_) limit = q.quiet_edges(limit);
+        if (limit < 2) return 0;
+        materialize_all_mem();
+        for_each_program_queue([&](const auto& q) {
+            if (limit) limit = q.quiet_edges(limit);
+        });
+        return limit;
+    }
+    void advance_quiet_run(std::size_t n) {
+        common_barriers_.advance_run(n);
+        queue_control_pool_.advance_quiet(n);
+        for_each_program_queue([&](auto& q) {
+            // Fast never ticks the disabled routing queue.
+            if (static_cast<const void*>(&q) != static_cast<const void*>(&routing_queue_))
+                q.advance_quiet(n);
+        });
+        native_vxm_queue_.advance_quiet(n);
+        for (auto& q : native_mxm_queues_) q.advance_quiet(n);
+        cycle_ += n;
+    }
+    bool quiet_loading() const noexcept {
+        return program_loading_ && barrier_events_.empty() && !compute_enabled_;
+    }
+    void advance_quiet_load(std::size_t n) {
+        if (!quiet_loading()) throw std::logic_error("cannot skip active ICU");
+        cycle_ += n;
+    }
     bool program_loading() const noexcept {return program_loading_;}
     void set_program_loading(bool loading) noexcept { program_loading_ = loading; }
 
@@ -1359,6 +1430,7 @@ public:
 
     void broadcast_notification()
     {
+        materialize_all_mem();
         for (auto& queue : vxm_queues_) queue.notify();
         for (auto& queue : mem_queues_) queue.notify();
         for (auto& queue : quant_queues_) queue.notify();
@@ -1377,6 +1449,7 @@ public:
     // consumer boundary, while C2C transport queues may keep running.
     void broadcast_tagged_notification(std::size_t event_tag)
     {
+        materialize_all_mem();
         for (auto& queue : vxm_queues_) queue.notify(event_tag);
         for (auto& queue : mem_queues_) queue.notify(event_tag);
         for (auto& queue : quant_queues_) queue.notify(event_tag);
@@ -1422,6 +1495,12 @@ public:
         std::array<std::array<C2cEndpoint*,2>,hw::kHemispheres> peers = {})
     {
         log_cycle_header(os);
+        if (event_dispatch_ && program_loading_) {
+            compute_enabled_ = false;
+            log_dispatch_idle(os, false);
+            ++cycle_;
+            return;
+        }
         if(!program_loading_) queue_control_pool_.begin_cycle();
 
         compute_enabled_ = (!program_loading_ && common_barriers_.begin_cycle(program_issue_enabled_));
@@ -1455,7 +1534,7 @@ public:
                     throw std::invalid_argument("D endpoint lane/SR mismatch");
                 return c2cs[hemisphere];
             };
-            const auto c2c_tx = program_loading_ ? decltype(c2c_tx_queues_[hemisphere].dispatch_next()){} : c2c_tx_queues_[hemisphere].dispatch_next();
+            const auto c2c_tx = program_loading_ ? decltype(c2c_tx_queues_[hemisphere].dispatch_next()){} : c2c_tx_queues_[hemisphere].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (c2c_tx.has_value()) {
                 auto* ep=bound(*c2c_tx);
                 if (!ep) {
@@ -1485,7 +1564,7 @@ public:
                 }
             }
 
-            const auto c2c_rx = program_loading_ ? decltype(c2c_rx_queues_[hemisphere].dispatch_next()){} : c2c_rx_queues_[hemisphere].dispatch_next();
+            const auto c2c_rx = program_loading_ ? decltype(c2c_rx_queues_[hemisphere].dispatch_next()){} : c2c_rx_queues_[hemisphere].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (c2c_rx.has_value()) {
                 auto* ep=bound(*c2c_rx);
                 if (!ep) {
@@ -1510,7 +1589,7 @@ public:
 #if FTLPU_DETAILED_DMA
                  || (c2c_dmas[hemisphere] && !c2c_dmas[hemisphere]->can_issue())
 #endif
-                 ) ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next();
+                 ) ? decltype(c2c_dma_queues_[hemisphere].dispatch_next()){} : c2c_dma_queues_[hemisphere].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (c2c_dma.has_value()) {
                 if (c2c_dmas[hemisphere] == nullptr) {
                     throw std::logic_error(
@@ -1536,8 +1615,37 @@ public:
             any = issue_vxm_queues(vxm, os) || any;
         }
 
-        for (std::size_t queue = 0; queue < kMemQueues; ++queue) {
+        // During overlapped transfers only queues with an empty transport
+        // frontend can sleep. The bank-level check below excludes shared
+        // QCTL ownership and every queued or pending transport instruction.
+        // A barrier HOLD must catch up all queues before freezing compute.
+        const bool defer = window_ && compute_enabled_ && routing_descriptors_.empty();
+        if (defer) wake_due_mem();
+        else if (window_) materialize_all_mem();
+        for (std::size_t word = 0; word < runnable_.size(); ++word)
+        for (auto bits = runnable_[word]; bits; bits &= bits - 1) {
+            const auto queue = word * 64 + std::countr_zero(bits);
             queue_control_transport_ticked_[queue]=false;
+            if (event_dispatch_ && !queue_control_transport_enabled_[queue] &&
+                (mem_transport_queues_.empty() || mem_transport_queues_[queue].can_advance_empty())) {
+                auto& q = mem_queues_[queue];
+                const bool empty = q.can_advance_empty();
+                const auto gap = empty ? SIZE_MAX : compute_enabled_ ? q.quiet_edges(SIZE_MAX) : 0;
+                if (gap) {
+                    if (defer && gap > 1) {
+                        park_mem(queue, gap);
+                        // Clear the preceding issue pulse before any same-edge observer.
+                        if (empty) q.fast_empty_edge(true);
+                        else q.advance_quiet(1);
+                        if (!mem_transport_queues_.empty()) mem_transport_queues_[queue].fast_empty_edge(true);
+                        continue;
+                    }
+                    if (empty) q.fast_empty_edge(compute_enabled_);
+                    else q.advance_quiet(1);
+                    if (!mem_transport_queues_.empty()) mem_transport_queues_[queue].fast_empty_edge(true);
+                    continue;
+                }
+            }
             const auto owner_h=queue/kMemQueuesPerHemisphere;
             const auto owner_local=queue%kMemQueuesPerHemisphere;
             const bool alternate_weight_bank = mem_queues_[queue].task_uses_alternate_weight_bank();
@@ -1551,7 +1659,7 @@ public:
             }
             auto instruction = std::optional<MemInstruction>{};
             if (compute_enabled_)
-                instruction = mem_queues_[queue].dispatch_next();
+                instruction = mem_queues_[queue].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             else if (program_loading_) {} // No fetch/auto-launch while i-MEM is being written.
             else if (common_barriers_.configured())
                 mem_queues_[queue].hold_compute_cycle();
@@ -1570,7 +1678,7 @@ public:
                 mem_transport_queues_[queue].prefetch_transport_cycle();
             auto transport = program_loading_ || mem_transport_queues_.empty() || queue_control_transport_enabled_[queue]
                 ? std::optional<MemInstruction>{}
-                : mem_transport_queues_[queue].dispatch_next();
+                : mem_transport_queues_[queue].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (instruction && transport)
                 throw StaticScheduleError("MEM transport and compute contend for the shared bank issue port");
             if (transport) {
@@ -1609,7 +1717,7 @@ public:
 
         if (compute_enabled_)
         for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
-            const auto transpose = sxm_transpose_queues_[hemisphere].dispatch_next();
+            const auto transpose = sxm_transpose_queues_[hemisphere].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (transpose.has_value()) {
                 sxms[hemisphere].issue(*transpose);
                 any = true;
@@ -1619,7 +1727,7 @@ public:
                 }
             }
 
-            const auto permute = sxm_permute_queues_[hemisphere].dispatch_next();
+            const auto permute = sxm_permute_queues_[hemisphere].dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (permute.has_value()) {
                 sxms[hemisphere].issue(*permute);
                 any = true;
@@ -1637,7 +1745,10 @@ public:
                 mxms[mxm].configure(q.program());
                 native_mxm_configure_[mxm] = false;
             }
-            if (!q.done()) { mxms[mxm].issue(q.tick()); any = true; }
+            if (!q.done()) {
+                if (event_dispatch_ && q.quiet_edges(1)) q.advance_quiet(1);
+                else { mxms[mxm].issue(q.tick()); any = true; }
+            }
         }
 
         log_dispatch_idle(os, any);
@@ -1655,6 +1766,7 @@ public:
     MemIcu& mem_iq(std::size_t queue)
     {
         check_mem_queue(queue);
+        materialize_mem(queue);
         return mem_queues_[queue];
     }
 
@@ -1839,8 +1951,15 @@ private:
             }
         };
         collect(vxm_queues_);
-        collect(mem_queues_);
-        collect(mem_transport_queues_);
+        if (!window_) {
+            collect(mem_queues_);
+            collect(mem_transport_queues_);
+        } else for (std::size_t w = 0; w < runnable_.size(); ++w)
+        for (auto bits = runnable_[w]; bits; bits &= bits - 1) {
+            const auto i = 64 * w + std::countr_zero(bits);
+            count += mem_queues_[i].take_notify();
+            if (!mem_transport_queues_.empty()) count += mem_transport_queues_[i].take_notify();
+        }
         collect(quant_queues_);
         collect(quant_scale_queues_);
         collect(sxm_transpose_queues_);
@@ -1983,14 +2102,21 @@ private:
     bool issue_vxm_queues(VxmSlice& vxm, std::ostream* os)
     {
         bool issued = false;
-        if(auto command=native_vxm_queue_.tick(vxm.command_ready())) { vxm.issue_native(*command); issued=true; }
+        if (!native_vxm_queue_.done()) {
+            if (event_dispatch_ && native_vxm_queue_.quiet_edges(1))
+                native_vxm_queue_.advance_quiet(1);
+            else if (auto command = native_vxm_queue_.tick(vxm.command_ready())) {
+                vxm.issue_native(*command);
+                issued = true;
+            }
+        }
         for (std::size_t alu = 0; alu < kVxmQueues; ++alu) {
             auto& queue = vxm_queues_[alu];
             if (vxm.topk().active()) {
                 queue.hold_and_prefetch_cycle();
                 continue;
             }
-            const auto instruction = queue.dispatch_next();
+            const auto instruction = queue.dispatch_next(event_dispatch_ ? &batched_issues_ : nullptr);
             if (!instruction) continue;
             if (alu != VxmTopKInstruction::queue)
                 throw StaticScheduleError("VXM TOPK must issue on VXM queue 0");
@@ -2009,6 +2135,60 @@ private:
     std::vector<RoutingDescriptor> routing_descriptors_{};
     std::set<std::uint32_t> routing_event_instances_{},routing_event_ids_{};
     std::array<VxmIcu, kVxmQueues> vxm_queues_{};
+    // Absolute deadlines with a small circular index. Long gaps may alias a
+    // bucket, but only an exact match leaves sleep. The bit order preserves
+    // bank priority even when several queues wake on the same edge.
+    static constexpr std::size_t wheel_size = 64;
+    using QueueBits = std::array<std::uint64_t, (kMemQueues + 63) / 64>;
+    static constexpr QueueBits all_mem() {
+        QueueBits mask{};
+        for (std::size_t i = 0; i < kMemQueues; ++i)
+            mask[i / 64] |= std::uint64_t{1} << (i % 64);
+        return mask;
+    }
+    QueueBits runnable_ = all_mem();
+    std::array<QueueBits, wheel_size> calendar_{};
+    std::uint64_t scheduled_wakes_{};
+    void park_mem(std::size_t i, std::size_t gap) {
+        const auto bit = std::uint64_t{1} << (i % 64);
+        runnable_[i / 64] &= ~bit;
+        const auto due = cycle_ + std::min(gap, SIZE_MAX - cycle_);
+        wake_[i] = due;
+        asleep_[i] = cycle_;
+        if (due != SIZE_MAX) calendar_[due % wheel_size][i / 64] |= bit;
+    }
+    void wake_due_mem() {
+        const auto& due = calendar_[cycle_ % wheel_size];
+        for (std::size_t w = 0; w < due.size(); ++w)
+            for (auto bits = due[w]; bits; bits &= bits - 1) {
+                const auto i = 64 * w + std::countr_zero(bits);
+                if (wake_[i] != cycle_) continue;
+                materialize_mem(i);
+                ++scheduled_wakes_;
+            }
+    }
+    void materialize_mem(std::size_t i) {
+        if (!wake_[i]) return;
+        const auto bit = std::uint64_t{1} << (i % 64);
+        runnable_[i / 64] |= bit;
+        calendar_[wake_[i] % wheel_size][i / 64] &= ~bit;
+        wake_[i] = 0;
+        if (cycle_ <= asleep_[i] + 1) return;
+        auto n = cycle_ - asleep_[i] - 1;
+        mem_queues_[i].advance_quiet(n);
+        if (!mem_transport_queues_.empty()) mem_transport_queues_[i].advance_quiet(n);
+        deferred_mem_edges_ += n;
+    }
+    void materialize_all_mem() {
+        if (!window_) return;
+        constexpr auto valid = all_mem();
+        for (std::size_t w = 0; w < runnable_.size(); ++w)
+            for (auto bits = valid[w] & ~runnable_[w]; bits; bits &= bits - 1)
+                materialize_mem(64*w + std::countr_zero(bits));
+    }
+    bool window_{};
+    std::array<std::size_t,kMemQueues> wake_{}, asleep_{};
+    std::uint64_t deferred_mem_edges_{};
     std::array<MemIcu, kMemQueues> mem_queues_{};
     // Separate bounded native transport control RAM. It shares the physical
     // bank issue port, never the raw Macro decoder or its logical clock.
@@ -2036,6 +2216,8 @@ private:
     std::size_t barrier_latency_cycles_{hw::kIcuBarrierLatencyCycles};
     std::deque<std::size_t> barrier_events_{};
     bool program_issue_enabled_{true};
+    bool event_dispatch_{};
+    std::size_t batched_issues_{};
     bool compute_enabled_{true};
     std::map<std::tuple<ProgramStorage,IcuMacroQueueKind,std::size_t>,std::vector<std::uint8_t>> program_control_stores_{};
     std::vector<IcuCommonBarrierEntry> committed_barriers_{};

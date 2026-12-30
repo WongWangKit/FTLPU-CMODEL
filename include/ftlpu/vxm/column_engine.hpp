@@ -130,11 +130,11 @@ class VxmColumnEngine {
     return edge >= start && (edge - start) % interval_ == 0 &&
            (edge - start) / interval_ < count_;
   }
-  void configure(const VxmColumnProgram &p, const VxmController::Command &cmd) {
+  void configure(const VxmColumnProgram &p, const VxmController::Command &cmd, bool timing) {
     if (configured_)
       throw std::logic_error("VXM column reload before drain");
     validate_vxm_columns(p, cmd.count, cmd.interval);
-    if (alu_.empty())
+    if (!timing && alu_.empty())
       for (unsigned s = 0; s < 16; ++s)
         for (unsigned l = 0; l < lanes; ++l)
           alu_.emplace_back(s);
@@ -209,11 +209,11 @@ public:
   const VxmTile::Output &tick(unsigned edge, const VxmColumnProgram &p,
                              const VxmController::Command &cmd, bool load,
                              bool execute, const VxmTile::Input &in,
-                             const VxmTile &tile) {
+                             const VxmTile &tile, bool timing = false) {
     LutPorts ports{};
     out_ = {};
     if (load)
-      configure(p, cmd);
+      configure(p, cmd, timing);
     if (!configured_)
       return out_;
     if (execute != due(edge, 2))
@@ -234,11 +234,20 @@ public:
       if (issue) {
         if (row >= launches_)
           throw std::logic_error("VXM column issue without launch");
-        a = operand(c.lhs, s, row);
+        // The validated column schedule fixes issue, retirement, reduction
+        // and LUT reservations. Check producer row tags even without ALUs.
+        if (timing) {
+          for (const auto* arg : {&c.lhs, &c.rhs}) {
+            if (arg->source == VxmColumnSource::Stream)
+              read_register(inputs_[arg->index], row);
+            if (arg->source == VxmColumnSource::Column && arg->index != s)
+              read_register(links_[arg->index].hops.at(vxm_column_distance(arg->index, s) - 1), row);
+          }
+        } else a = operand(c.lhs, s, row);
         if (vxm_column_reduce(c, s)) {
           if (row) b = feedback_[s];
           else b.fill(c.op == VxmOperation::Max ? 0xff800000u : 0u);
-        } else {
+        } else if (!timing) {
           b = operand(c.rhs, s, row);
         }
         ++pending_[s];
@@ -249,7 +258,7 @@ public:
       const auto result_edge = vxm_column_result(c);
       const bool complete = due(edge, result_edge);
       const unsigned tag = complete ? (edge - result_edge) / interval_ : 0;
-      for (unsigned l = 0; l < lanes; ++l) {
+      if (!timing) for (unsigned l = 0; l < lanes; ++l) {
         const auto luts = tile.column_luts(l, s);
         std::optional<VxmAlu::Request> request;
         if (issue) {

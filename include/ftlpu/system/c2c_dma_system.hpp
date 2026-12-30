@@ -16,14 +16,15 @@ public:
         Ddr4Config ddr4_config = {},
         std::size_t dma_fifo_depth_vectors = hw::config::kDmaFifoDepthVectors,
         SystemHardwareConfiguration hardware = {},
-        ProgramLoadConfig program_load = {})
+        ProgramLoadConfig program_load = {}, bool fast = false,
+        TspSliceSystem::StreamWorkspace* workspace = nullptr)
         : ddr4_(ddr4_config)
         , dmas_ {
             C2cDmaEngine(ddr4_, AxiProfile::data_rx_depth(dma_fifo_depth_vectors),
                 hardware.c2c_streams_per_direction),
             C2cDmaEngine(ddr4_, AxiProfile::data_rx_depth(dma_fifo_depth_vectors),
                 hardware.c2c_streams_per_direction,hw::kC2cStreamsPerDirection)}
-        , chip_(hardware)
+        , chip_(hardware, fast, workspace)
         , program_loader_(ddr4_, chip_.icu(), dma_fifo_depth_vectors, program_load)
     {
         program_loader_.set_drain_checker([this]{return chip_.can_load_program();});
@@ -147,13 +148,74 @@ public:
     ProgramLoader& program_loader() noexcept { return program_loader_; }
     const ProgramLoader& program_loader() const noexcept { return program_loader_; }
 
+    std::size_t jump_count() const noexcept { return jumps_; }
+    std::size_t skipped_cycles() const noexcept { return skipped_; }
+
+    std::size_t execution_skipped_cycles() const noexcept { return execution_skipped_; }
+
+    // An enabled, totally drained execution gap. Every queue must certify
+    // its own deadline. No packet, frontend work or external release may run.
+    std::size_t fast_forward_execution(std::size_t limit) {
+#if FTLPU_DETAILED_DMA
+        if (limit < 2 || !chip_.fast_timing() || !program_loader_.execution_active() ||
+            !ddr4_.drained() || !chip_.quiet_datapath()) return 0;
+        auto n = chip_.icu().quiet_run_edges(ddr4_.quiet_edges(limit));
+        if (n < 2) return 0;
+        chip_.icu().advance_quiet_run(n);
+        chip_.advance_empty_datapath(n);
+        ddr4_.advance_quiet(n);
+        cycle_ += n;
+        skipped_ += n;
+        execution_skipped_ += n;
+        ++jumps_;
+        return n;
+#else
+        (void)limit;
+        return 0;
+#endif
+    }
+
+    // Only for clients with no external per-edge work. Stop before the first
+    // load commit, DDR response, or caller-supplied deadline.
+    std::size_t fast_forward_load(std::size_t limit) {
+#if FTLPU_DETAILED_DMA
+        if (!chip_.fast_timing() || !chip_.icu().quiet_loading()) return 0;
+        auto n = program_loader_.quiet_edges(cycle_, limit);
+        if (n < 2 || (n = ddr4_.quiet_edges(n)) < 2 || !chip_.quiet_load()) return 0;
+        program_loader_.advance_wait(n);
+        chip_.advance_quiet_load(n);
+        ddr4_.advance_quiet(n);
+        cycle_ += n;
+        skipped_ += n;
+        ++jumps_;
+        return n;
+#else
+        (void)limit;
+        return 0;
+#endif
+    }
+
     void tick(TspSliceSystem::LogSinks sinks = {})
     {
+        using Profile = TspSliceSystem::HostProfile;
+        auto& p = chip_.host_profile_;
+        Profile::Clock::time_point mark{};
+        if (p.enabled) mark = Profile::Clock::now();
         program_loader_.tick(cycle_);
-        chip_.tick(sinks);
-        ddr4_.tick();
+        if (p.enabled) p.loader_ns += Profile::lap(mark);
+#if FTLPU_DETAILED_DMA
+        if (!sinks.system && !sinks.icu && !sinks.mem && !sinks.vxm && !sinks.mxm && !sinks.sxm &&
+            !sinks.capture_mem_trace && chip_.quiet_load()) chip_.advance_quiet_load(1);
+        else
+#endif
+            chip_.tick(sinks);
+        if (p.enabled) mark = Profile::Clock::now();
+        if (chip_.fast_timing()) ddr4_.tick_events();
+        else ddr4_.tick();
+        if (p.enabled) p.ddr_ns += Profile::lap(mark);
         ++cycle_;
         program_loader_.observe_completion(cycle_);
+        if (p.enabled) p.loader_ns += Profile::lap(mark);
     }
 
     bool kernel_done() const {return program_loader_.kernel_done();}
@@ -173,6 +235,7 @@ public:
         program_loader_.reset();
         chip_.reset_execution_state();
         ddr4_.reset_execution_state();
+        jumps_ = skipped_ = execution_skipped_ = 0;
         cycle_ = 0;
     }
 
@@ -181,6 +244,7 @@ private:
     std::array<C2cDmaEngine, hw::kHemispheres> dmas_;
     TspSliceSystem chip_{};
     ProgramLoader program_loader_;
+    std::size_t jumps_{}, skipped_{}, execution_skipped_{};
     std::size_t cycle_{0};
 };
 

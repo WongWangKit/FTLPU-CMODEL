@@ -176,7 +176,7 @@ public:
     next.validate(); c_ = next;
   }
 
-  const Output &tick(const Input &in, const Streams &streams = {}) {
+  const Output &tick(const Input &in, const Streams &streams = {}, bool timing = false) {
     Output o;
     o.fault = out_.fault;
     const bool direct = in.dequant && in.dequant->format == WeightFormat::Bf16Direct;
@@ -214,8 +214,8 @@ public:
         o.consume[c_.weight_q_stream] = lane_mask(required);
         Weight x;
         x.buffer = in.weight_buffer;
-        x.values.reserve(c_.terms);
-        for (std::size_t lane = 0; lane < c_.terms; ++lane) {
+        if (!timing) x.values.reserve(c_.terms);
+        for (std::size_t lane = 0; !timing && lane < c_.terms; ++lane) {
           const auto raw = packed ? (*q[lane / 2] >> ((lane % 2) * 4)) & 15
                                   : *q[lane];
           const auto &entry = p->lanes[lane];
@@ -364,7 +364,7 @@ public:
   const auto &memory(std::size_t a) const { return memory_.at(a); }
   bool idle() const { return pending_.empty(); }
   Output tick(std::optional<Request> launch = {},
-              std::optional<std::vector<Value>> partial = {}) {
+              std::optional<std::vector<Value>> partial = {}, bool timing = false) {
     Output o;
     o.fault = fault_;
     if (launch) {
@@ -430,7 +430,7 @@ public:
             p.valid = false;
           }
           p.result[n] =
-              acc ? fp::add((*partial)[n].bits, p.b[n]) : (*partial)[n].bits;
+              acc && !timing ? fp::add((*partial)[n].bits, p.b[n]) : (*partial)[n].bits;
         }
       }
       if (age == Config::backend_latency && p.valid) {
@@ -447,7 +447,7 @@ public:
           o.bf16 = cmd.bf16;
           o.address = cmd.address;
           o.tag = p.request.tag.value_or(0);
-          if (cmd.bf16)
+          if (cmd.bf16 && !timing)
             for (auto &x : *o.values)
               x = fp::mxm_bf16(x);
         }

@@ -273,6 +273,18 @@ public:
     active_ = true;
     ready_ = false;
   }
+  std::size_t quiet_edges(std::size_t limit) const {
+    if (!active_) return limit;
+    if (std::any_of(launch_.begin(), launch_.end(), [](bool b) { return b; })) return 0;
+    auto bound = [&](std::uint64_t edge) {
+      limit = edge > cycle_ + 1 ? std::min<std::size_t>(limit, edge - cycle_ - 1) : 0;
+    };
+    if (cursor_ < macro_words_.size()) bound(macro_words_[cursor_ + 1]);
+    for (const auto &slots : contexts_)
+      for (const auto &ctx : slots) if (ctx.remaining) bound(ctx.next);
+    return limit;
+  }
+  void advance_quiet(std::size_t n) { if (active_) cycle_ += n; }
   std::size_t decoded_macros() const noexcept { return decoded_; }
   const MxmProgram &program() const { return program_; }
   rtl::MxmCore::Input tick() {

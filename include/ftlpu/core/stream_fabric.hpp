@@ -2,6 +2,7 @@
 
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/core/stream.hpp"
+#include "ftlpu/core/stream_events.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,11 +42,12 @@ public:
         bool enabled{true};
     };
 
-    explicit StreamRegisterFabric(std::size_t column_count)
-        : current_(column_count)
-        , next_(column_count)
-        , next_producers_(column_count)
-        , consumed_(column_count)
+    explicit StreamRegisterFabric(std::size_t column_count, bool sparse = false)
+        : columns_(column_count)
+        , current_(sparse ? 0 : column_count)
+        , next_(sparse ? 0 : column_count)
+        , next_producers_(sparse ? 0 : column_count)
+        , consumed_(sparse ? 0 : column_count)
         , last_staged_cycle_(column_count * hw::kTileRows
               * hw::kLanesPerTile * hw::kStreams,
               std::numeric_limits<std::size_t>::max())
@@ -53,10 +55,23 @@ public:
         if (column_count == 0) {
             throw std::invalid_argument("stream-register fabric must contain at least one column");
         }
+        if (sparse) enable_segment_events();
+    }
+
+    void enable_segment_events() {
+        if (!empty() || cycle_open_) throw std::logic_error("enable SR events before issue");
+        events_.enable(column_count());
+    }
+
+    void advance_empty(std::size_t n) {
+        if (cycle_open_ || !empty()) throw std::logic_error("skip live SR");
+        last_activity_ = {};
+        cycle_ += n;
     }
 
     void reset()
     {
+        events_.clear();
         clear_columns(current_);
         clear_columns(next_);
         clear_producers();
@@ -74,7 +89,7 @@ public:
 
     std::size_t column_count() const noexcept
     {
-        return current_.size();
+        return columns_;
     }
 
     std::size_t cycle() const noexcept
@@ -89,11 +104,18 @@ public:
 
     bool empty() const noexcept
     {
-        return current_cells_.empty() && next_cells_.empty();
+        return events_.enabled() ? events_.empty() : current_cells_.empty() && next_cells_.empty();
     }
 
+    bool may_forward_from(std::size_t column) const {
+        return !events_.enabled() || events_.has_column(column);
+    }
+    std::uint64_t live_streams(std::size_t col, std::size_t tile, StreamDirection dir) const {
+        return events_.live_streams(col, tile, dir);
+    }
     bool compute_empty() const noexcept
     {
+        if (events_.enabled()) return events_.empty_kind(false);
         for (const auto encoded : current_cells_) {
             const auto p = decode_cell(encoded);
             if (!select(current_[p.column].lanes[p.tile][p.lane], p.stream).transport)
@@ -109,6 +131,7 @@ public:
 
     bool transport_empty() const noexcept
     {
+        if (events_.enabled()) return events_.empty_kind(true);
         for (const auto encoded : current_cells_) {
             const auto p = decode_cell(encoded);
             if (select(current_[p.column].lanes[p.tile][p.lane], p.stream).transport)
@@ -145,6 +168,7 @@ public:
     void hold_compute_cells()
     {
         require_open_cycle();
+        if (events_.enabled()) return events_.hold();
         if (!next_cells_.empty() || !consumed_cells_.empty())
             throw std::logic_error("SR HOLD must precede producers and consumers");
         for (const auto encoded : current_cells_) {
@@ -165,6 +189,7 @@ public:
         StreamId stream) const
     {
         check_location(column, tile, lane, stream);
+        if (events_.enabled()) return events_.cell(column,tile,lane,stream);
         return select(current_[column].lanes[tile][lane], stream);
     }
 
@@ -172,6 +197,7 @@ public:
     {
         check_column(column);
         check_tile(tile);
+        if (events_.enabled()) return events_.segment(column,tile,stream);
         StreamTileSegment result{};
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             result[lane] = cell(column, tile, lane, stream);
@@ -191,6 +217,11 @@ public:
 
     bool segment_valid(std::size_t column, std::size_t tile, StreamId stream) const
     {
+        if (events_.enabled()) {
+            check_column(column);
+            check_tile(tile);
+            return events_.valid(column,tile,stream,false,false);
+        }
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             if (!cell(column, tile, lane, stream).valid) {
                 return false;
@@ -202,6 +233,11 @@ public:
     bool segment_available_for_forwarding(
         std::size_t column, std::size_t tile, StreamId stream) const
     {
+        if (events_.enabled()) {
+            check_column(column);
+            check_tile(tile);
+            return events_.valid(column,tile,stream,true,false);
+        }
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
             if (!cell(column, tile, lane, stream).valid ||
                 is_consumed(column, tile, lane, stream))
@@ -212,6 +248,11 @@ public:
     bool staged_segment_valid(
         std::size_t column, std::size_t tile, StreamId stream) const
     {
+        if (events_.enabled()) {
+            check_column(column);
+            check_tile(tile);
+            return events_.valid(column,tile,stream,false,true);
+        }
         check_column(column);
         check_tile(tile);
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -252,6 +293,18 @@ public:
             return;
         }
 
+        if (events_.enabled()) {
+            if (transport_ingress) {
+                value.transport = true;
+                ++current_activity_.c2c_staged_writes;
+            }
+            events_.write(column,tile,lane,stream,value);
+            ++current_activity_.staged_writes;
+            (stream.direction() == StreamDirection::East
+                ? current_activity_.east_staged_writes : current_activity_.west_staged_writes)++;
+            last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
+            return;
+        }
         auto& destination = select(next_[column].lanes[tile][lane], stream);
         if (destination.valid) {
             const auto existing = select(
@@ -302,6 +355,18 @@ public:
         const char* producer = "functional slice",
         bool transport_ingress = false)
     {
+        if (events_.enabled()) {
+            require_open_cycle();
+            check_location(column, tile, 0, stream);
+            events_.write_payload(column, tile, stream, values, vector_tag, transport_ingress);
+            current_activity_.staged_writes += hw::kLanesPerTile;
+            if (transport_ingress) current_activity_.c2c_staged_writes += hw::kLanesPerTile;
+            (stream.direction() == StreamDirection::East ? current_activity_.east_staged_writes
+                : current_activity_.west_staged_writes) += hw::kLanesPerTile;
+            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                last_staged_cycle_[encode_cell(column, tile, lane, stream)] = cycle_ + 1;
+            return;
+        }
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             stage_write(
                 column,
@@ -333,6 +398,7 @@ public:
         // Consumption is a broadcast read. Multiple functional units may
         // observe the same current-cycle cell; the shared flag only suppresses
         // passive forwarding after at least one consumer has read it.
+        if (events_.enabled()) return events_.consume(column,tile,lane,stream);
         auto& consumed = select(consumed_[column].lanes[tile][lane], stream);
         if (!consumed)
             consumed_cells_.push_back(
@@ -346,6 +412,11 @@ public:
         StreamId stream,
         const char* consumer = "functional slice")
     {
+        if (events_.enabled()) {
+            require_open_cycle();
+            check_location(column, tile, 0, stream);
+            return events_.consume_all(column, tile, stream);
+        }
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
             consume(column, tile, lane, stream, consumer);
         }
@@ -363,6 +434,11 @@ public:
         }
         check_column(link.source_column);
         check_column(link.destination_column);
+        if (events_.enabled()) {
+            Destinations links(column_count());
+            links[link.source_column][link.direction == StreamDirection::West].push_back(link.destination_column);
+            return stage_live_links(links);
+        }
 
         for (const std::size_t encoded : current_cells_) {
             const auto location = decode_cell(encoded);
@@ -386,10 +462,35 @@ public:
         }
     }
 
+    // Fast mode visits only sources carrying an event. The same
+    // stage_write still arbitrates every live cell, including fan-out.
+    using Destinations = std::vector<std::array<std::vector<std::size_t>, 2>>;
+    void stage_live_links(const Destinations& destinations)
+    {
+        require_open_cycle();
+        if (events_.enabled()) return events_.route(destinations, current_activity_);
+        for (const auto encoded : current_cells_) {
+            const auto p = decode_cell(encoded);
+            if (is_consumed(p.column, p.tile, p.lane, p.stream)) continue;
+            const auto& targets = destinations.at(p.column)[p.stream.direction() == StreamDirection::West];
+            for (const auto dst : targets)
+                stage_write(dst, p.tile, p.lane, p.stream,
+                    cell(p.column, p.tile, p.lane, p.stream), "passive SR link");
+        }
+    }
+
     // Stage the default adjacent-column links across the complete fabric.
     void stage_linear_links()
     {
         require_open_cycle();
+        if (events_.enabled()) {
+            Destinations links(column_count());
+            for (std::size_t col = 1; col < column_count(); ++col) {
+                links[col - 1][0].push_back(col);
+                links[col][1].push_back(col - 1);
+            }
+            return stage_live_links(links);
+        }
         for (const std::size_t encoded : current_cells_) {
             const auto location = decode_cell(encoded);
             if (is_consumed(location.column, location.tile,
@@ -413,6 +514,13 @@ public:
     void commit_cycle()
     {
         require_open_cycle();
+        if (events_.enabled()) {
+            events_.commit();
+            last_activity_ = current_activity_;
+            cycle_open_ = false;
+            ++cycle_;
+            return;
+        }
         current_.swap(next_);
         last_activity_ = current_activity_;
         for (const std::size_t encoded : current_cells_) {
@@ -448,6 +556,7 @@ public:
         StreamId stream,
         StreamCell value)
     {
+        if (events_.enabled()) throw std::logic_error("Fast SR requires hardware ingress");
         if (cycle_open_) {
             throw std::logic_error("cannot initialize stream fabric during an open cycle");
         }
@@ -657,6 +766,8 @@ private:
         return direction == StreamDirection::East ? "E" : "W";
     }
 
+    std::size_t columns_;
+    StreamEvents events_;
     std::vector<StreamRegisterColumn> current_{};
     std::vector<StreamRegisterColumn> next_{};
     std::vector<ColumnProducerMap> next_producers_{};

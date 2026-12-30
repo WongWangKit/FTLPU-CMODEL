@@ -2,9 +2,10 @@
 #include <iostream>
 #include <memory>
 
-int main() try {
+static void run(bool timing) {
   using namespace ftlpu;
   auto sys = std::make_unique<TspSliceSystem>();
+  if (timing) sys->enable_fast_timing();
   const auto side = Hemisphere::East;
   auto &fabric = sys->stream_fabric(side);
   const auto col = sys->stream_layout().vxm_input.column;
@@ -59,9 +60,9 @@ int main() try {
       auto scale = fabric.cell(col, r, 0, StreamId::East(11));
       const bool second = t >= first + beats;
       if (value.valid != expected ||
-          (expected && value.data != (second ? 118 : 126)) ||
+          (!timing && expected && value.data != (second ? 118 : 126)) ||
           scale.valid != (t == first || t == first + beats) ||
-          (scale.valid && scale.data != (second ? 128 : 127)))
+          (!timing && scale.valid && scale.data != (second ? 128 : 127)))
         throw std::runtime_error("unexpected quantizer writeback at cycle " +
                                  std::to_string(t));
     }
@@ -69,7 +70,7 @@ int main() try {
   for (unsigned b = 0; b < groups * beats; ++b)
     for (std::size_t r = 0; r < hw::kTileRows; ++r)
       for (std::size_t l = 0; l < hw::kLanesPerTile; ++l)
-        if (sys->read_mem_sram_lane_byte(side, 2, r, dest + b, l) !=
+        if (!timing && sys->read_mem_sram_lane_byte(side, 2, r, dest + b, l) !=
             (b >= beats ? 118 : 126))
           throw std::runtime_error("quantized data did not reach MEM SRAM");
   if (sys->passive_bridge_transfer_count(side, 4) ||
@@ -77,6 +78,11 @@ int main() try {
       sys->passive_bridge_transfer_count(side, 12))
     throw std::runtime_error(
         "consumed quantizer operands crossed the passive bridge");
+}
+
+int main() try {
+  run(false);
+  run(true);
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';
   return 1;

@@ -43,6 +43,10 @@ public:
     launched_ = {};
     finished_.fill(true);
     input_ = {};
+    captured_ = {};
+    requested_ = {};
+    valid_ = {};
+    sampled_ = {};
     outputs_ = {};
     required_ = {};
     buffers_ = {};
@@ -63,6 +67,15 @@ public:
     return true;
   }
   bool command_ready() const { return !owner_ && idle(); }
+  void advance_idle(std::size_t n) {
+    if (!command_ready()) throw std::logic_error("cannot skip active VXM");
+    for (auto &v : outputs_) v.clear();
+    required_ = {};
+    issued_stages_ = {};
+    arithmetic_stages_ = {};
+    topk_was_active_ = false;
+    cycle_ += n;
+  }
   void issue_native(const VxmCommand &c, std::uint64_t owner = 0) {
     if (owner_ != owner || !idle())
       throw std::logic_error("native VXM command port busy/owned");
@@ -175,9 +188,29 @@ public:
     const auto r = tile_required(t);
     return std::ranges::any_of(r, [](bool b) { return b; });
   }
-  void prepare_cycle() {
+  void prepare_cycle(bool timing = false) {
     for (unsigned t = 0; t < kTileCount; ++t) {
       required_[t].reset();
+      valid_[t] = 0;
+      requested_[t] = 0;
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+      if (timing && command_.columns) {
+        const auto r = tile_required(t);
+        for (unsigned s = 0; s < r.size(); ++s)
+          if (r[s]) requested_[t] |= 1u << s;
+        if (requested_[t]) {
+          required_[t].emplace();
+          std::copy(r.begin(), r.end(), required_[t]->begin());
+        }
+        continue;
+      }
+#endif
+      if (timing) {
+        auto mask = requested_[t] = tiles_[t].required_mask();
+        if (mask) required_[t].emplace();
+        for (; mask; mask &= mask - 1) (*required_[t])[std::countr_zero(mask)] = true;
+        continue;
+      }
       if (topk_.active()) {
         if (topk_.wants_input(t)) {
           required_[t].emplace();
@@ -189,13 +222,24 @@ public:
         if (std::ranges::any_of(r, [](bool b) { return b; })) {
           required_[t].emplace();
           std::copy(r.begin(), r.end(), required_[t]->begin());
+          for (unsigned s = 0; s < r.size(); ++s)
+            if (r[s]) requested_[t] |= 1u << s;
         }
       }
     }
   }
   void read_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
-                    std::size_t column, StreamDirection direction) {
-    for (unsigned t = 0; t < kTileCount; ++t)
+                    std::size_t column, StreamDirection direction, bool timing = false) {
+    for (unsigned t = 0; t < kTileCount; ++t) {
+      if (timing) {
+        for (auto mask = requested_[t]; mask; mask &= mask - 1) {
+          const auto s = std::countr_zero(mask);
+          const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+          if (fabric[hemisphere_index(input_group_source(s / 2))].segment_valid(column, t, id))
+            valid_[t] |= 1u << s;
+        }
+        continue;
+      }
       for (unsigned s = 0; s < 32; ++s) {
         StreamInputPort port(
             fabric[hemisphere_index(input_group_source(s / 2))], column,
@@ -203,9 +247,11 @@ public:
         if (!port.segment_valid(t, s))
           continue;
         const auto cells = port.peek_segment(t, s);
+        captured_[t] = true;
         for (unsigned l = 0; l < kLanes; ++l)
           input_[t].stream[s][l] = cells[l].data;
       }
+    }
   }
   void
   consume_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
@@ -213,18 +259,21 @@ public:
     if (topk_was_active_)
       return;
     for (unsigned t = 0; t < kTileCount; ++t)
-      for (unsigned s = 0; s < 32; ++s)
-        if (tile_output(t).consume[s]) {
-          StreamInputPort port(
-              fabric[hemisphere_index(input_group_source(s / 2))], column,
-              direction, "native VXM input");
-          port.consume_segment(t, s);
-        }
+      for (auto mask = sampled_[t]; mask; mask &= mask - 1) {
+        const auto s = std::countr_zero(mask);
+        if (!tile_output(t).consume[s]) continue;
+        const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+        fabric[hemisphere_index(input_group_source(s / 2))].consume_segment(
+            column, t, id, "native VXM input");
+      }
   }
   std::uint16_t issued_stages(std::size_t sl) const { return issued_stages_.at(sl); }
   std::uint16_t arithmetic_stages(std::size_t sl) const { return arithmetic_stages_.at(sl); }
   void tick(std::ostream *os = nullptr,
-            std::optional<std::size_t> log_tile = {}) {
+            std::optional<std::size_t> log_tile = {}, bool timing = false) {
+    sampled_ = {};
+    if (timing && (topk_.active() || !weights_.idle() || owner_))
+      throw std::logic_error("Fast does not support dynamic VXM routing");
     for (auto &v : outputs_)
       v.clear();
     issued_stages_ = {};
@@ -255,11 +304,11 @@ public:
     if (!weights_.idle())
       weights_.tick(tiles_[0].lane_luts(0));
     for (unsigned t = 0; t < kTileCount; ++t) {
-      auto in = std::move(input_[t]);
-      input_[t] = {};
-      const auto pre = tile_output(t);
+      auto &in = input_[t];
+      const auto &pre = tile_output(t);
       const bool load_ready = tile_idle(t);
       if (buffers_[t].ready()) {
+        captured_[t] = true;
         const auto &b = buffers_[t].bundle();
         for (unsigned s = 0; s < 32; ++s)
           for (unsigned l = 0; l < kLanes; ++l)
@@ -275,10 +324,16 @@ public:
             load_ready, true, pre.done);
         in.configure = controls_[t].load;
         in.execute = controls_[t].execute;
+        if (timing && !captured_[t])
+          for (auto mask = valid_[t]; mask; mask &= mask - 1)
+            in.stream[std::countr_zero(mask)].fill(0);
         const auto &out = columns_[t].tick(column_edge(t), *command_.columns,
                                            command_.resident, bool(in.configure),
-                                           in.execute, in, tiles_[t]);
+                                           in.execute, in, tiles_[t], timing);
         publish(t, next, in, out, os, log_tile);
+        sampled_[t] = UINT32_MAX;
+        in = {};
+        captured_[t] = false;
         continue;
       }
 #endif
@@ -295,8 +350,15 @@ public:
           load_ready, pre.execute_ready, pre.done || phase_done);
       if (in.execute)
         launched_[t] = true;
-      const auto &out = tiles_[t].tick(in);
+      sampled_[t] = captured_[t] ? UINT32_MAX : valid_[t];
+      const auto &out = timing && !captured_[t]
+          ? tiles_[t].tick_segments(in, valid_[t]) : tiles_[t].tick(in, timing);
+      valid_[t] = 0;
       publish(t, next, in, out, os, log_tile);
+      if (captured_[t]) {
+        in.stream = {};
+        captured_[t] = false;
+      }
     }
     if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
         std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
@@ -346,6 +408,8 @@ private:
   std::array<rtl::VxmController, kTileCount> controllers_;
   std::array<rtl::VxmController::Output, kTileCount> controls_{};
   std::array<rtl::VxmTile::Input, kTileCount> input_{};
+  std::array<bool, kTileCount> captured_{};
+  std::array<std::uint32_t, kTileCount> sampled_{}, requested_{}, valid_{};
   std::array<std::vector<Output>, kTileCount> outputs_{};
   std::array<std::optional<RequiredStreams>, kTileCount> required_{};
   std::array<InputBuffer, kTileCount> buffers_{};

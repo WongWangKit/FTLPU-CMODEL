@@ -77,6 +77,12 @@ public:
     }
     const IcuQueueControl* cached_due(std::size_t cycle) const noexcept
     { return pool_ ? pool_->cached_due(handle_,cycle) : (!cache_.empty() && cache_.front().cycle == cycle ? &cache_.front() : nullptr); }
+    // Shared fetch progresses independently. Private caches still need
+    // this queue's begin/end edges until they have retired all controls.
+    std::size_t quiet_edges(std::size_t cycle, std::size_t limit) const {
+        if (done()) return limit;
+        return pool_ ? std::min(limit, pool_->cached_gap(handle_, cycle)) : 0;
+    }
     void retire()
     {
         if(pool_) {pool_->retire(handle_);return;}

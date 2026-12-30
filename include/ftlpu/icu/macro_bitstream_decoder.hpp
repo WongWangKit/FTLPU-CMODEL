@@ -205,6 +205,50 @@ public:
         return disabled_ || (state_ == State::Done && ddb_size_ == 0 && !binding_descriptor_);
     }
 
+    // No descriptor, refill or delayed parser operation can change state.
+    bool quiet() const noexcept {
+        return done() && !delta_queue_ && pending_fetches_.empty() && !fetch_issue_cooldown_;
+    }
+    // If neither decoder stage can commit to a full DDB, the only
+    // remaining event is the admission of its head. Do not defer an
+    // outstanding i-MEM response, a refill credit or a partially read delta.
+    bool blocked_on_ddb() const {
+        if (ddb_size_ != DdbDepth || binding_descriptor_ ||
+            (next_fetch_address_ != image_.size() && reservoir_.can_refill())) return false;
+        if (!task_binding_enabled_ && building_descriptor_.run_count + 1 != DdbRunCapacity
+            && run_remaining_ != 1) return false;
+        return delta_queue_ ? (state_ == State::DeltaWait || state_ == State::Delta)
+                            : state_ == State::Record;
+    }
+    std::size_t quiet_edges(std::size_t cycle, std::size_t limit) const {
+        if (quiet()) return limit;
+        // Parser finished, but the admission window for the DDB head has
+        // not opened. Neither prefetch nor expansion can make progress.
+        if (!ddb_size_ || !pending_fetches_.empty() || fetch_issue_cooldown_) return 0;
+        if ((state_ != State::Done || binding_descriptor_ || delta_queue_) && !blocked_on_ddb())
+            return 0;
+        const auto& head = (*ddb_storage_)[ddb_read_pointer_].payload;
+        const auto start = head.read(ddb_field_layout().next_start_cycle, 32);
+        if (start <= AdmissionLookahead || start - AdmissionLookahead <= cycle) return 0;
+        return std::min<std::size_t>(limit, start - AdmissionLookahead - cycle);
+    }
+    void advance_quiet(std::size_t n, std::size_t active) {
+        if (ddb_size_) {
+            if (state_ != State::Done) statistics_.decoder_ddb_stall_cycles += n;
+            statistics_.timing_window_block_cycles += n;
+            statistics_.ddb_occupancy_samples += n * ddb_size_;
+            if (ddb_size_ == DdbDepth) statistics_.ddb_full_cycles += n;
+            statistics_.peak_ddb_occupancy = std::max(statistics_.peak_ddb_occupancy, ddb_size_);
+        }
+        statistics_.cycles += n;
+        waiting_for_bits_ = decoder_active_this_cycle_ = false;
+        if (!reservoir_.available_bits()) statistics_.reservoir_empty_cycles += n;
+        statistics_.reservoir_occupancy_bit_samples += n * reservoir_.available_bits();
+        if (!reservoir_.can_refill()) statistics_.reservoir_full_cycles += n;
+        statistics_.active_occupancy_samples += n * active;
+        statistics_.peak_active_occupancy = std::max(statistics_.peak_active_occupancy, active);
+    }
+
     // A request reserves reservoir credit at issue. Its unbackpressurable
     // response is captured during HOLD, but parser, delta/DDB expansion and
     // admission stay frozen. No new request is issued until RUN resumes.
@@ -381,14 +425,12 @@ private:
         {
             if (width > 64 || offset + width > kMaxDdbPayloadBits)
                 throw std::logic_error("invalid packed DDB read");
-            std::uint64_t result = 0;
-            for (std::size_t bit = 0; bit < width; ++bit) {
-                const auto position = offset + bit;
-                if (((words[position / 64] >> (position % 64)) & 1u)
-                    != 0)
-                    result |= std::uint64_t{1} << bit;
-            }
-            return result;
+            if (!width) return 0;
+            const auto shift = offset % 64;
+            auto result = words[offset / 64] >> shift;
+            if (shift + width > 64)
+                result |= words[offset / 64 + 1] << (64 - shift);
+            return width == 64 ? result : result & ((std::uint64_t{1} << width) - 1);
         }
 
         void write(std::size_t offset, std::size_t width,

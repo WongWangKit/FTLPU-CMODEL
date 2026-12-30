@@ -183,6 +183,10 @@ public:
     std::fill(wave_.begin(), wave_.end(), Commands{});
     cycle_ = 0;
   }
+  void advance_idle(std::size_t n) {
+    if (!idle()) throw std::logic_error("cannot skip active quantizer");
+    cycle_ += n;
+  }
   bool idle() const {
     return std::none_of(wave_.begin() + 1, wave_.end(),
                         [](auto &q) { return q.load || q.execute; }) &&
@@ -195,7 +199,7 @@ public:
   // Shift from row zero. Slots in wave_[1..] contain future local executions.
   void tick(StreamRegisterFabric &fabric, std::size_t column,
             std::optional<QuantInstruction> issue = {},
-            std::optional<QuantScaleLoadInstruction> load = {}) {
+            std::optional<QuantScaleLoadInstruction> load = {}, bool timing = false) {
     if (issue || load) {
       if (rows_.size() > hw::kTileRows || lanes < 4 || lanes % 2)
         throw std::invalid_argument("unsupported quantization SR geometry");
@@ -225,9 +229,9 @@ public:
               "quantization scale slot empty or format mismatch");
       }
       if (param)
-        row.slots[param->buffer] = read_slot(fabric, column, r, *param);
+        row.slots[param->buffer] = read_slot(fabric, column, r, *param, timing);
       if (execute)
-        capture(fabric, column, r, row, *execute);
+        capture(fabric, column, r, row, *execute, timing);
       if (!row.pending.empty() && row.pending.front().due == cycle_) {
         const auto &w = row.pending.front();
         fabric.stage_payload_segment(column, r, StreamId::from_packed(w.stream),
@@ -299,11 +303,18 @@ private:
 
   static Slot read_slot(StreamRegisterFabric &fabric, std::size_t column,
                         std::size_t row,
-                        const QuantScaleLoadInstruction &load) {
+                        const QuantScaleLoadInstruction &load, bool timing) {
     const bool fp32 = load.format == QuantScaleFormat::Fp32;
     const auto raw =
         read_scalar(fabric, column, row, load.source, fp32 ? 4 : 1);
     Slot slot{load.format, raw, 0};
+    // Scale data may itself be a timing token. Consume the same lanes but
+    // retain only the format and the slot lifetime in timing mode.
+    if (timing) {
+      if (load.format == QuantScaleFormat::NvFp4)
+        read_scalar(fabric, column, row, load.source + 1, 4);
+      return slot;
+    }
     switch (load.format) {
     case QuantScaleFormat::E8M0:
       if (raw == 255)
@@ -327,9 +338,9 @@ private:
   }
 
   void capture(StreamRegisterFabric &fabric, std::size_t col, std::size_t r,
-               Row &row, const QuantInstruction &q) {
+               Row &row, const QuantInstruction &q, bool timing) {
     const auto &slot = *row.slots[q.buffer];
-    const double divisor = slot.divisor();
+    const double divisor = timing ? 1 : slot.divisor();
     const bool second_half = q.fp4() && (row.elements / lanes) % 2;
     if (!second_half)
       row.packed = {};
@@ -338,8 +349,9 @@ private:
       for (unsigned p = 0; p < q.planes(); ++p) {
         auto id = StreamId::from_packed(q.source + p);
         fabric.consume(col, r, lane, id, "activation quantizer");
-        bits |= std::uint32_t(fabric.cell(col, r, lane, id).data) << (8 * p);
+        if (!timing) bits |= std::uint32_t(fabric.cell(col, r, lane, id).data) << (8 * p);
       }
+      if (timing) continue;
       const auto x = std::bit_cast<float>(q.fp32_input ? bits : bits << 16);
       const auto v = quantize(x, divisor, q.fp4());
       if (q.fp4()) {
