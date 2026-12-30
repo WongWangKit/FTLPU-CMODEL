@@ -275,6 +275,82 @@ void dma_response() {
         v.vector_tag == 87, "DMA readback or tag");
 }
 
+void wrapped_credits() {
+    Ddr4Model d(fixture());
+    C2cDmaEngine dma(d, 3);
+    constexpr unsigned n = 17;
+    for (unsigned i = 0; i < 3; ++i) dma.send(pattern(i));
+    bool full = false;
+    try { dma.send(pattern(99)); } catch (const std::logic_error&) { full = true; }
+    check(full && !dma.can_send() && !dma.drained(), "TX credit overflow accepted");
+    dma.reset();
+    check(dma.drained() && dma.can_send(), "DMA reset retained buffered vectors");
+
+    dma.issue(C2cDmaInstruction::Store(0, n, width));
+    unsigned sent = 0;
+    for (unsigned t = 0; t < 10000 && !dma.drained(); ++t) {
+        if (sent < n && dma.can_send()) dma.send(pattern(53 + sent++));
+        dma.tick();
+        d.tick();
+    }
+    check(sent == n && dma.drained() && d.drained(), "wrapped writes stuck");
+    for (unsigned i = 0; i < n; ++i)
+        check(d.read_vector(i * width).payload == pattern(53 + i).payload, "TX order");
+
+    dma.issue(C2cDmaInstruction::Load(0, n, width, 87));
+    unsigned received = 0;
+    bool waited = false;
+    const C2cVector* held = nullptr;
+    for (unsigned t = 0; t < 10000 && received < n; ++t) {
+        dma.tick();
+        d.tick();
+        check(dma.receive_queue_size() + dma.outstanding_reads() <= 3, "RX overcommit");
+        if (!dma.receive_ready()) continue;
+        if (!held) held = &dma.front_received();
+        check(held == &dma.front_received() && held->vector_tag == 87 + received,
+              "RX front changed under backpressure");
+        waited |= dma.receive_queue_size() == 3;
+        if (!waited || t % 3) continue;
+        const auto v = dma.pop_received();
+        check(v.vector_tag == 87 + received && v.payload == pattern(53 + received).payload,
+              "wrapped RX vector or tag mismatch");
+        held = nullptr;
+        ++received;
+    }
+    check(waited && received == n && dma.drained() && d.drained(), "RX drain");
+}
+
+void shuffled_completions() {
+    Ddr4Model d(fixture());
+    constexpr unsigned n = 17;
+    std::array<Ddr4Model::RequestId, n> reads{}, writes{};
+    for (unsigned i = 0; i < n; ++i) {
+        const auto addr = width * i;
+        writes[i] = d.request_write(addr, pattern(71 + i), 1);
+        for (unsigned t = 0; t < 500 && !d.idle(); ++t) d.tick();
+        check(d.idle() && !d.drained(), "write completion retention");
+        reads[i] = d.request_read(addr, 0);
+        for (unsigned t = 0; t < 500 && !d.idle(); ++t) d.tick();
+        check(d.idle() && !d.drained(), "read completion retention");
+    }
+    for (unsigned k = 0; k < n; ++k) {
+        const auto r = (7 * k) % n, w = (11 * k) % n;
+        check(d.read_completion_ready(reads[r]) && d.write_completion_ready(writes[w]),
+              "completion vanished before collection");
+        const auto data = d.pop_read_completion(reads[r]);
+        const auto ack = d.pop_write_completion(writes[w]);
+        check(data.address == width * r && ack.address == width * w &&
+              data.vector.payload == pattern(71 + r).payload, "mistaken completion identity");
+        bool stale_read = false, stale_write = false;
+        try { d.pop_read_completion(reads[r]); }
+        catch (const std::logic_error&) { stale_read = true; }
+        try { d.pop_write_completion(writes[w]); }
+        catch (const std::logic_error&) { stale_write = true; }
+        check(stale_read && stale_write, "duplicate completion accepted");
+    }
+    check(d.drained(), "completion leak");
+}
+
 void shared_ports() {
     auto c = fixture();
     c.write_latency_cycles = 100;
@@ -462,6 +538,8 @@ int main() try {
     locality_fixture();
     age_and_refresh();
     dma_response();
+    wrapped_credits();
+    shuffled_completions();
     shared_ports();
     mixed_budget();
     max_budget();

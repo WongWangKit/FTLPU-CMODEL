@@ -252,17 +252,18 @@ public:
 
     ReadCompletion pop_read_completion(RequestId id)
     {
-        if (!read_completion_ready(id)) {
-            throw std::logic_error(
-                "DDR4 read completion is not ready or is out of order");
-        }
         const auto it = std::find_if(
             read_completions_.begin(), read_completions_.end(),
             [id](const ReadCompletion& completion) {
                 return completion.id == id;
             });
+        if (it == read_completions_.end()) {
+            throw std::logic_error(
+                "DDR4 read completion is not ready or is out of order");
+        }
         auto completion = std::move(*it);
-        read_completions_.erase(it);
+        if (it != read_completions_.end() - 1) *it = std::move(read_completions_.back());
+        read_completions_.pop_back();
         return completion;
     }
 
@@ -276,17 +277,18 @@ public:
 
     WriteCompletion pop_write_completion(RequestId id)
     {
-        if (!write_completion_ready(id)) {
-            throw std::logic_error(
-                "DDR4 write completion is not ready or is out of order");
-        }
         const auto it = std::find_if(
             write_completions_.begin(), write_completions_.end(),
             [id](const WriteCompletion& completion) {
                 return completion.id == id;
             });
+        if (it == write_completions_.end()) {
+            throw std::logic_error(
+                "DDR4 write completion is not ready or is out of order");
+        }
         const auto completion = *it;
-        write_completions_.erase(it);
+        if (it != write_completions_.end() - 1) *it = std::move(write_completions_.back());
+        write_completions_.pop_back();
         return completion;
     }
 
@@ -750,8 +752,12 @@ private:
     }
 
     std::vector<ActiveRequest> active_{};
-    std::deque<ReadCompletion> read_completions_{};
-    std::deque<WriteCompletion> write_completions_{};
+    // Retired replies are private sets queried exclusively by unique ID.
+    // No consumer observes their host storage order. Keep high-water capacity
+    // and erase by moving only the last slot. Pending and in-flight requests,
+    // arbitration, command order and response credits are independent of this.
+    std::vector<ReadCompletion> read_completions_{};
+    std::vector<WriteCompletion> write_completions_{};
     std::optional<BeatTrace> last_beat_{};
     RequestId next_request_id_{1};
     std::size_t cycle_{0};

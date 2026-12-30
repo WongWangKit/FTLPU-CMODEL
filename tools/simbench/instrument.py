@@ -37,14 +37,18 @@ def instrument(root):
     write_branch = "            if (a.write())"
     push = "                responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});"
     anchor = write_branch + (" {\n" if write_branch + " {\n" + push in ddr else "\n") + push
+    def retirement(name):
+        old = f"        {name}_completions_.erase(it);"
+        return old if old in ddr else f"        {name}_completions_.pop_back();"
+
     change("c2c/ddr4", [
         ("        accept_address(transport_lane, false);\n        const auto id = allocate_request_id();",
          "        simbench::ddr(1,cycle_,id,address,transport_lane.value_or(~std::size_t{}));", True),
         ("        accept_address(transport_lane, true);\n        const auto id = allocate_request_id();",
          "        simbench::ddr(2,cycle_,id,address,transport_lane.value_or(~std::size_t{})); simbench::ddr.packet(vector);", True),
-        ("        read_completions_.erase(it);",
+        (retirement("read"),
          "        simbench::ddr(3,cycle_,id,completion.address); simbench::ddr.packet(completion.vector);", True),
-        ("        write_completions_.erase(it);", "        simbench::ddr(4,cycle_,id,completion.address);", True),
+        (retirement("write"), "        simbench::ddr(4,cycle_,id,completion.address);", True),
         (anchor,
          "            simbench::ddr(5,cycle_,r.id,r.address,a.due,a.write());", False),
         ("            write_completions_.push_back(b.reply);",

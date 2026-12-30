@@ -56,6 +56,11 @@ public:
             throw std::invalid_argument(
                 "C2C DMA stream count exceeds the physical fabric");
         }
+        for (std::size_t i = 0; i < stream_count_; ++i) {
+            inbound_[i].initialize(fifo_depth_vectors_);
+            outbound_[i].initialize(fifo_depth_vectors_);
+            pending_requests_[i].initialize(fifo_depth_vectors_);
+        }
     }
 
     void reset()
@@ -225,6 +230,33 @@ private:
         const auto &a=*active_[stream];
         cycle_trace_.push_back({stage,a.instruction,address,tag,index,a.next_vector_index,a.completed_vectors,pending_requests_[stream].size(),inbound_[stream].size()});
     }
+    // TX, RX and outstanding transactions have a hard bound established
+    // at construction. Keep each front stable while more beats arrive.
+    // The instruction and notification queues have different lifetimes.
+    template<class T>
+    class CreditFifo {
+        std::vector<T> storage_;
+        std::size_t first_{}, count_{};
+    public:
+        void initialize(std::size_t n) { storage_.resize(n); }
+        bool empty() const noexcept { return count_ == 0; }
+        std::size_t size() const noexcept { return count_; }
+        void clear() noexcept { first_ = count_ = 0; }
+        const T& front() const { return storage_[first_]; }
+        T& front() { return storage_[first_]; }
+        void pop_front() {
+            if (!count_) throw std::logic_error("C2C DMA credit underflow");
+            if (++first_ == storage_.size()) first_ = 0;
+            --count_;
+        }
+        void push_back(T&& value) {
+            if (count_ == storage_.size()) throw std::logic_error("C2C DMA credit overflow");
+            const auto end = first_ + count_;
+            storage_[end < storage_.size() ? end : end - storage_.size()] = std::move(value);
+            ++count_;
+        }
+    };
+
     struct ActiveTransfer {
         C2cDmaInstruction instruction{};
         std::size_t next_vector_index{0};
@@ -350,11 +382,11 @@ private:
     std::size_t fifo_depth_vectors_{hw::config::kDmaFifoDepthVectors};
     std::size_t stream_count_{1};
     std::size_t transport_lane_base_{0};
-    std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection> outbound_{};
-    std::array<std::deque<C2cVector>, hw::kC2cStreamsPerDirection> inbound_{};
+    std::array<CreditFifo<C2cVector>, hw::kC2cStreamsPerDirection> outbound_{};
+    std::array<CreditFifo<C2cVector>, hw::kC2cStreamsPerDirection> inbound_{};
     std::array<std::deque<C2cDmaInstruction>, hw::kC2cStreamsPerDirection> queues_{};
     std::array<std::optional<ActiveTransfer>, hw::kC2cStreamsPerDirection> active_{};
-    std::array<std::deque<PendingRequest>, hw::kC2cStreamsPerDirection>
+    std::array<CreditFifo<PendingRequest>, hw::kC2cStreamsPerDirection>
         pending_requests_{};
     std::optional<BeatTrace> last_beat_{};
     std::vector<Completion> completions_{};
