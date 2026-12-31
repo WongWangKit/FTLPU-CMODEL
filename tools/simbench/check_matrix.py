@@ -47,8 +47,14 @@ def ddr(first, second):
     require(first.stat().st_size > 0 and file_hash(first) == file_hash(second),
             f"DDR history differs in {second}")
     with first.open('rb') as file:
-        counts = Counter(line.split(maxsplit=1)[0].decode() for line in file)
-    require(counts["T"] == 32 and min(counts[k] for k in "AEGCRWX") > 0,
+        counts = Counter()
+        trials = []
+        for line in file:
+            key, value = line.split(maxsplit=1)
+            counts[key.decode()] += 1
+            if key == b"T":
+                trials.append(int(value.split(maxsplit=1)[0]))
+    require(trials == list(range(32)) and min(counts[k] for k in "AEGCRWX") > 0,
             f"missing coverage in {first}")
     labels = dict(T="trials", A="accepted", E="edges", G="grants", C="completed",
                   R="reads", W="writes", X="resets")
@@ -129,6 +135,8 @@ def main():
     ap.add_argument("output", type=Path)
     ap.add_argument("--endpoints", action="store_true",
                     help="require auditio- runs with actual SXM and C2C issues on both sides")
+    ap.add_argument("--replay-dir", type=Path, default=Path("logs/replay"),
+                    help="directory of paired original and candidate DDR logs")
     ap.add_argument("--audit-stage", help="another audit suffix, with verified probe sources")
     ap.add_argument("--baseline", type=Path, nargs=4, default=[
         Path("logs/test-ref32-32v1-ref.log"), Path("logs/test-ref32-32v2-ref.log"),
@@ -144,7 +152,7 @@ def main():
         print(config, now['passed'], '/', now['total'], now['failures'])
     memory = {}
     for machine, label in (("32","test-credit-32v1"), ("max-fifo32","base")):
-        prefix = f"logs/replay/{args.stage}-{label}-"
+        prefix = f"{args.replay_dir}/{args.stage}-{label}-"
         memory[machine] = ddr(Path(prefix+'baseline.txt'), Path(prefix+args.stage+'.txt'))
         print(machine, memory[machine]['edges'], 'DDR edges')
     tag = args.audit_stage or args.stage

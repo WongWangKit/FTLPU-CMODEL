@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from check_matrix import ddr
 from collect import compare_edges, compare_endpoints, endpoint_coverage
 
 
@@ -13,6 +14,23 @@ class EdgeLogTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.a = Path(directory.name) / 'before'
         self.b = Path(directory.name) / 'after'
+
+    def test_replay_covers_all_wheel_boundaries(self):
+        def write(ids):
+            data = ''.join(f'T {i} 0 320 1 7\n' for i in ids)
+            data += ''.join(f'{key} 1\n' for key in 'AEGCRWX')
+            self.a.write_text(data, encoding='ascii')
+            self.b.write_bytes(self.a.read_bytes())
+
+        write(range(32))
+        self.assertEqual(ddr(self.a, self.b)['trials'], 32)
+        self.b.write_bytes(self.b.read_bytes().replace(b'E 1', b'E 2'))
+        with self.assertRaisesRegex(ValueError, 'history differs'):
+            ddr(self.a, self.b)
+        for ids in (range(24), (*range(31), 30), reversed(range(32))):
+            write(ids)
+            with self.assertRaisesRegex(ValueError, 'missing coverage'):
+                ddr(self.a, self.b)
 
     def test_each_edge_domain(self):
         data = list(range(16))
