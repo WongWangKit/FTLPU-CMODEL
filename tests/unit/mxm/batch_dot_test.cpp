@@ -294,9 +294,85 @@ static void check_activation_line() {
     }
 }
 
+// Exercise the 256-bit fallback on development hosts that normally select
+// AVX-512. Check signed ties, sticky flags, alternate rounding, FTZ and DAZ.
+static void check_avx2_packets() {
+    if (!__builtin_cpu_supports("avx2")) return;
+    std::mt19937 rng(173);
+    std::array<std::uint16_t,16> a{};
+    std::array<std::uint16_t,256> b{};
+    std::uint32_t left[16],right[16],actual[16],sum[16];
+    constexpr std::uint32_t edge[] = {
+        0,0x80000000,1,0x807fffff,0x00800000,0x7f7fffff,0x7f800000,0xff800000,
+        0x7f800001,0xffc00000,0x3f800000,0xbf800000,0x33800000,0x33800001,0x3f800001,0x80800000
+    };
+    unsigned paths[5]{};
+    const unsigned saved = _mm_getcsr();
+    for (unsigned t=0; t<24576; ++t) {
+        const unsigned head=rng()%16;
+        const unsigned sx=std::array{2,7,13,20,21,22,5,16}[t%8];
+        const unsigned sw=t%8<6 ? 7 : 20;
+        auto term = [&](unsigned span) {
+            return std::uint16_t((rng()&0x807f) | ((rng()%13 ? 104+rng()%(span+1) : 0)<<7));
+        };
+        for (auto& x:a) x=term(sx);
+        for (auto& x:b) x=term(sw);
+        if (t%27==0) b[rng()%256]=0x7fc1;
+        if (t%29==0) a[rng()%16]=0xff80;
+        if (t%31==0) {
+            // Exact cancellation.
+            for (unsigned j=0; j<16; j+=2) {
+                a[j+1]=a[j];
+                for (unsigned i=0; i<256; i+=16) b[i+j+1]=b[i+j]^0x8000;
+            }
+        }
+        NarrowOperand x{};
+        NarrowWeights w{};
+        prepare_operand(x,a.data());
+        prepare_weights(w,b.data(),head,true);
+        for (unsigned j=0; j<16; ++j) {
+            left[j] = t%3 ? rng() : edge[j];
+            right[j] = t%3 ? rng() : edge[(j+t)%16];
+        }
+        const auto rhs = t%7 ? right : nullptr;
+        const unsigned caller = 0x1f80u | ((t%4)<<13) | (t%5 ? 0x8040u : 0) | (t & 63);
+        _mm_setcsr(caller);
+        bool eligible;
+        {
+            PacketRoundScope rne;
+            eligible = narrow_dot_avx2(x,w,actual);
+            add_packet_avx2(left,rhs,sum);
+        }
+        const auto after = _mm_getcsr();
+        _mm_setcsr(saved);
+        if (after != caller) throw std::logic_error("AVX2 changed MXCSR");
+        for (unsigned j=0; j<16; ++j)
+            if (sum[j] != add(left[j],rhs ? right[j] : 0))
+                throw std::logic_error("AVX2 partial add mismatch");
+        if (!eligible) {
+            ++paths[4];
+            continue;
+        }
+        ++paths[!w.compact ? 3 : fits_signed_dot(x,w) ? 0 : fits_split_dot(x,w) ? 1 : 2];
+        for (unsigned j=0; j<16; ++j) {
+            std::array<std::uint16_t,16> weight;
+            std::copy_n(b.data()+16*((head+j)&15),16,weight.data());
+            const auto expected=dot(a,weight);
+            if (expected.alignment_lost || expected.bits!=actual[j])
+                throw std::logic_error("AVX2 packet mismatch trial "+std::to_string(t));
+        }
+    }
+    if (std::count(std::begin(paths),std::end(paths),0u))
+        throw std::logic_error("missing AVX2 packet path");
+    std::cout<<"AVX2 packed/split/unpack/wide/fallback";
+    for (auto count : paths) std::cout<<" "<<count;
+    std::cout<<"\n";
+}
+
+template<bool Avx2>
 static void check_cells() {
     using namespace ftlpu::rtl;
-    if (!narrow_available()) return;
+    if (Avx2 ? !__builtin_cpu_supports("avx2") : !narrow_available()) return;
     Config c;
     c.terms=c.outputs=16;
     Supercell bottom(c,true,false), top(c,false,true);
@@ -348,9 +424,9 @@ static void check_cells() {
             w.assign(in.weight);
             // The second row intentionally sees mistagged and missing operands.
             top.tick_ports(in.activation,in.weight,bottom.output().partial);
-            q.tick(a,w,p.partial(),true);
+            q.tick<Avx2>(a,w,p.partial(),true);
             bottom.tick(in);
-            p.tick(a,w,{},false);
+            p.tick<Avx2>(a,w,{},false);
             check(bottom,p);check(top,q);
             applications+=2;
         }
@@ -431,7 +507,9 @@ int main() {
     check_packed_terms();
     check_extended_terms();
     check_activation_line();
-    check_cells();
+    check_cells<false>();
+    check_avx2_packets();
+    check_cells<true>();
     if (__builtin_cpu_supports("avx2")) {
         check_dot<8>(dot_avx2<8>, "avx2");
         check_dot<16>(dot_avx2<16>, "avx2");

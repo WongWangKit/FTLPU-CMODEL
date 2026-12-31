@@ -1,6 +1,6 @@
 #pragma once
 #include <cstring>
-#include "ftlpu/core/narrow_dot.hpp"
+#include "ftlpu/core/avx2_packet.hpp"
 #include "ftlpu/mxm/native_datapath.hpp"
 
 namespace ftlpu::rtl {
@@ -76,13 +76,19 @@ public:
     fp::NarrowWeights decoded{};
     unsigned head{}, count{};
     void clear() { count = head = 0; decoded.prepared = false; }
+    template<bool Avx2>
     __attribute__((always_inline)) void compute(const ActivationPort& a, Status& d, std::uint32_t* bits) {
       d.mask = std::uint16_t((1u << count) - 1);
       d.tag = a.tag;
       d.lost = 0;
       if (count==16) {
-        if (!decoded.prepared) fp::prepare_packet_weights(decoded,data.data(),head);
-        if (fp::narrow_dot(a.packed,decoded,bits)) return;
+        if constexpr (Avx2) {
+          if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head,true);
+          if (fp::narrow_dot_avx2(a.packed,decoded,bits)) return;
+        } else {
+          if (!decoded.prepared) fp::prepare_packet_weights(decoded,data.data(),head);
+          if (fp::narrow_dot(a.packed,decoded,bits)) return;
+        }
       }
       compute_aligned(a,d,bits);
     }
@@ -150,6 +156,7 @@ public:
   bool activation_valid{};
   bool fault{};
 
+  template<bool Avx2 = false>
   __attribute__((always_inline))
   void tick(Phase phase, Payload& product, Payload& sum, Banks& banks,
             const ActivationPort& a, const WeightPort& w,
@@ -168,7 +175,10 @@ public:
       fault |= d.mask!=below.mask || wrong;
       p.mask = wrong ? 0 : std::uint16_t(d.mask & below.mask);
     }
-    if (p.mask) fp::add_packet(product.bits,below.bits,sum.bits,host_gradual);
+    if (p.mask) {
+      if constexpr (Avx2) fp::add_packet_avx2(product.bits,below.bits,sum.bits);
+      else fp::add_packet(product.bits,below.bits,sum.bits,host_gradual);
+    }
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
 
@@ -176,7 +186,7 @@ public:
     if (a.valid) {
       auto& bank = banks[a.buffer];
       fault |= bank.count!=16;
-      bank.compute(a,d,product.bits);
+      bank.compute<Avx2>(a,d,product.bits);
       if (d.mask) live_ = std::max(live_,unsigned(dots_.size()));
     } else {
       d.mask = 0;
@@ -218,10 +228,17 @@ public:
   Register partial() const { return PacketPipe::partial(phase_,storage_[phase_.sum()]); }
   Register dot() const { return PacketPipe::dot(phase_,storage_[phase_.dot]); }
   void reset() { phase_ = {}; PacketPipe::reset(weights_); }
+  template<bool Avx2 = false>
   void tick(const ActivationPort& a, const WeightPort& w,
             Register below, bool last) {
-    PacketPipe::tick(phase_, storage_[phase_.dot], storage_[phase_.sum()],
-                     weights_, a, w, below, last);
+    if constexpr (Avx2) {
+      fp::PacketRoundScope rounding;
+      PacketPipe::tick<true>(phase_, storage_[phase_.dot], storage_[phase_.sum()],
+                             weights_, a, w, below, last);
+    } else {
+      PacketPipe::tick(phase_, storage_[phase_.dot], storage_[phase_.sum()],
+                       weights_, a, w, below, last);
+    }
     phase_.advance();
   }
 };

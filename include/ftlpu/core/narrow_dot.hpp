@@ -80,7 +80,8 @@ inline void prepare_operand(NarrowOperand& out, const std::uint16_t* data) {
     }
   }
 }
-inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, unsigned head) {
+inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, unsigned head,
+                            [[maybe_unused]] bool avx2_pairs = false) {
   out.prepared = true;
   out.base = narrow_base<256>(row_major);
   out.compact = false;
@@ -94,7 +95,7 @@ inline void prepare_weights(NarrowWeights& out,const std::uint16_t* row_major, u
     }
   }
 #ifdef FTLPU_X86_DOT
-  if (out.largest <= 32767 && __builtin_cpu_supports("avx512vnni")) {
+  if (out.largest <= 32767 && (avx2_pairs || __builtin_cpu_supports("avx512vnni"))) {
     for (unsigned j=0; j<8; ++j)
       for (unsigned n=0; n<16; ++n)
         out.coeff[j][n] = pair16(out.coeff[2*j][n],out.coeff[2*j+1][n]);

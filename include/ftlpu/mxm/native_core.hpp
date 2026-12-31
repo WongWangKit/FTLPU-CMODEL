@@ -151,7 +151,8 @@ public:
         dequant_queue_(c.queue_depth), backend_queue_(c.queue_depth) {
     c_.validate();
 #ifdef FTLPU_X86_DOT
-    if (c.terms == 16 && c.outputs == 16 && fp::narrow_available()) {
+    if (c.terms == 16 && c.outputs == 16 &&
+        (fp::narrow_available() || __builtin_cpu_supports("avx2"))) {
       packets_.resize(c.rows*c.columns);
       packet_weights_.resize(packets_.size());
       packet_registers_.resize(PacketPipe::planes*packets_.size());
@@ -320,7 +321,8 @@ public:
 #ifdef FTLPU_X86_DOT
       if (!packets_.empty()) {
         const auto& w = dequantizers_[r].output().weight;
-        if (__builtin_cpu_supports("avx512vnni")) tick_vnni(r, ingress, w);
+        if (!fp::narrow_available()) tick_avx2(r, ingress, w);
+        else if (__builtin_cpu_supports("avx512vnni")) tick_vnni(r, ingress, w);
         else tick_packets(r, ingress, w);
       } else
 #endif
@@ -478,9 +480,14 @@ private:
   std::vector<PacketPipe::Payload> packet_registers_;
   std::vector<PacketPipe::Banks> packet_weights_;
   std::vector<PacketPipe::ActivationLine> activation_lines_;
-  // Packet storage exists only after narrow_available() checked both CPU
-  // extensions. Compile the complete row for that ISA to avoid a transition
-  // at every column. Each edge still consumes the old left and below ports.
+  // Select the host ISA outside the column loop. All three paths share
+  // the same registers and consume the old left and below ports.
+  __attribute__((target("avx2")))
+  void tick_avx2(std::size_t r, const std::optional<Activation>& a,
+                 const std::optional<Weight>& w) {
+    fp::PacketRoundScope rounding;
+    clock_row<true>(r, a, w);
+  }
   __attribute__((target("avx512f,avx512dq")))
   void tick_packets(std::size_t r, const std::optional<Activation>& a,
                     const std::optional<Weight>& w) {
@@ -493,6 +500,7 @@ private:
                  const std::optional<Weight>& w) {
     clock_row(r, a, w);
   }
+  template<bool Avx2 = false>
   __attribute__((always_inline))
   void clock_row(std::size_t r, const std::optional<Activation>& a,
                  const std::optional<Weight>& w) {
@@ -546,7 +554,7 @@ private:
         }
       }
       auto& cell = row[col];
-      cell.tick(phase, products[col], sums[col], weights[col], line.at(col),
+      cell.tick<Avx2>(phase, products[col], sums[col], weights[col], line.at(col),
                 col ? row[col-1].weight : load,
                 r ? (row-c_.columns)[col].partial(phase, *(sums+col-c_.columns))
                   : PacketPipe::Register{},
