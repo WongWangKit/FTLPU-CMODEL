@@ -2,6 +2,7 @@
 #include "ftlpu/core/hemisphere.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
 #include <bit>
+#include "ftlpu/vxm/group_wave.hpp"
 
 namespace ftlpu {
 // NVX3 adapts new_vxm_fzd's broadcast Q[i % L] and pair routing to native
@@ -34,6 +35,7 @@ struct VxmGroupProgram {
     GroupFunction function{};
     bool operator==(const Special &) const = default;
   };
+  std::optional<VxmWave> wave;
   unsigned length = 1;
   std::uint16_t heads = 0xffff;
   GroupRoute route{};
@@ -63,6 +65,12 @@ struct VxmGroupProgram {
 
 inline void validate_vxm_groups(const VxmGroupProgram &p, unsigned count,
                                 unsigned ii) {
+  if (p.wave) {
+    VxmGroupProgram canonical;
+    canonical.wave=p.wave;
+    if (p!=canonical) throw std::invalid_argument("NVX3 mixed wave and broadcast");
+    return p.wave->validate(count,ii);
+  }
   using O = rtl::VxmOperation;
   using S = GroupSource;
   if (!count || count > kVxmResidentMaxCount || !ii || ii > 255 ||
@@ -124,6 +132,7 @@ struct VxmGroupTiming {
            distance(p.destination(h), (h + p.length - 1) / 2);
   }
   static unsigned last(const VxmGroupProgram &p, unsigned count, unsigned ii) {
+    if (p.wave) return p.wave->last(count,ii);
     unsigned n = 0;
     for (unsigned h = 0; h < 16; ++h)
       if (p.heads >> h & 1)
@@ -136,6 +145,10 @@ inline void encode_vxm_groups(std::vector<std::uint32_t> &w,
                               const VxmGroupProgram &p, unsigned count,
                               unsigned ii, bool per_token) {
   validate_vxm_groups(p, count, ii);
+  if (p.wave) {
+    WaveTable table;
+    return encode_wave(w,table,*p.wave,count,ii,per_token);
+  }
   w.push_back(std::countr_zero(p.length) | count << 2 | ii << 12 |
               unsigned(p.route) << 20 | unsigned(p.swap_output) << 22 |
               unsigned(p.lhs) << 23 | unsigned(p.rhs) << 24 |
@@ -151,9 +164,20 @@ inline void encode_vxm_groups(std::vector<std::uint32_t> &w,
 }
 template <class Get>
 VxmGroupProgram decode_vxm_groups(Get &get, std::uint32_t &count,
-                                  std::uint32_t &ii, bool &per_token) {
+                                  std::uint32_t &ii, bool &per_token,
+                                  std::vector<VxmWave> *templates=nullptr) {
   VxmGroupProgram p;
-  auto header = get(0x0fffffff);
+  auto header = get(0x1fffffff);
+  if (header & (1u<<28)) {
+    if ((header&0x17f00003u)!=kWaveTag) throw std::invalid_argument("NVX3 wave header");
+    count=header>>2&1023;
+    ii=header>>12&255;
+    per_token=header>>27&1;
+    std::vector<VxmWave> local;
+    p.wave=decode_wave(get,templates ? *templates : local);
+    validate_vxm_groups(p,count,ii);
+    return p;
+  }
   p.length = 1u << (header & 3);
   if (p.length > 4)
     throw std::invalid_argument("NVX3 chain length");

@@ -4,16 +4,16 @@
 
 **结论**　在 LPU32 和 MAX 整机 CModel 中，16 条独立 FP16 ADD 或 MUL 链连续处理 96 行，每条链每拍接收一行。16 条 FP32 SUM 或 MAX 反馈链同样达到 II=1。16 个基本 ALU 在两类测试里都已占满。二元和反馈是分开执行的两种程序，不能据此把 16 次二元计算和 16 次累加合并计作同拍 32 次基本运算。
 
-## 入口和兼容性
+## 广播模式的入口和兼容性
 
 | 使用方式 | 执行路径 |
 | --- | --- |
 | 默认构建 | 保持 NVX1、字典、原生 tile 和原驻留控制器。默认装载器拒绝 NVX3。 |
 | 启用 `FTLPU_EXPERIMENTAL_VXM_GROUPS`，提交 NVX3 | `ProgramStorage::NativeVxm` → [ICU 写入与 seal](../include/ftlpu/system/icu.hpp) → [VxmProgramQueue](../include/ftlpu/vxm/program.hpp) → [VxmSlice](../include/ftlpu/vxm/slice.hpp) → 每 SL 一个原驻留控制器和一个 [VxmGroupEngine](../include/ftlpu/vxm/group_engine.hpp)。 |
-| 同时启用 NVX2 | NVX1、NVX2、NVX3 分别按镜像版本选择。NVX3 使用独立程序，禁止在同一镜像混排。NVX2 的 HOLD 条件未扩展到 NVX3。 |
+| 同时启用 NVX2 | NVX1、NVX2、NVX3 分别按镜像版本选择。NVX3 使用独立程序，禁止在同一镜像混排。广播模式不使用 HOLD。独立组模式的条件见文末。 |
 | 端口级 `CModel::vxm()` | 继续使用原 tile。双侧 SR 和 MEM 的测试入口为 [TspSliceSystem](../include/ftlpu/system/tsp_slice_system.hpp)。 |
 
-开启选项后 `VxmCommand`、`VxmSlice`、`VxmTile`、`UnitActivity` 的 C++ 布局发生变化。消费者要继承 `ftlpu_cmodel` 的 PUBLIC 定义并一起重编译。已有 NVX1/NVX2 镜像沿用原字节和时序。要使用新结构，需要显式生成 NVX3 并按新端口日历排程。当前 SOFTWARE 没有生成该镜像，默认目标 JSON 不宣称该能力。
+开启选项后 `VxmCommand`、`VxmSlice`、`VxmTile`、`UnitActivity` 的 C++ 布局发生变化。消费者要继承 `ftlpu_cmodel` 的 PUBLIC 定义并一起重编译。已有 NVX1/NVX2 镜像沿用原字节和时序。要使用新结构，需要显式生成 NVX3 并按新端口日历排程。SOFTWARE 临时分支生成下文的独立组镜像，默认目标 JSON 不宣称该能力。
 
 ## 端口、计算与反馈
 
@@ -103,4 +103,25 @@ ctest --test-dir build-g -R '^subsystem\.vxm\.groups$' -V
 | LPU32，同时开启 GROUPS、COLUMNS、ALL_SPECIAL | NVX1、NVX2、NVX3 编解码与整机数据通路 5/5。 |
 | MAX，分组选项开启 | 原生和分组整机测试 2/2。 |
 
-测试还覆盖同组 SFU 争用、非法反馈、早切换、缺失输入、被动桥冲突、镜像截断及容量越界的拒绝。连续配置依次执行 SUM → RCP、RSQRT、LOG，核对 FP32 低高拍和 BF16 写回。这里验证的是指令级 CModel 的可调度性和数值，单拍 FP32 加法反馈及 8 份 LUT 的时钟频率、面积、功耗仍需 RTL 与综合验证。本轮未做全量 CTest、DMA 装载 NVX3、SOFTWARE 编译、模型执行或 RTL 联合仿真。
+测试还覆盖同组 SFU 争用、非法反馈、早切换、缺失输入、被动桥冲突、镜像截断及容量越界的拒绝。连续配置依次执行 SUM → RCP、RSQRT、LOG，核对 FP32 低高拍和 BF16 写回。这里验证的是指令级 CModel 的可调度性和数值，单拍 FP32 加法反馈及 8 份 LUT 的时钟频率、面积、功耗仍需 RTL 与综合验证。上述广播版回归未覆盖全量 CTest、DMA 装载 NVX3、SOFTWARE 编译、模型执行或 RTL 联合仿真。
+
+## 后续扩展：NVX3 分组独立配置
+
+在上述广播版基础上，H3 还需要读取 FP32 部分和、保留图中的中间 BF16 舍入、让不同组执行不同运算。以下扩展由同一个 `FTLPU_EXPERIMENTAL_VXM_GROUPS` 控制。原有广播指令的时序、编码和拒绝条件不变。独立组指令需要同步更新 SOFTWARE，重编译依赖 `VxmCommand` 的目标。默认不开启，旧版 GROUPS 装载器也会拒绝这个扩展。
+
+### 控制字与执行路径
+
+- 镜像仍以 NVX3 开头。每条记录包含接受拍、控制字和一份配置或模板引用。控制字 bit 28 为 1、bit 1..0 为 3，count、II、per_token 沿用广播字段，其他位为零。配置首字为 24 位槽掩码。若 bit 31 为 1，低 31 位是之前按出现顺序登记的模板号。引用不增加模板号。配置内没有绝对发令时间。
+- 每个启用槽按编号顺序占两字，后接按左右顺序存放的 32 位立即数。首字字段为 opcode[3:0]、issue[13:4]、中间或最终 BF16 舍入[14]、外送[15] 和目标[19:16]。次字低两字节分别描述左右操作数，每字节低 3 位为来源，余 5 位为索引。0..15 号槽是基本 ALU，16..23 号槽是每组一份 SFU。函数选择和 LUT 读取只使用本组的物理端口。两个槽不能配置成同一资源。定义和检查见 [group_wave.hpp](../include/ftlpu/vxm/group_wave.hpp)。
+- `program.hpp` 在装载和构造时检查实际字数、模板引用、保留位和命令排空。ICU 发射仍沿用 VxmProgramQueue、VxmSlice 和每 SL 的驻留控制器。[group_engine.hpp](../include/ftlpu/vxm/group_engine.hpp) 根据配置选择原广播流水或 [VxmWaveEngine](../include/ftlpu/vxm/group_wave_engine.hpp)。两者复用同一组外部 SR 端口、LUT 和活动计数。NVX3 不调用 NVX2 执行器。
+- 配套的实验性 PAGE_HOLD 仅允许完整的独立组程序和 NMX2 一起使用。仍要求显式的重叠协议、逐页 MEM/SR 租约和排空窗口，普通广播程序不能凭此使用 HOLD。静态窗口按最后一个输出到达外部 SR 的时刻加各 SL 传播检查。所有计算侧寄存器随 HOLD 一起冻结。
+
+### 路由、舍入与时序
+
+独立模式使用 16 位轨道。入口编号为 16 × 半区 + 对号，出口为 8 × 半区 + 对号，东为 0、西为 1。每方向每拍仍有 16 对输入、8 对输出。独立选择器按指令将轨道分配给组，每组最多 4 对输入、2 对输出，可以把同侧两对拼为一个对齐的 FP32 字。广播模式的固定对号及 FP32 双拍输出保持不变。七个边界分别按实际行进方向收取输入与结果的带宽，每个方向不超过 16 对。FP32 运算和原值随链传递，不经外部 MEM。中间舍入在对应槽按原生 RNE 转 BF16，再精确扩回 FP32，外送时按指定宽度拆成小端字节。
+
+以当前 SL 接受沿为零点，首行执行握手仍在第 3 拍。设发射沿为 I、延迟为 L、组到外部端口有 d 个边界，输入消费沿为 I−1−d，最早第 4 拍。退休沿为 I+L，外送沿为 I+L+d。内部转发经过 max(1, 两组编号之差的绝对值) 拍。行流必须在到达沿消费。只有单行命令能够继续使用输入锁存器中的唯一结果。无可编程行延迟。Add 和 Max 反馈在退休沿先更新，末行才外送。计时模式也检查行标签，数值模式使用原生基本运算和函数表。
+
+### 本轮独立组回归
+
+在 MAX、LPU32 仅启用 GROUPS、LPU32 同时启用 GROUPS 和 COLUMNS 的 Release 构建中分别运行上述 `vxm_group_test`，三次整机测试均通过。新增 wave 用例每组从两侧各读一个 FP32，两个基本 ALU 同拍工作，一条链经 BF16 舍入后进 EXP，另一条独立取负。每组结果分别写回两侧 BF16。真实 MEM raw Macro、ICU 装载回读和 Full/Fast 时序比较通过。96 行中 SL0 的 16 ALU 在 44–139 拍连续发射，8 SFU 在 46–141 拍连续发射。61–131 拍每 lane 64 B 输入、32 B 输出同时满带宽。16 个基本槽与 8 个函数槽同时发射 94 拍。MAX 的 20 SL × 16 lane 共 491,520 个 BF16 写回值逐位通过，LPU32 的 4 SL × 8 lane 对应 49,152 个。另有模板越界、提前或迟到、重复轨道、非法 SFU 和输出别名的拒绝检查。这里给出的是指令级 CModel 结果，选择器面积和转发路径频率仍需 RTL 验证。

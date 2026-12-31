@@ -58,6 +58,17 @@ std::vector<Port> calendar(const Case &c) {
     for (unsigned i = 0; i < 2; ++i)
       ports.push_back({side, byte + i, start + at, n, c.ii, read});
   };
+  if (p.wave) {
+    for (unsigned g=0;g<8;++g) {
+      for (H side:{west,east}) {
+        const unsigned hops=side==west?g:7-g;
+        pair(side,4*g,11-hops);
+        pair(side,4*g+2,11-hops);
+        pair(side,2*g,(side==west?22:13)+hops,false);
+      }
+    }
+    return ports;
+  }
   for (unsigned h = 0; h < 16; ++h) {
     if (!(p.heads >> h & 1))
       continue;
@@ -90,6 +101,8 @@ float sample(const Case &c, H side, unsigned stream, unsigned row, unsigned sl,
              unsigned l) {
   const unsigned id = 2 * (stream / 4) + (side == east);
   const unsigned seed = 23 * id + 7 * sl + 11 * l;
+  if (c.p.wave) return side==west ? 0.0f :
+      float(1+(seed+row)%13)+0.501953125f;
   if (c.p.length == 4) {
     if (stream / 4 % 2 == 0)
       return side == west ? 2048.f : 1.f;
@@ -111,6 +124,14 @@ std::uint16_t reference(const Case &c, H dest, unsigned stream, unsigned row,
                         unsigned sl, unsigned l, const rtl::VxmTile &tile) {
   const auto &p = c.p;
   const unsigned g = stream / 2;
+  if (p.wave) {
+    if (dest==east)
+      return std::uint16_t(rtl::vxmath::narrow(bits(-sample(c,east,4*g,row,sl,l)),F::Bf16));
+    bool fault=false;
+    auto y=rtl::VxmArithmetic::exp(F::Fp32,bits(0.f),tile.lane_luts(l)[0],fault);
+    check(!fault,"wave EXP reference");
+    return std::uint16_t(rtl::vxmath::narrow(y,F::Bf16));
+  }
   if (p.length == 4)
     return half(sample(c, east, 4 * g + 2, row, sl, l) - 1.f);
   if (p.length == 2) {
@@ -190,7 +211,7 @@ Trace run(const Case &c, bool fast = false, Fault fault = Fault::None) {
   cmd.groups = c.p;
   cmd.resident.count = c.rows;
   cmd.resident.interval = c.ii;
-  if (c.p.length == 2)
+  if (c.p.length == 2 || c.p.wave)
     v.configure_native_lut(0, 0, 1u << 25);
   const auto program = encode_vxm_program_image({{{start, cmd, false}}});
   check(decode_vxm_program_image(program).first.runs.at(0).command.groups ==
@@ -215,6 +236,7 @@ Trace run(const Case &c, bool fast = false, Fault fault = Fault::None) {
           for (unsigned l = 0; l < lanes; ++l)
             mem.set_sram_lane_byte(
                 slice, 0, t, r, l,
+                c.p.wave ? std::uint8_t(bits(sample(c,side,s & ~3u,r,t,l))>>(8*(s&3))) :
                 std::uint8_t(half(sample(c, side, s & ~1u, r, t, l)) >>
                              (8 * (s & 1))));
     const std::array<MemMacro, 1> ops{
@@ -312,6 +334,7 @@ Trace run(const Case &c, bool fast = false, Fault fault = Fault::None) {
           if (a.fb == 65535)
             ++fb_count;
         }
+        if (c.p.wave) check(a.sfu==(in(14)?255u:0u),"wave SFU gap");
         check(a.basic == (in(12) ? 0xffffu : 0), "16-chain issue gap");
         check(a.fb == ((in(12) && cycle > start + t + 12 && c.p.reduction())
                            ? 0xffffu
@@ -357,7 +380,7 @@ Trace run(const Case &c, bool fast = false, Fault fault = Fault::None) {
   for (auto &u : busy.arithmetic)
     check(u.cycles == c.rows, "SL0 basic occupancy");
   for (auto &u : busy.sfu)
-    check(u.cycles == (c.p.length == 2 ? c.rows : 0), "SL0 SFU occupancy");
+    check(u.cycles == (c.p.length == 2 || c.p.wave ? c.rows : 0), "SL0 SFU occupancy");
   if (c.p.length == 1 && !c.p.reduction() && c.ii == 1)
     check(full == (c.rows - 7) * sls && overlap > 0 && mem_duplex > 0,
           "no bidirectional steady state");
@@ -534,6 +557,27 @@ int main() {
   try {
     validation();
     reconfigure();
+    Case wave{"wave",{},96};
+    auto &w=wave.p.wave.emplace();
+    using A=WaveSource;
+    for (unsigned g=0;g<8;++g) {
+      w.slots[2*g]={true,1,12,{A::Fp32,16+2*g},{A::Literal,0,bits(0.f)},true};
+      w.slots[2*g+1]={true,4,12,{A::Fp32,2*g},{},true,true,g};
+      w.slots[16+g]={true,6,14,{A::Result,2*g},{},true,true,8+g};
+    }
+    compare(wave);
+    VxmCommand cmd;
+    cmd.groups=wave.p;
+    cmd.resident.count=wave.rows;
+    auto image=encode_vxm_program_image({{{0,cmd,false},{512,cmd,false}}});
+    check(image.back()==0x80000000u && decode_vxm_program_image(image).first.runs.size()==2,
+          "wave template reuse");
+    image.back()++;
+    rejects([&]{decode_vxm_program_image(image);});
+    rejects([&]{auto bad=w; bad.slots[16].issue++; bad.validate(96,1);});
+    rejects([&]{auto bad=w; bad.slots[3].lhs.index=0; bad.validate(96,1);});
+    rejects([&]{auto bad=w; bad.slots[16].opcode=3; bad.validate(96,1);});
+    rejects([&]{auto bad=w; bad.slots[1].destination=1; bad.validate(96,1);});
     Case add{"add", {}, 96};
     add.p.q[0] = {O::Add, S::Auxiliary};
     compare(add);

@@ -101,6 +101,7 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
 #endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   std::size_t group_words = 3;
+  WaveTable templates;
 #endif
   for (std::size_t i = 0; i < p.runs.size(); ++i) {
     auto c = p.runs[i].command;
@@ -115,7 +116,11 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
       throw std::invalid_argument("NVX3 requires a homogeneous program");
     if (c.groups) {
       const auto &p3 = *c.groups;
-      group_words += 3 + p3.length + (p3.length + 1) / 2;
+      if (p3.wave) {
+        WaveWords record;
+        encode_wave(record,templates,*p3.wave,c.resident.count,c.resident.interval,false);
+        group_words+=1+record.size();
+      } else group_words += 3 + p3.length + (p3.length + 1) / 2;
       for (const auto &a : p3.q) group_words += a.rhs == GroupSource::Immediate;
       if (group_words > hw::kIcuVxmImemDepth * hw::kIcuVxmInstructionBits / 32)
         throw std::invalid_argument("NVX3 physical program capacity");
@@ -159,6 +164,16 @@ class VxmProgramQueue {
 public:
   void reset() { *this = {}; }
   bool done() const { return !active_; }
+  bool has_wave_program() const {
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    if (!program_.runs.empty()) {
+      for (const auto &run : program_.runs)
+        if (!run.command.groups || !run.command.groups->wave) return false;
+      return true;
+    }
+#endif
+    return false;
+  }
   bool has_column_program() const {
     for (const auto &run : program_.runs)
       if (uses_columns(run.command)) return true;
@@ -251,6 +266,9 @@ inline std::vector<std::uint32_t>
 encode_plain_vxm_image(const VxmProgram &p, std::uint32_t rows = 1) {
   validate_vxm_program(p, rows);
   std::vector<std::uint32_t> w{0x3158564eu, rows, std::uint32_t(p.runs.size())};
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  WaveTable templates;
+#endif
   for (const auto &run : p.runs) {
     const auto &c = run.command;
     const auto &r = c.resident;
@@ -258,7 +276,9 @@ encode_plain_vxm_image(const VxmProgram &p, std::uint32_t rows = 1) {
     if (c.groups) {
       w[0] = kVxmGroupMagic;
       w.push_back(run.start);
-      encode_vxm_groups(w, *c.groups, r.count, r.interval, run.per_token);
+      if (c.groups->wave)
+        encode_wave(w,templates,*c.groups->wave,r.count,r.interval,run.per_token);
+      else encode_vxm_groups(w, *c.groups, r.count, r.interval, run.per_token);
       continue;
     }
 #endif
@@ -303,13 +323,16 @@ decode_plain_vxm_image(const std::vector<std::uint32_t> &w) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   if (!w.empty() && w.front() == kVxmGroupMagic) {
     get();
+    if (w.size()>hw::kIcuVxmImemDepth*hw::kIcuVxmInstructionBits/32)
+      throw std::invalid_argument("NVX3 physical image capacity");
+    std::vector<VxmWave> templates;
     const auto rows = get(32), n = get(kVxmProgramMaxRuns);
     VxmProgram p;
     for (unsigned i = 0; i < n; ++i) {
       auto &run = p.runs.emplace_back();
       run.start = get();
       auto &r = run.command.resident;
-      run.command.groups = decode_vxm_groups(get, r.count, r.interval, run.per_token);
+      run.command.groups = decode_vxm_groups(get, r.count, r.interval, run.per_token, &templates);
     }
     if (at != w.size()) throw std::invalid_argument("NVX3 image trailing words");
     validate_vxm_program(p, rows);

@@ -1,6 +1,7 @@
 #pragma once
 #include "ftlpu/vxm/group_program.hpp"
 #include <utility>
+#include "ftlpu/vxm/group_wave_engine.hpp"
 
 namespace ftlpu::rtl {
 // One superlane. A direction is indexed by its source hemisphere. Each
@@ -58,6 +59,7 @@ class VxmGroupEngine {
   std::array<bool, Timing::issue - Timing::launch> launches_{};
   unsigned started_{}, completed_{}, pending_{}, count_, interval_, last_;
   VxmGroupProgram p_;
+  std::optional<VxmWaveEngine> wave_;
   VxmTile::Output out_{};
 
   void bind(Hemisphere side, unsigned pair, unsigned when) {
@@ -296,6 +298,10 @@ public:
   VxmGroupEngine(const VxmGroupProgram &p, unsigned count, unsigned interval)
       : count_(count), interval_(interval),
         last_(Timing::last(p, count, interval)), p_(p) {
+    if (p.wave) {
+      wave_.emplace(*p.wave,count,interval,capture_);
+      return;
+    }
     for (unsigned h = 0; h < 16; ++h)
       if (p.heads >> h & 1)
         build(h);
@@ -328,6 +334,11 @@ public:
     out_ = {};
     sfu = forwarded = 0;
     feedback = 0;
+    if (wave_) {
+      wave_->tick(*p_.wave,edge,execute,tile,timing,out_,sfu,feedback,forwarded,
+                  [&](unsigned d,unsigned q){return take(input_[d][q]);},emit);
+      return;
+    }
     result_ = std::exchange(high_, Ports{});
     auto &slot = launches_[edge % launches_.size()];
     const bool fire = std::exchange(slot, execute);

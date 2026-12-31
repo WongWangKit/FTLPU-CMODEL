@@ -515,7 +515,7 @@ private:
       arithmetic_stages_[t] = engine.output().arithmetic_stages;
       finished_[t] = next.done;
       if (os && (!log_tile || *log_tile == t))
-        *os << "NVX3 cycle=" << cycle_ << " SL=" << t << " execute=" << execute
+        *os << "NVX3 cycle=" << cycle_ << " SL=" << t << " load=" << (!edge) << " execute=" << execute
             << " ALU=" << issued_stages_[t] << " SFU=" << unsigned(engine.sfu)
             << " feedback=" << engine.feedback << " done=" << next.done << '\n';
     }

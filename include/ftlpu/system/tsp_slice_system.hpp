@@ -781,7 +781,8 @@ private:
         bool mxm_program = false;
         for (std::size_t m = 0; m < kMxmCount; ++m)
             mxm_program |= !icu_.native_mxm_iq(m).program().runs.empty();
-        if (!mxm_program || !icu_.native_vxm_iq().has_column_program()
+        if (!mxm_program || (!icu_.native_vxm_iq().has_column_program() &&
+                             !icu_.native_vxm_iq().has_wave_program())
             || !icu_.transport_overlap_enabled() || icu_.program_loading()
             || !icu_.program_issue_enabled())
             throw StaticScheduleError("compute HOLD requires a mixed NVX2/MXM program and independent transport");
