@@ -32,21 +32,26 @@ struct VxmGlobalConfig {
   Format lhs = Format::Fp16;
   unsigned rhs_bits = 0;
   Format rhs = Format::Fp16;
+  bool bf16_output = false;
+  Format output_format() const { return bf16_output ? Format::Bf16 : compute; }
   std::uint16_t encode() const {
+    if (bf16_output && compute != Format::Fp32)
+      throw std::invalid_argument(
+          "VXM BF16 output conversion requires FP32 compute");
     if (chain > 2 || active_width > 2 || unsigned(compute) > 2 ||
         lhs_bits > 2 || rhs_bits > 2 || unsigned(lhs) > 2 || unsigned(rhs) > 2)
       throw std::invalid_argument("VXM global fields");
-    return (right_to_left << 14) | (chain << 12) | (active_width << 10) |
+    return (unsigned(bf16_output) << hw::config::kVxmBf16OutputBit) |
+           (right_to_left << 14) | (chain << 12) | (active_width << 10) |
            (unsigned(compute) << 8) | (lhs_bits << 6) | (unsigned(lhs) << 4) |
            (rhs_bits << 2) | unsigned(rhs);
   }
   static VxmGlobalConfig decode(std::uint16_t v) {
-    if (v & 0x8000)
-      throw std::invalid_argument("global reserved bit");
     VxmGlobalConfig c{bool(v & 0x4000),        unsigned((v >> 12) & 3),
                       unsigned((v >> 10) & 3), Format((v >> 8) & 3),
                       unsigned((v >> 6) & 3),  Format((v >> 4) & 3),
-                      unsigned((v >> 2) & 3),  Format(v & 3)};
+                      unsigned((v >> 2) & 3),  Format(v & 3),
+                      bool(v >> hw::config::kVxmBf16OutputBit)};
     c.encode();
     return c;
   }
@@ -150,7 +155,7 @@ inline Conversion convert(bool valid, Format from, Format to,
     const auto wide = std::uint32_t(std::uint16_t(raw)) << 16;
     c.bits = fp::nan(wide) ? (wide & 0x80000000u) | fp::qnan : fp::daz(wide);
   } else if (from == Format::Fp32 && to == Format::Bf16)
-    c.bits = fp::nan(raw) ? ((raw >> 16) & 0x8000) | 0x7fc0 : fp::bf16(raw, true);
+    c.bits = fp::activation_bf16(raw);
   else {
     c.fault = true;
     return c;
@@ -282,20 +287,6 @@ struct LutBank {
 using LaneLuts = std::array<LutBank, hw::config::kVxmLutFunctions>;
 class VxmArithmetic {
 public:
-  static bool requires_lut(unsigned function, Format f, std::uint32_t raw) {
-    const auto a = vxmath::widen(raw, f);
-    if (fp::nan(a) || fp::inf(a))
-      return false;
-    if (function == 0)
-      return true;
-    if (!(a & 0x7fffffff) || (function >= 2 && (a >> 31)))
-      return false;
-    if (function != 3)
-      return true;
-    const bool near = f == Format::Bf16 ? (a >= 0x3f7e0000 && a <= 0x3f810000)
-                                        : (a >= 0x3f7c0000 && a <= 0x3f820000);
-    return !near;
-  }
   static std::uint32_t log(Format f, std::uint32_t raw, const LutBank &bank,
                            bool &fault) {
     using namespace vxmath;
@@ -524,29 +515,20 @@ public:
       throw std::invalid_argument("VXM stage");
   }
   void reset() {
-    pending_.reset();
-    remaining_ = 0;
-    special_pending_ = false;
+    pipeline_ = {};
+    cursor_ = count_ = 0;
   }
-  bool ready() const {
-    return !pending_ || (!special_pending_ && remaining_ == 0);
-  }
+  bool idle() const { return count_ == 0; }
+  bool ready() const { return count_ < pipeline_.size(); }
+
+  // One tick advances all valid slots. The issue edge counts as edge one.
+  // A stalled Tile stage freezes its ALUs and its sideband FIFO together.
   std::optional<Result> tick(std::optional<Request> request,
                              const LaneLuts &luts) {
-    if (request && !ready())
-      throw std::logic_error("VXM request while ALU not ready");
-    std::optional<Result> result;
-    if (pending_) {
-      if (!remaining_) {
-        result = pending_;
-        pending_.reset();
-      } else
-        --remaining_;
-    }
     if (request) {
-      if (pending_)
-        throw std::logic_error("VXM request while ALU not ready");
       const auto &r = *request;
+      if (!idle() && (operation_ != r.operation || format_ != r.format))
+        throw std::logic_error("VXM ALU configuration change before drain");
       Result y{0, r.tag, false};
       const unsigned latency = vxm_operation_cycles(r.operation);
       if (unsigned(r.operation) <= 5)
@@ -566,24 +548,30 @@ public:
           throw std::invalid_argument(
               "unsupported special opcode at physical stage");
       }
-      if (latency == 1) {
-        if (result)
-          throw std::logic_error("VXM completing output collision");
-        result = y;
-      } else {
-        pending_ = y;
-        remaining_ = latency - 2;
-        special_pending_ = unsigned(r.operation) > 5;
-      }
+      const auto due = (cursor_ + latency - 1) % pipeline_.size();
+      if (pipeline_[due])
+        throw std::logic_error("VXM result slot already reserved");
+      pipeline_[due] = y;
+      operation_ = r.operation;
+      format_ = r.format;
+      ++count_;
     }
+    auto result = pipeline_[cursor_];
+    if (result) {
+      pipeline_[cursor_].reset();
+      --count_;
+    }
+    cursor_ = (cursor_ + 1) % pipeline_.size();
     return result;
   }
 
 private:
+  static_assert(hw::config::kVxmSpecialII == 1);
   unsigned stage_;
-  std::optional<Result> pending_;
-  unsigned remaining_ = 0;
-  bool special_pending_ = false;
+  VxmOperation operation_{};
+  Format format_{};
+  std::array<std::optional<Result>, hw::config::kVxmSpecialCycles> pipeline_{};
+  unsigned cursor_ = 0, count_ = 0;
 };
 
 // A chain head's fixed two byte streams, independent per LHS/RHS. A completed

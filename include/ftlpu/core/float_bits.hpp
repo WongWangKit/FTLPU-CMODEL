@@ -114,6 +114,10 @@ inline std::uint16_t bf16(std::uint32_t a, bool flush = false) {
   const auto r = std::uint16_t((a + 0x7fff + ((a >> 16) & 1)) >> 16);
   return flush && !(r & 0x7f80) ? r & 0x8000 : r;
 }
+// VXM format conversion keeps the NaN sign and flushes BF16 subnormals.
+inline std::uint16_t activation_bf16(std::uint32_t a) {
+  return nan(a) ? ((a >> 16) & 0x8000) | 0x7fc0 : bf16(a, true);
+}
 // MXM output quantization preserves the NaN sign and retained payload, with
 // the quiet bit forced on. VXM arithmetic uses its separate canonical policy.
 inline std::uint16_t mxm_bf16(std::uint32_t a) {

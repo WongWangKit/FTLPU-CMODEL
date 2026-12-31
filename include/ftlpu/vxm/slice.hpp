@@ -225,7 +225,7 @@ public:
     for (unsigned t = 0; t < kTileCount; ++t) {
       auto in = std::move(input_[t]);
       input_[t] = {};
-      const auto pre = tiles_[t].output();
+      const bool execute_ready = tiles_[t].output().execute_ready;
       const bool load_ready = tiles_[t].idle();
       if (buffers_[t].ready()) {
         const auto &b = buffers_[t].bundle();
@@ -235,19 +235,19 @@ public:
         buffers_[t].release_after_issue();
       }
       in.configure = load_ready ? controls_[t].load : std::nullopt;
-      in.execute = controls_[t].execute && pre.execute_ready;
+      in.execute = controls_[t].execute && execute_ready;
       in.phase = command_.phase.value_or(controls_[t].phase);
       in.immediate = command_.immediate;
       const bool phase_done =
           command_.phase && !command_.phase->last && launched_[t] && load_ready;
+      const auto &out = tiles_[t].tick(in);
       const auto next = controllers_[t].tick(
           active_ && cycle_ == command_cycle_ + t
               ? std::optional(command_.resident)
               : std::nullopt,
-          load_ready, pre.execute_ready, pre.done || phase_done);
+          load_ready, execute_ready, out.done || phase_done);
       if (in.execute)
         launched_[t] = true;
-      const auto &out = tiles_[t].tick(in);
       issued_stages_[t] = out.issued_stages;
       arithmetic_stages_[t] = out.arithmetic_stages;
       controls_[t] = next;

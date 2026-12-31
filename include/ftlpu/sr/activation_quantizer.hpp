@@ -1,6 +1,6 @@
 #pragma once
-#include "ftlpu/core/stream_fabric.hpp"
 #include "ftlpu/core/float_bits.hpp"
+#include "ftlpu/core/stream_fabric.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -16,7 +16,8 @@ enum class QuantMode : unsigned {
   Fp4Block32,
   Fp4Block16,
   NvFp4Block16,
-  Fp8Block128
+  Fp8Block128,
+  Bf16 = hw::config::kVxmBf16QuantMode
 };
 
 enum class QuantScaleFormat : unsigned { E8M0, E4M3, Fp32, NvFp4 };
@@ -49,6 +50,7 @@ struct QuantInstruction {
   unsigned source = 0, data = 0, scale = 1;
   bool buffer = false;
 
+  bool uses_scale() const { return mode != QuantMode::Bf16; }
   QuantScaleFormat scale_format() const {
     switch (mode) {
     case QuantMode::Fp8Block32:
@@ -60,6 +62,8 @@ struct QuantInstruction {
       return QuantScaleFormat::NvFp4;
     case QuantMode::Fp8Block128:
       return QuantScaleFormat::Fp32;
+    case QuantMode::Bf16:
+      throw std::invalid_argument("BF16 conversion has no scale");
     }
     throw std::invalid_argument("reserved quantization mode");
   }
@@ -69,6 +73,8 @@ struct QuantInstruction {
            mode == QuantMode::NvFp4Block16;
   }
   unsigned group() const {
+    if (!uses_scale())
+      return hw::kLanesPerTile;
     if (mode == QuantMode::Fp8Block128)
       return 128;
     if (mode == QuantMode::Fp4Block16 || mode == QuantMode::NvFp4Block16)
@@ -77,7 +83,9 @@ struct QuantInstruction {
   }
   unsigned planes() const { return fp32_input ? 4 : 2; }
   std::uint32_t encode() const {
-    if (unsigned(mode) > unsigned(QuantMode::Fp8Block128) || source >= 64 ||
+    // BF16 repurposes the two destination fields as low/high byte planes.
+    if ((!uses_scale() && (!fp32_input || buffer)) ||
+        unsigned(mode) > unsigned(QuantMode::Bf16) || source >= 64 ||
         source % 32 + planes() > 32 || data >= 64 || scale >= 64 ||
         data == scale)
       throw std::invalid_argument(
@@ -156,7 +164,7 @@ class ActivationQuantizer {
     std::size_t due;
     unsigned stream;
     Segment data{};
-    std::optional<std::pair<unsigned, Segment>> scale;
+    std::optional<std::pair<unsigned, Segment>> second;
   };
   struct Row {
     std::array<std::optional<Slot>, 2> slots{};
@@ -171,7 +179,12 @@ class ActivationQuantizer {
   };
 
 public:
-  // Keep the previously published SR writeback schedule for all five modes.
+  // Both the direct VXM tail and the SR instruction use this lane converter.
+  // The direct input precedes serialization and needs no SR read or scale.
+  static std::uint16_t bf16(std::uint32_t bits) {
+    return fp::activation_bf16(bits);
+  }
+  // SR commands share one ordered writeback schedule.
   static constexpr std::size_t latency = (128 + lanes - 1) / lanes + 2;
   explicit ActivationQuantizer(std::size_t rows = hw::kTileRows)
       : rows_(rows), wave_(rows) {
@@ -212,13 +225,14 @@ public:
     for (std::size_t r = 0; r < rows_.size(); ++r) {
       auto &row = rows_[r];
       const auto &[execute, param] = wave_[r];
-      if (param && execute && param->buffer == execute->buffer)
+      if (param && execute && execute->uses_scale() &&
+          param->buffer == execute->buffer)
         throw std::logic_error(
             "same-cycle quantization scale read/write collision");
       if (row.command && row.command != execute)
         throw std::logic_error(
             "quantization command changed or missing inside a group");
-      if (execute) {
+      if (execute && execute->uses_scale()) {
         const auto &slot = row.slots[execute->buffer];
         if (!slot || slot->format != execute->scale_format())
           throw std::logic_error(
@@ -232,10 +246,10 @@ public:
         const auto &w = row.pending.front();
         fabric.stage_payload_segment(column, r, StreamId::from_packed(w.stream),
                                      w.data, 0, "activation quantizer");
-        if (w.scale)
+        if (w.second)
           fabric.stage_payload_segment(
-              column, r, StreamId::from_packed(w.scale->first), w.scale->second,
-              0, "activation quantizer scale");
+              column, r, StreamId::from_packed(w.second->first),
+              w.second->second, 0, "activation quantizer second plane");
         row.pending.pop_front();
       }
     }
@@ -328,8 +342,9 @@ private:
 
   void capture(StreamRegisterFabric &fabric, std::size_t col, std::size_t r,
                Row &row, const QuantInstruction &q) {
-    const auto &slot = *row.slots[q.buffer];
-    const double divisor = slot.divisor();
+    const auto &slot = row.slots[q.buffer];
+    const double divisor = q.uses_scale() ? slot->divisor() : 1;
+    Segment high{};
     const bool second_half = q.fp4() && (row.elements / lanes) % 2;
     if (!second_half)
       row.packed = {};
@@ -339,6 +354,12 @@ private:
         auto id = StreamId::from_packed(q.source + p);
         fabric.consume(col, r, lane, id, "activation quantizer");
         bits |= std::uint32_t(fabric.cell(col, r, lane, id).data) << (8 * p);
+      }
+      if (!q.uses_scale()) {
+        const auto rounded = bf16(bits);
+        row.packed[lane] = std::uint8_t(rounded);
+        high[lane] = std::uint8_t(rounded >> 8);
+        continue;
       }
       const auto x = std::bit_cast<float>(q.fp32_input ? bits : bits << 16);
       const auto v = quantize(x, divisor, q.fp4());
@@ -352,12 +373,14 @@ private:
     const bool last = row.elements + lanes == q.group();
     if (!q.fp4() || second_half || last) {
       Write out{cycle_ + latency, q.data, row.packed, {}};
-      if (row.elements == 0 || (second_half && row.elements == lanes)) {
+      if (!q.uses_scale())
+        out.second = std::pair{q.scale, high};
+      else if (row.elements == 0 || (second_half && row.elements == lanes)) {
         Segment metadata{};
-        const unsigned bytes = slot.format == QuantScaleFormat::Fp32 ? 4 : 1;
+        const unsigned bytes = slot->format == QuantScaleFormat::Fp32 ? 4 : 1;
         for (unsigned i = 0; i < bytes; ++i)
-          metadata[i] = std::uint8_t(slot.block_bits >> (8 * i));
-        out.scale = std::pair{q.scale, metadata};
+          metadata[i] = std::uint8_t(slot->block_bits >> (8 * i));
+        out.second = std::pair{q.scale, metadata};
       }
       row.pending.push_back(out);
     }

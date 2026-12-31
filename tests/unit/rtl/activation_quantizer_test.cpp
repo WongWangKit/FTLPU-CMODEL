@@ -255,6 +255,42 @@ template <class F> static void expect_error(F f, const std::string &message) {
   throw std::runtime_error("missing error: " + message);
 }
 
+static void test_bf16() {
+  QuantInstruction q{QuantMode::Bf16, true, 36, 8, 9};
+  check(QuantInstruction::decode(q.encode()) == q && !q.uses_scale() &&
+        (q.encode() & 7) == 5, "BF16 mode encoding");
+  expect_error([&] { QuantInstruction::decode(q.encode() & ~8u); }, "invalid");
+  expect_error([&] { QuantInstruction::decode(q.encode() | (1u<<22)); }, "invalid");
+  expect_error([&] { QuantInstruction::decode(q.encode() | 2u); }, "invalid");
+  constexpr unsigned bits[]{0x3f808000, 0x3f818000, 0x3f808001, 0x80000000,
+                            0x80010000, 0x7f800000, 0xff800001, 0x7f7fffff};
+  constexpr unsigned expected[]{0x3f80, 0x3f82, 0x3f81, 0x8000,
+                                0x8000, 0x7f80, 0xffc0, 0x7f80};
+  ActivationQuantizer unit(1);
+  StreamRegisterFabric f(1);
+  constexpr auto latency = ActivationQuantizer::latency;
+  for (unsigned t = 0; t < latency + 4; ++t) {
+    if (t < 3)
+      for (unsigned l = 0; l < hw::kLanesPerTile; ++l)
+        for (unsigned p = 0; p < 4; ++p)
+          f.initialize_cell(0, 0, l, StreamId::West(4+p),
+              StreamCell::Valid(std::uint8_t(bits[(t+l)%8] >> (8*p))));
+    f.begin_cycle();
+    unit.tick(f, 0, t < 3 ? std::optional(q) : std::nullopt);
+    f.commit_cycle();
+    for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
+      const auto lo = f.cell(0, 0, l, StreamId::East(8));
+      const auto hi = f.cell(0, 0, l, StreamId::East(9));
+      check(lo.valid == (t >= latency && t < latency+3) && hi.valid == lo.valid,
+            "BF16 writeback timing");
+      if (lo.valid)
+        check((lo.data | unsigned(hi.data) << 8) == expected[(t-latency+l)%8],
+              "BF16 rounding or special value");
+    }
+  }
+  check(unit.idle(), "BF16 instruction did not drain");
+}
+
 static void test_invalid_and_reset() {
   QuantInstruction q{QuantMode::Fp8Block32, false, 0, 8, 9};
   const QuantScaleLoadInstruction a{QuantScaleFormat::E8M0, 12, false};
@@ -305,6 +341,7 @@ int main() try {
           QuantMode::NvFp4Block16, QuantMode::Fp8Block128})
       for (bool wide : {false, true})
         run(mode, wide, side);
+  test_bf16();
   test_switch();
   test_slot_lifetime();
   test_invalid_and_reset();

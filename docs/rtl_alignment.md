@@ -44,7 +44,7 @@
 | MXM Parameter Load | 5 bit：zero_mode[4:3]、scale_mode[2:1]、parameter_buffer[0] |
 | MXM Dequant | 3 bit：weight_format[2:1]、parameter_buffer[0] |
 | MXM Backend | 3 + clog2(depth) bit；默认 13 bit：BF16 输出[12]、address[11:2]、operation[1:0] |
-| VXM | Global 15 bit；Q0..Q7 分别为 6/5/7/6/7/5/7/6 bit，镜像到另一半物理级 |
+| VXM | CModel global 16 bit，位 15 选择 BF16 输出。Q0..Q7 分别为 6/5/7/6/7/5/7/6 bit，镜像到另一半物理级 |
 
 普通读写的 raw map 位可输入，译码时忽略。Gather 的行地址由路由侧 FIFO 提供。
 
@@ -155,12 +155,12 @@ FP16/BF16 输入使用固定的两条 byte Stream，一拍组装；FP32 使用�
 FP32 运算保留非规格化数，FP16 和 BF16 运算使用冲零。
 VXM 跨类型转换对 NaN 保留符号并规范化 payload；它与 MXM 输出量化的规则不同。
 
-基础操作的外部延迟为 1 拍，Multiply 为 2 拍，特殊函数为 8 拍且单事务在途。
+基础操作的外部延迟为 1 拍，Multiply 为 2 拍，特殊函数为 8 拍。同配置下独立请求的发射间隔可达 1 拍。
 C1 类级支持 Exp，C3 类级支持 Recip/Rsqrt/Log；使用 64 项 LUT、硬件相同的系数量化、
 插值/多项式、指数恢复及 RNE，不调用数学库直接生成函数结果。
-每个 Tile、每个 Lane、每个函数各有独立 LUT；多个物理级请求同一 Lane 的同一函数
-仍共享该 LUT 的单读端口。模型对这种非法编译时调度直接抛出异常，不能用它仿真非法冲突后的任意数据。
-LUT 编程接口要求 Tile 空闲，向各 Lane 副本广播写入。
+每个 Tile、每个 Lane、每个函数各有 4 份 LUT，每 4 个物理级独占一份。
+LUT 编程接口要求 Tile 空闲，写入广播到各副本。流水握手、LUT 副本及直接 BF16 输出
+属于 CModel 的架构变更，验证 RTL 时需使用相应接口和时序。详见[整机接口](native_vxm_system.zh-CN.md)。
 
 ## 构建与黑盒对拍
 

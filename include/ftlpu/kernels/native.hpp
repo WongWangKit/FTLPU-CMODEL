@@ -102,7 +102,7 @@ public:
               mem.ports().output_column(slice, StreamDirection::West) -
               system_.stream_layout().vxm_input.column;
           const unsigned at =
-              n * slot + arrival + unsigned(mirror) - distance - 1;
+              n * slot + arrival - distance - 1;
           mem_at(slice, at, MemInstruction::Read(2 * n, StreamId::West(stream)),
                  cursor[slice]);
           mem_at(slice, at + 1,
@@ -134,9 +134,10 @@ public:
           mem_at(slice, at,
                  MemInstruction::Write(2 * n, StreamId::East(output + b)),
                  cursor[slice]);
-          mem_at(slice, at + 1,
-                 MemInstruction::Write(2 * n + 1, StreamId::East(output + b)),
-                 cursor[slice]);
+          if (!f.command.resident.config.global.bf16_output)
+            mem_at(slice, at + 1,
+                   MemInstruction::Write(2 * n + 1, StreamId::East(output + b)),
+                   cursor[slice]);
         }
       }
       icu.install_vxm_program(std::move(program));
@@ -150,12 +151,15 @@ public:
                         : !c.resident.output)
               continue;
             std::uint32_t value = 0;
-            for (unsigned beat = 0; beat < 2; ++beat)
+            const auto format = c.resident.config.global.output_format();
+            const unsigned beats = format == rtl::Format::Fp32 ? 2 : 1;
+            for (unsigned beat = 0; beat < beats; ++beat)
               for (unsigned b = 0; b < 2; ++b)
                 value |= std::uint32_t(
                              mem.sram_lane_byte(8 + b, sl, 2 * n + beat, l))
                          << (16 * beat + 8 * b);
-            results[base + n][sl * hw::kLanesPerTile + l] = std::bit_cast<float>(value);
+            results[base + n][sl * hw::kLanesPerTile + l] =
+                std::bit_cast<float>(rtl::vxmath::widen(value, format));
           }
     }
     return results;

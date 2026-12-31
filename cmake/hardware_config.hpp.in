@@ -89,6 +89,13 @@ inline constexpr std::size_t kVxmColumns = @FTLPU_HW_VXM_COLUMNS@;
 inline constexpr std::size_t kVxmBasicCycles = @FTLPU_VXM_BASIC_CYCLES@;
 inline constexpr std::size_t kVxmMultiplyCycles = @FTLPU_VXM_MULTIPLY_CYCLES@;
 inline constexpr std::size_t kVxmSpecialCycles = @FTLPU_VXM_SPECIAL_CYCLES@;
+inline constexpr std::size_t kVxmBf16OutputBit = @FTLPU_VXM_BF16_OUTPUT_BIT@;
+inline constexpr std::size_t kVxmBf16QuantMode = @FTLPU_VXM_BF16_QUANT_MODE@;
+inline constexpr std::size_t kVxmSpecialII = @FTLPU_VXM_SPECIAL_II@;
+inline constexpr std::size_t kVxmSpecialMetadataDepth = @FTLPU_VXM_METADATA_DEPTH@;
+inline constexpr std::size_t kVxmHeadPhaseDepth = @FTLPU_VXM_HEAD_PHASE_DEPTH@;
+inline constexpr std::size_t kVxmLutCopies = @FTLPU_VXM_LUT_COPIES@;
+inline constexpr std::size_t kVxmStagesPerLutCopy = @FTLPU_VXM_STAGES_PER_COPY@;
 inline constexpr std::size_t kVxmLutEntries = @FTLPU_VXM_LUT_ENTRIES@;
 inline constexpr std::size_t kVxmLutFunctions = @FTLPU_VXM_LUT_FUNCTIONS@;
 

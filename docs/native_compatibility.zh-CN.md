@@ -19,8 +19,8 @@
 | `attention` | 量化 KV 的 QK、带 mask 的 Softmax、PV |
 
 投影处理非整块的 K/N 和不足一个向量的 token 尾部；跨 K 块的部分和存放在原生
-MXM accumulator SRAM 中。VXM 使用真实 FP32 两拍输入和输出，特殊函数查表的镜像链
-错开一拍。计算结果经 MEM 写回后读取，不用宿主数学库替代执行路径。
+MXM accumulator SRAM 中。VXM 帧使用 FP32 两拍输入，镜像链同步查表。
+默认 FP32 输出两拍，启用 `bf16_output` 后输出一拍。计算结果经 MEM 写回后读取。
 构造 `Native` 时会初始化其 Exp、Reciprocal、Rsqrt、Log LUT；如需自定义系数，应使用
 底层原生程序接口自行配置。帧接口接受从 C0 开始的一组 FP32 镜像链，并在写队列前验证。
 

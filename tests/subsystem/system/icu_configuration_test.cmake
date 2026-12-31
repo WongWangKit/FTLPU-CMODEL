@@ -59,6 +59,9 @@ foreach(expected IN ITEMS "kMxmDequantStages = 5;" "kMxmBf16DirectStages = 3;"
     "kMxmDotStages = 9;" "kMxmPartialAddStages = 3;"
     "kMxmInstructionHop = 3;" "kMxmResultHop = 1;"
     "kVxmBasicCycles = 1;" "kVxmMultiplyCycles = 2;" "kVxmSpecialCycles = 8;"
+    "kVxmSpecialII = 1;" "kVxmSpecialMetadataDepth = 8;"
+    "kVxmHeadPhaseDepth = 4;" "kVxmLutCopies = 4;" "kVxmStagesPerLutCopy = 4;"
+    "kVxmBf16OutputBit = 15;" "kVxmBf16QuantMode = 5;"
     "kVxmLutFunctions = 4;" "kVxmLutEntries = 64;"
     "kSxmTransposeStorage = \"shift_register\";" "kSxmTransposeArraysPerSuperlane = 1;"
     "kSxmRotateMuxInputs = 2;"
@@ -106,7 +109,9 @@ endforeach()
 file(READ "${SOURCE_DIR}/config/ftlpu-rtl-lpu32.json" native)
 foreach(pair IN ITEMS "sxm|byte_planes|1" "mem|hops|[1,2]" "mem|gather_address_depth|0"
     "mxm|dot_stages|8" "vxm|special_cycles|7" "vxm|lut_entries|\"64\""
-    "vxm|lut_private_per_lane|false")
+    "vxm|special_initiation_interval|8" "vxm|special_metadata_fifo_depth|1"
+    "vxm|head_phase_fifo_depth|3" "vxm|drain_before_reconfigure|false" "vxm|global_config_bits|15"
+    "vxm|bf16_quant_mode|4" "vxm|bf16_output_bit|14" "vxm|lut_private_per_lane|false")
     string(REPLACE "|" ";" parts "${pair}")
     list(GET parts 0 fu)
     list(GET parts 1 field)

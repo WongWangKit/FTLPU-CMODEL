@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VXM 算子与 ALU 占用 · FTLPU CModel</title>
+<style>
+:root {
+  --ink:#172740;--muted:#596c83;--line:#d9e2ec;--soft:#f1f5fa;
+  --blue:#2559bb;--teal:#047e70;--orange:#af5000;--cursor:#d04167;
+  --mono:"Cascadia Mono",Consolas,"SFMono-Regular",monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#eff3f8;font:14px/1.48 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1570px;padding:0 clamp(12px,2.2vw,36px) 35px;margin:auto}
+h1,h2,h3,p{margin:0}
+h1{font-size:21px;letter-spacing:.3px}
+h2{font-size:16px}
+h3{font-size:14px}
+small,.sub{font-size:12px;color:var(--muted)}
+code,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+button,select,input,a{font:inherit;color:inherit}
+button,select,a{cursor:pointer}
+button,input,select{border:1px solid #cfd9e5;border-radius:7px;background:white;min-width:0}
+select{height:32px;padding:0 6px}
+button{padding:5px 10px;line-height:1.4}
+button:hover:not(:disabled),a:hover,select:hover{color:#164fab;background:#eef4ff;border-color:#829dcc}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #5d93eb;outline-offset:2px}
+a{font-size:13px;text-decoration:none;color:#204a87;border-radius:6px;padding:5px 9px}
+header,.row,.ctrl,.actions,.legend,.banner,.readout,.pipe{display:flex;align-items:center}
+header{gap:11px;padding:17px 0 13px}
+.mark{width:33px;height:33px;flex:none}
+.eyebrow{letter-spacing:.13em;text-transform:uppercase;font:600 12px var(--mono);color:#64748b;border-left:1px solid #b5c1cf;padding-left:13px}
+.spacer{margin-left:auto}
+.card,details{background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 2px 4px #1c314706;min-width:0}
+.ctrl{gap:10px;flex-wrap:wrap;padding:11px 16px;background:#162a43;color:#fff;border-radius:11px 11px 0 0}
+.ctrl label{display:grid;gap:3px;font-size:11px;color:#b6c8dd;flex:1 0 auto}
+.ctrl select{font-weight:500;background:#233d5c;color:white;border-color:#3a5574;font-size:13px}
+.ctrl label:first-child{flex:2 0 164px}
+#op{font:bold 15px var(--mono);color:#fff;max-width:100%}
+.ctrl select:disabled{opacity:.85}
+.actions{flex-wrap:wrap;gap:7px}
+.actions button{height:32px;display:inline-flex;align-items:center;justify-content:center;font-size:13px}
+.actions select{font-size:12px}
+.actions .icon{width:33px;padding:5px}
+.icon svg{height:16px;width:16px;fill:currentColor}
+#play{background:#17365c;color:white}
+#play:hover{background:#244a7a}
+.readout{gap:5px;color:var(--cursor);font:700 21px var(--mono)}
+.readout input{width:132px;text-align:center;font-size:20px;font-weight:700;padding:3px 4px;border-color:#e9bac5;background:#fffbfd;appearance:textfield}
+input::-webkit-inner-spin-button{appearance:none}
+#total{margin-right:8px;font:14px var(--mono);color:var(--muted)}
+#delta{font-weight:600;font-size:13px}
+#delta b{color:var(--teal)}
+.a{--accent:#285aba;--pale:#e7effe;--band:#bfd4fa;--softband:#d7e5ff}
+.b{--accent:#007669;--pale:#ddf5ef;--band:#9ce3d6;--softband:#cef2eb}
+.row{gap:8px;flex-wrap:wrap}
+.legend{gap:8px 16px;flex-wrap:wrap;font-size:12px;color:#52647b;margin:13px 2px 9px}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.legend i{width:12px;height:12px;display:inline-block;border-radius:3px}
+.legend .help{margin-left:auto}
+.badge{display:inline-grid;place-content:center;width:26px;height:26px;border-radius:7px;color:white;background:var(--accent);font:700 17px var(--mono)}
+.pipe{gap:4px;margin:6px 0;flex-wrap:wrap}
+.pipe span{padding:4px 6px;text-align:center;min-width:45px;font:12px var(--mono);border-radius:5px}
+.pipe em{display:block;font-size:10px;font-style:normal;opacity:.9;margin-bottom:2px}
+details{margin-top:12px;padding:13px 16px;color:#54667b;font-size:13px}
+summary{cursor:pointer;color:#203854;font-weight:600}
+details p{margin:9px 0}
+#tip{display:none;position:fixed;z-index:20;max-width:410px;padding:8px 12px;border-radius:7px;background:#10223bf5;color:white;font-size:12px;pointer-events:none;white-space:pre-line;box-shadow:0 2px 12px #0b1d3940}
+footer{color:#65768b;font-size:12px;margin-top:14px}
+[hidden]{display:none!important}
+#viewtabs{display:flex;gap:3px;padding:3px;background:#dfe7f1;border-radius:9px}
+#viewtabs button{font-size:13px;font-weight:600;background:transparent;border:0;color:#415b78}
+#viewtabs .active{background:white;color:#143c69;box-shadow:0 1px 4px #1c365325}
+header{flex-wrap:wrap}
+#macro{padding:15px 17px 18px}
+.macHead{display:flex;gap:14px;align-items:center;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
+.macHead h2{font-size:18px}
+.macHead small{display:block;margin-top:4px}
+.macHead b{white-space:nowrap;font-size:14px;color:#007669}
+.mstats,.schedule{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.score{background:#f6f9fc;border-radius:9px;padding:12px 16px;border:1px solid #e0e8f2;border-left:4px solid var(--accent)}
+.score .numbers{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin:4px 0 8px}
+.score .numbers strong{color:var(--accent);font:700 27px var(--mono)}
+.score .numbers b{color:#203d5a;font:700 19px var(--mono)}
+.rateGrid{display:grid;grid-template-columns:auto 1fr 1.4fr;gap:4px 8px;align-items:center;margin-top:10px;padding-top:7px;border-top:1px solid #dbe4ee;text-align:right;font-size:12px;color:#415771}
+.rateGrid span{text-align:left}
+.rateGrid strong{font:600 14px var(--mono);color:#255ba7}
+.rateGrid strong:nth-child(3n){color:#007368}
+.mstat{display:grid;grid-template-columns:54px minmax(12px,1fr) 115px 58px;align-items:center;font-size:12px;gap:6px;margin-top:5px}
+.mstat .fraction{text-align:right;font:12px var(--mono);white-space:nowrap}
+.mstat div,.dur{border-radius:4px;height:8px;background:#e1e9f2;overflow:hidden}
+.mstat div i,.dur i{height:100%;display:block;background:var(--accent);border-radius:4px}
+.mstat div i.alu{background:#2f65bd}
+.mstat div i.special{background:#008276}
+.mstat b{font:600 13px var(--mono);text-align:right}
+.mcaption{font-size:12px;color:#4f647b;padding-top:8px}
+.mbarTitle{display:flex;align-items:center;justify-content:space-between;margin:17px 0 6px;flex-wrap:wrap;gap:5px}
+.chainKey{display:flex;align-items:center;gap:8px;font-size:12px;color:#536881}
+.len1{--tone:#c7f1e7;--txt:#005c53}
+#timingLabel[hidden],.chainKey [hidden]{display:none}
+.dual .badge{min-width:34px;width:auto;padding:0 5px}
+.dual .sch.h3 .route{white-space:normal}
+.dual .matrix th.chain{line-height:1.12}
+.dual #ops button{font-variant-numeric:tabular-nums}
+.dual #ops small.diff{display:block;margin:5px 0 0;font-size:12px;color:#087767}
+.dual #ops small.same{color:#586a80}
+.dual .macRail{padding-left:47px}
+.dual .macLane>b{left:-41px}
+.dual #optResult{padding:8px 12px;overflow:auto}
+.dual #optResult td,.dual #optResult th{font-variant-numeric:tabular-nums}
+.dual #optResult th:first-child{text-align:left}
+.dual #optResult td{text-align:right}
+.dual #optResult button{color:#184a85;border:none;text-align:left;background:none;padding-left:0}
+.dual #optResult button:hover{text-decoration:underline}
+.dual .metadata code{font:12px var(--mono);white-space:normal}
+.len2{--tone:#cfe2f9;--txt:#184a85}
+.len4{--tone:#9bdfce;--txt:#064f4d}
+.len8{--tone:#d2c6fa;--txt:#513277}
+.len{background:var(--tone);color:var(--txt);border-radius:4px;display:inline-block;font:700 12px var(--mono);padding:3px 5px;white-space:nowrap}
+.macRail{position:relative;margin:3px 0 7px 30px}
+.macTime{display:flex;justify-content:space-between;font:11px var(--mono);color:#5d728b}
+.macLane{display:flex;height:38px;margin:5px 0;background:repeating-linear-gradient(130deg,#f7f9fc 0 4px,#edf1f6 4px 6px);border-radius:6px;position:relative}
+.macLane>b{position:absolute;left:-30px;top:6px;width:23px;height:26px}
+.macLane button{padding:0;border:none;overflow:hidden;border-radius:0;white-space:nowrap;min-width:0;flex-shrink:0;background:var(--tone);color:var(--txt);font-weight:600;box-shadow:inset -1px 0 #fff;font-size:12px}
+.macLane button:hover,.macLane button.picked{background:var(--accent);color:white}
+
+.ctrl select{max-width:100%}
+#ops{display:grid;grid-template-columns:repeat(auto-fit,minmax(134px,1fr));gap:6px;margin:12px 0}
+#ops button{text-align:left;padding:9px 10px;border-color:#d8e2ed;font-size:13px;font-weight:600}
+#ops small{color:#5676a0;font:600 11px var(--mono);margin-right:4px}
+#ops span{display:block;color:#496484;font:12px/1.55 var(--mono);margin-top:4px}
+#ops span b{font-weight:600;color:#255ba7}
+#ops span b:last-child{color:#007368}
+#optReport{padding:10px 14px;background:#eff7f6;border:1px solid #cbe3de;overflow:auto;margin:8px 0}
+#optSummary{font-weight:600;color:#145d59;line-height:1.55}
+#optResult table{width:100%;border-collapse:collapse;margin:10px 0;font-size:12px}
+#optResult th,#optResult td{padding:6px 9px;border-bottom:1px solid #c8dedc;text-align:right;white-space:nowrap}
+#optResult th:first-child{text-align:left}
+#optResult td:nth-child(2),#optResult td:nth-child(3){color:#255ba7}
+#optResult td:nth-child(5),#optResult td:nth-child(6){color:#007368}
+#optResult .mstats{font-size:12px;line-height:1.8;padding-top:10px}
+#stats{padding:9px 12px;background:#f8fafc;border:1px solid #e1e8f1;box-shadow:none}
+.breakdown{margin-top:8px;padding:3px 12px;border-left:3px solid var(--accent)}
+.score .numbers{margin:5px 0 0}
+.score .numbers b{font-size:16px}
+#macro .mbarTitle h2{font-size:16px}
+.sch{border:1px solid var(--line);border-radius:9px;padding:10px;min-width:0;overflow:auto}
+.sch .row{margin-bottom:7px}
+.sch.h3 .schedRow,.sch.h3 .headrow{grid-template-columns:30px minmax(100px,1fr) 90px 72px 47px 40px 86px 12px}
+.sch.h3 .schedRow small{display:block;color:#607790;font:10px var(--mono)}
+.sch.h3 .schedRow strong{line-height:1.4}
+.sch.h3 .schedRow .route{font-size:10px;white-space:normal;overflow-wrap:anywhere;color:#566880}
+.sch.h3 .schedRow{min-height:42px}
+.now em{color:var(--accent);font-style:normal;font-weight:700}
+#expLink,#sumLink{margin-left:8px;color:#085bad;background:#f3f8ff;border-color:#bcd2ee}
+.headrow,.schedRow{font-size:12px;display:grid;grid-template-columns:28px minmax(96px,1fr) 86px 80px 48px 48px 62px 15px;align-items:center;column-gap:4px;text-align:right;min-width:504px}
+.headrow{background:#eff4fa;color:#465c77;padding:7px 5px}
+.schedRow{width:100%;border:0;border-bottom:1px solid #edf1f6;border-radius:0;padding:5px;min-height:33px;font-family:var(--mono)}
+.schedRow:hover,.schedRow.picked{background:var(--pale);color:var(--accent)}
+.schedRow strong,.headrow span:nth-child(2){text-align:left;font:500 12px "Segoe UI","Microsoft YaHei UI",sans-serif}
+.groupName{color:var(--accent);font-size:13px;padding:10px 5px 4px}
+.schedRow .rowid{color:var(--accent);text-align:left;font-weight:600}
+.arrow{color:#587ca4;font-size:16px}
+.player{padding:11px 15px;border-radius:10px}
+#home{color:#225599;font-weight:600;background:#edf4ff}
+#contextName{font-size:13px;font-weight:500;color:var(--muted)}
+#panes,#sl,#window,#display{height:29px;font-size:12px}
+#locator{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid #e4ebf3;margin-bottom:8px;padding-bottom:9px}
+#locator .row{gap:6px}
+#locator label{font-size:12px;color:#52677f}
+#jumpbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-left:auto}
+#jumpbar button,.actions button{font-size:12px;height:29px}
+#jumpbar button{padding:5px 8px}
+.actions .icon{width:30px}
+#remaining{font-size:12px}
+#zoom{accent-color:#245dba;min-width:90px;flex:1}
+#place,#progress{font-size:12px;color:#4d6682}
+#progress b{color:#143f7d}
+.scale{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:8px}
+.legend{margin:11px 2px}
+.legend b{color:#213b5a}
+.legend .help{font-size:12px}
+.boards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.boards.single{grid-template-columns:1fr}
+.board{padding:12px 12px 10px;min-width:0}
+.board.focus{border-color:var(--accent)}
+.banner{justify-content:space-between;gap:8px;flex-wrap:wrap}
+.banner select{flex:1;min-width:0;max-width:100%;font-size:14px;font-weight:600;border-color:transparent;background:var(--pale);color:var(--accent);height:30px}
+.banner .configRange{font:12px var(--mono);color:#526a81}
+.metadata{font-size:12px;display:flex;flex-wrap:wrap;gap:5px 12px;align-items:center;margin:6px 0;color:#556b84}
+.metadata b{color:#153a65}
+.now{background:#f5f8fc;display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 8px;border-radius:6px;align-items:baseline;font-size:12px}
+.now strong{color:var(--accent);font-size:14px}
+.now b{font-family:var(--mono)}
+.alu{background:#3267bf;color:white}
+.special{background:#008175;color:white}
+.byp{background:#ffc05a;color:#683100}
+.pad{background:#dbceff;color:#5c3b85}
+.idle{background:#eef2f7;color:#536984;border:1px solid #e0e8f0}
+.off{background:repeating-linear-gradient(135deg,#e2e7ef 0 2px,#f7f9fc 2px 5px);color:#6d7e92}
+.outside{background:#d9e1ec;color:#5d728a}
+.matrix{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:2px 2px;margin-top:5px;font:12px var(--mono);text-align:center}
+.matrix td,.matrix th{height:21px;border-radius:3px;padding:0;cursor:pointer;overflow:hidden;white-space:nowrap;font-weight:500}
+.matrix th{color:#415876}
+.matrix thead th{height:23px;font:11px var(--mono);background:#f6f8fc}
+.matrix thead th:nth-child(-n+3){font:12px "Segoe UI","Microsoft YaHei UI",sans-serif;cursor:default}
+.matrix tbody tr.first:not(:first-child)>*{border-top:4px solid white;background-clip:padding-box}
+.matrix .chain{background:var(--pale);color:var(--accent);font:600 12px "Segoe UI","Microsoft YaHei UI",sans-serif;cursor:default}
+.chain small{display:block;font:11px var(--mono);color:#59718e}
+.matrix .unitName{font-weight:bold;color:#204269}
+.matrix .opName{font-size:11px;color:#394f69;text-align:left;padding-left:3px}
+.matrix .opName.specialText{color:#007769;font-weight:700}
+.matrix .opName.bypText{color:#a2500c}
+.matrix .marker{box-shadow:inset 2px 0 var(--cursor),inset -2px 0 var(--cursor)}
+.matrix thead .marker{background:var(--cursor);color:white;font-weight:bold}
+.matrix td:hover,.matrix td.chosen{outline:2px solid #202f47;outline-offset:-2px}
+.matrix tr.selected th.unitName,.matrix tr.selected th.opName{color:#fff;background:var(--accent)}
+.matrix td{font-weight:bold}
+.inspect{border-top:1px solid #e2eaf3;margin-top:8px;padding-top:9px}
+.inspect h3{color:var(--accent);font-size:13px}
+.inspect .sub{margin:4px 0;line-height:1.6;overflow-wrap:anywhere}
+.pipe span{font-size:11px}
+.empty{padding:32px 10px;text-align:center;color:var(--muted)}
+.pagebar{display:flex;gap:6px;align-items:center;font-size:12px;flex-wrap:wrap}
+@media(max-width:1190px){#ops{grid-template-columns:repeat(4,1fr)}.schedule{grid-template-columns:1fr}.sch{padding:7px}.matrix{border-spacing:1px 2px}}
+@media(max-width:1000px){.boards{grid-template-columns:1fr}.legend .help{margin-left:0}.ctrl label{flex:1 1 120px}.eyebrow{display:none}}
+@media(max-width:860px){.mstats{grid-template-columns:1fr}#macro{padding:10px}.macHead h2{font-size:16px}#report{display:none}#ops{grid-template-columns:repeat(2,1fr)}#jumpbar,.actions .spacer{margin-left:0}}
+@media(max-width:600px){main{padding:0 7px 20px}.ctrl,.player,.board{padding:8px}.mark{width:26px}.score{padding:9px}h1{font-size:17px}.readout{font-size:16px}.matrix .chain{font-size:11px}.chain small{display:none}.matrix thead th{font-size:10px}.mstat{grid-template-columns:52px 1fr 98px 50px}.mstat .fraction{font-size:10px}.metadata,.now{gap:4px 8px}.configRange{display:none}}
+
+#bubblePanel{padding:16px 18px 20px}
+#bubblePanel .row{gap:9px 14px;flex-wrap:wrap}
+#bubblePanel label{font-size:12px;color:#425774}
+#bubblePanel select{margin-left:6px;color:var(--ink)}
+#bubbleTotals{margin:14px 0 10px}
+#bubbleTotals .score{padding:12px 16px}
+#bubbleTotals .score b{font:700 21px var(--mono);color:var(--accent)}
+#bubbleTotals .score .badge{color:white}
+#bubbleTotals .score small{display:block;margin-top:4px}
+#bubbleList{overflow-x:auto;margin:10px 0}
+#bubbleList table{width:100%;min-width:660px;border-spacing:0;font-size:13px}
+#bubbleList th,#bubbleList td{text-align:left;padding:6px 10px;border-bottom:1px solid #e1e8f0}
+#bubbleList th{color:#344d68;background:#f3f7fb}
+#bubbleList tbody th{background:none;font-weight:500;width:23%}
+#bubbleList tbody th small{display:block;font-size:11px;line-height:1.3}
+#bubbleList tr:hover{background:#f8fafe}
+#bubbleList .reasonAmount{width:100%;border:0;background:none;display:grid;align-items:center;grid-template-columns:minmax(30px,1fr) 122px 62px;gap:10px;color:var(--accent);font:600 13px var(--mono);padding:4px 0;text-align:right}
+#bubbleList button.reasonAmount:hover{background:var(--pale);text-decoration:underline}
+.reasonAmount i{height:9px;background:#e9eff6;border-radius:3px;overflow:hidden}
+.reasonAmount i b{display:block;background:var(--accent);height:100%;border-radius:3px}
+.reasonAmount span{font-size:12px;font-weight:400;color:#495e75}
+#bubbleList .zero{opacity:.45}
+#bubbleNote{margin-top:9px;line-height:1.7}
+.cellExplanation{font-size:12px;line-height:1.65;margin-top:6px;padding:7px 10px;border-radius:6px;background:#f3f7fb;color:#264463;white-space:pre-line}
+#tip{max-width:min(490px,96vw);line-height:1.65;max-height:95vh;overflow:hidden}
+@media(max-width:720px){header{flex-wrap:wrap}#viewtabs{margin-left:0}#bubblePanel{padding:10px}#viewtabs button{padding:5px 7px}}
+
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg class="mark" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#173353"/><path d="M6 10h12m-8 8h17M17 26h13" stroke="#a5e9df" stroke-width="4" stroke-linecap="round"/><path d="M13 5v25" stroke="#fff" stroke-width="1.5"/></svg>
+<h1>VXM 算子与 ALU 占用</h1><span class="eyebrow">FTLPU &nbsp; / &nbsp; CModel</span>
+<div id="viewtabs" class="spacer"><button id="overview">算子总览</button><button id="drill">逐拍占用</button><button id="bubbleTab">空泡分析</button></div><a id="report">小样本统计 ↗</a>
+</header>
+<div class="card">
+<div class="ctrl" id="settings">
+<label>工作负载<select id="op"></select></label>
+<label id="ctxLabel">输入规模<select id="context"></select></label>
+<label id="opScope">比较范围<select id="scope"><option value="all">整层 VXM</option></select></label>
+<label>硬件目标<select id="target"></select></label>
+<label>向量组 × K<select id="size"><option value="8">1 × 8</option><option value="16" selected>8 × 16</option><option value="128">8 × 128</option></select></label>
+<label>输入 / 输出<select id="io"><option value="fp32">FP32</option><option value="bf16">BF16</option></select></label>
+<label id="timingLabel" hidden>新方案配置切换<select id="timing"><option value="warm">提前译码 · 排空后切换</option><option value="cold">统一启动时序 · 只比较数据路径</option></select></label>
+<label>LUT 副本<select id="lut"><option value="4">4 份 · 共享</option><option value="8" selected>8 份 · 独立</option></select></label>
+<label>映射策略<select id="goal"><option value="slots">资源优先</option><option value="time">周期优先</option></select></label>
+</div>
+<div id="bubblePanel" hidden>
+  <div class="row"><h2>空泡原因</h2>
+    <label class="spacer">统计范围<select id="bubbleScope"></select></label>
+    <label>Superlane<select id="bubbleSl"></select></label>
+    <label>计数口径<select id="basis">
+      <option value="equal">统一算术资源 · A / B 各 24</option>
+      <option value="visible">逐拍图格子 · A 16 / B 24</option>
+    </select></label>
+    <button id="saveBubbles">导出 CSV</button>
+  </div>
+  <div class="mstats" id="bubbleTotals"></div>
+  <p class="sub">一个单元空闲一拍计 1 个空泡。下表百分比为各原因占本方案全部空泡的比例。点击非零数量可定位到对应的 ALU 和周期。</p>
+  <div id="bubbleList"></div>
+  <p id="bubbleNote" class="sub"></p>
+</div>
+<div id="macro">
+  <div class="macHead"><div><h2 id="macroTitle"></h2><small id="shape"></small></div><b id="gain"></b></div>
+  <div class="mstats" id="mstats"></div>
+  <details id="optReport" hidden><summary id="optSummary"></summary><div id="optResult"></div></details>
+  <details id="stats"><summary id="statsTitle">查看按轮占用与执行位置映射率</summary>
+    <div class="mstats" id="counts"></div>
+    <div class="mcaption" id="measure"></div>
+    <div id="accuracy"></div>
+  </details>
+  <div class="mbarTitle" id="opHead"><h2>算子执行顺序</h2><button id="expLink">查看 Softmax 指数段 ↗</button><button id="sumLink" hidden>查看 16 路求和 ↗</button><span class="sub">点击查看首条配置。用上方“比较范围”让 A、B 从同一算子的第 0 拍开始。</span></div>
+  <div id="ops"></div>
+  <div class="mbarTitle"><h2>配置切换时间轴</h2>
+  <div class="chainKey" id="chainKey"></div></div>
+  <div class="macRail" id="macRail"></div>
+  <p class="sub">一格色带是一段相同配置，包含重复执行和排空的全部周期。点击色带可查看该时刻各条链的 ALU 占用。</p>
+  <div class="mcaption" id="sourceNote"></div>
+  <div class="mbarTitle"><h2>配置明细</h2><span class="sub">L4 × 4 表示 4 条并行链，每条有 4 个基本列。点击任意一行查看逐拍占用。</span>
+  <select class="spacer" id="section" aria-label="筛选算子"></select></div>
+  <div class="schedule" id="schedule"></div>
+</div>
+<div class="player" id="player" hidden>
+<div id="locator">
+  <button id="home">← 算子总览</button><span id="contextName"></span>
+  <div class="row spacer">
+    <label>查看 <select id="panes"><option value="both">A 和 B 同一时刻</option><option value="A">只看 A</option><option value="B">只看 B</option></select></label>
+    <label>Superlane <select id="sl"></select></label>
+    <label>数据 <select id="lane" aria-label="查看元素所在 lane"></select></label>
+    <label>视窗 <select id="window"><option value="auto">自动</option></select></label>
+    <select id="display" aria-label="格内显示"><option value="state">占用色块</option><option value="depth">显示已占流水级数</option></select>
+  </div>
+</div>
+<div class="actions">
+<label class="readout">T<input id="clock" aria-label="全局周期" type="number" min="0" value="0"></label><span id="total"></span>
+<button id="reset" class="icon" title="回到第 0 拍" aria-label="回到第 0 拍"><svg viewBox="0 0 16 16"><path d="M2 2h2v12H2zM14 2 5 8l9 6z"/></svg></button>
+<button id="prev" class="icon" title="上一拍 ←" aria-label="上一拍"><svg viewBox="0 0 16 16"><path d="M12 2 4 8l8 6z"/></svg></button>
+<button id="play" class="icon" aria-label="播放" title="播放或暂停 · 空格"></button>
+<button id="next" class="icon" title="下一拍 →" aria-label="下一拍"><svg viewBox="0 0 16 16"><path d="M4 2l8 6-8 6z"/></svg></button>
+<select id="speed" aria-label="播放速度"><option value="1">1 拍/秒</option><option value="3" selected>3 拍/秒</option><option value="8">8 拍/秒</option><option value="15">15 拍/秒</option></select>
+<div class="pagebar"><button id="back">前一屏</button><button id="forward">后一屏</button></div>
+<div id="jumpbar">
+  <select id="ref" aria-label="定位配置"><option value="A">按 A 定位</option><option value="B">按 B 定位</option></select>
+  <button id="prior">上一配置</button><button data-mark="start">配置开始</button>
+  <button data-mark="issue">首批进入</button><button data-mark="steady">中段</button>
+  <button data-mark="last">末批进入</button><button data-mark="drain">配置结束</button><button id="jump">下一配置</button>
+</div></div>
+<div class="scale"><span id="place"></span><input type="range" id="zoom" aria-label="配置内周期"><span id="progress"></span></div>
+</div></div>
+<div id="detail" hidden>
+<div class="legend">
+<b>一列一拍，一行一个单元</b>
+<span><i class="alu"></i>基本运算占用</span><span><i class="special"></i>特殊函数占用</span><span><i class="byp"></i>直通</span>
+<span><i class="idle"></i>空闲</span><span><i class="off"></i>未启用</span><span><i class="pad"></i>仅补齐</span><span><i class="outside"></i>配置范围外</span>
+<span class="help">悬停看原因或元素，点击固定　← → 逐拍</span>
+</div>
+<div class="boards" id="boards"><section class="board card a" id="boardA"></section><section class="board card b" id="boardB"></section></div>
+<details>
+<summary>怎么看占用图</summary>
+<p>每组行是一条链，单元按数据经过的顺序排列。C 是基本列，S 为独立特殊函数单元，按其实际接入位置排列。未接入的单元单列在表底。</p>
+<p>只要任一级仍有有效数据，整拍就着色，包含结果输出这一拍。格内数字可切换为已占流水级数。同一个单元中有多个向量，同时只计一个计算单元。橙色表示数据直接通过，淡紫色表示所选 SL 仅有补齐数据，两者都不算有效计算。空闲表示启用的单元本拍没有数据。</p>
+<p>红框是选中的全局周期。两种方案在同一拍可能运行不同的配置。表格仅展示标题所指配置，灰色区域属于其他时段，点击可切换。链号按本配置的并行链顺序从 1 开始，C、S 编号按硬件从 0 开始。按空格播放，按 Esc 返回总览。</p>
+<p>数据坐标从 0 开始。悬停显示所选 lane 各流水级的逻辑元素，切换 lane 不影响所在 SL 的占用统计。H3 按张量排布推算坐标。单算子实验只有样本组和向量序号。</p>
+<p>“计算中”只统计当前 SL 有有效数据在算术单元中的链。仅直通、补齐和暂时空闲的链不计入。每块末尾都包含排空周期。</p>
+<p>各单元的占用由 CModel 回放的起止周期和流水延迟还原。P1 到 P8 表示向量所在的流水级，模型未拆分特殊函数内部各级数值计算。两方案的基本占用率都按 16 个 ALU 计算。特殊占用率按 8 个具有特殊运算能力的单元计算。总览的资源映射率按每轮有效运算统计，长延迟运算只计一次。</p>
+</details></div>
+<footer id="foot"></footer>
+</main>
+<div id="tip" role="tooltip"></div>
+<script type="application/json" id="traces">__TRACES__</script>
+<script>
+'use strict';
+__MODEL__
+
+const $=id=>document.getElementById(id);
+const value=id=>$(id).value;
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const opt=(key,label)=>`<option value="${esc(key)}">${esc(label)}</option>`;
+const data=JSON.parse($('traces').textContent);
+const args=new URLSearchParams(location.hash.slice(1));
+const format=bf=>bf?'BF16':'FP32';
+const pct=x=>(x*100).toFixed(1)+'%';
+const uniq=items=>[...new Set(items)];
+const keys=['op','context','target','size','io','lut','goal','scope'];
+const labels={Decode:'Qwen2.5-VL · 单 token 对照','Decode-H3':'MiniMax-H3 · SiLU 门控','Decode-H3-NR':'MiniMax-H3 · 牛顿修正门控','SwiGLU-H3-fused':'SwiGLU-H3 · 融合','Router':'MoE Router','Combine':'MoE Combine'};
+const programNames=['A','B']; // Left and right panels, irrespective of physical layout
+const paired=Object.values(Object.values(data)[0])[0][0].variant==='B';
+const labelOf=a=>paired?(a==='A'?'B':'B+'):a;
+const routeLine=(c,h)=>{
+  if(!c.ports)return '链头 C'+h+'　'+VXM.pair(2*h)+' · '+VXM.pair(2*h+2)+' → '+VXM.pair(h+c.length-2);
+  const [a,b,z,out]=c.ports[h];
+  return 'C'+h+'　'+[a,b,z].filter(x=>x!=='-').join(' · ')+' → '+out;
+};
+function fullSetup(f){
+  const gap=4-f.startup;
+  return gap===0?f:{...f, startup:4, cycles:f.cycles+gap,
+    runs:f.runs.map(([id,op,arg,first,...tail])=>[id,op,arg,first+gap,...tail])};
+}
+if(paired){
+  document.body.classList.add('dual');
+  document.title='H3 · VXM 方案 B 与 B+';
+  document.querySelector('h1').textContent='VXM · B 与 B+';
+  $('report').textContent='算子统计 CSV ↓';
+  $('timingLabel').hidden=false;
+  for(const id of ['lut','goal','basis'])$(id).parentElement.hidden=true;
+  $('panes').options[0].text='B 和 B+ 同一时刻';
+  for(const a of programNames){
+    $('panes').querySelector('[value='+a+']').text='只看 '+labelOf(a);
+    $('ref').querySelector('[value='+a+']').text='按 '+labelOf(a)+' 定位';
+  }
+  $('opHead').querySelector('.sub').textContent='选择算子可定位首条配置。比较范围可将两边的算子起点对齐。';
+  keys.push('timing');
+}
+let programs={}, time=0, total=0, sl=0, focus={}, playing=null, lastIO='fp32', cached={}, pageStart=null;
+$('report').href=__REPORT__;
+$('target').innerHTML=Object.entries(data).map(([id,rows])=>{
+  const f=Object.values(rows)[0][0];
+  return opt(id,`${id.replace(/^vxm-/,'').toUpperCase()} · ${f.sl}×${f.lanes}`);
+}).join('');
+const operators=uniq(Object.keys(Object.values(data)[0]).map(k=>k.split('/')[3]));
+const buildOps=ns=>ns.map(n=>opt(n,labels[n]||n)).join('');
+$('op').innerHTML='<optgroup label="视频单层">'+buildOps(operators.filter(n=>n.startsWith('Decode')))+
+  '</optgroup><optgroup label="单算子实验">'+buildOps(operators.filter(n=>!n.startsWith('Decode')) )+'</optgroup>';
+$('op').value=operators.includes('Decode-H3')?'Decode-H3':operators.includes('Decode')?'Decode':'SwiGLU';
+for(const k of keys) if(args.has(k) && [...$(k).options].some(o=>o.value===args.get(k))) $(k).value=args.get(k);
+
+function sample(arch,t) {
+  const cache=cached[arch];
+  if(cache.size>1024)cache.clear();
+  if(!cache.has(t))cache.set(t,VXM.snapshot(programs[arch],t,sl));
+  return cache.get(t);
+}
+function nameOf(c) {
+  return c.name+(c.waves>1?' '+(c.wave+1)+'/'+c.waves:'');
+}
+function makeBoard(p) {
+  const a=p.side;
+  return `<div class="banner"><span class="badge">${labelOf(a)}</span>
+    <select id="command${a}" aria-label="方案 ${labelOf(a)} 选择配置">
+    ${p.commands.map(c=>opt(c.index,ordinal(c)+'　'+titleOf(c))).join('')}${opt(-1,'已完成')}</select>
+    <span id="range${a}" class="configRange"></span></div>
+    <div class="metadata" id="config${a}"></div>
+    <div class="now" id="key${a}"></div>
+    <div id="wave${a}"></div>
+    <div class="inspect" id="inspect${a}"></div>`;
+}
+function reload(initial=false) {
+  stop();
+  const h3=value('op').startsWith('SwiGLU-H3');
+  $('ctxLabel').hidden=!video();
+  if(video()){
+    const pick=initial?args.get('context'):value('context');
+    const sizes=dit()?['11840','16640']:['2304','4096'];
+    $('context').innerHTML=sizes.map(k=>opt(k,(k==='16640'?'56 帧 · ':k==='11840'?'39 帧 · ':'')+num(+k)+' token')).join('');
+    $('context').value=sizes.includes(pick)?pick:sizes.at(-1);
+  }
+  $('size').parentElement.hidden=video();
+  $('io').parentElement.hidden=video();
+  if(!$('io').disabled) lastIO=value('io');
+  $('io').disabled=h3;
+  $('io').value=h3?'bf16':lastIO;
+  const all=data[value('target')];
+  const source=a=>all[[video()?value('context'):value('size'),ioKey(),value('goal'),value('op'),labelOf(a)+(value('lut')==='4'?'4':'')].join('/')];
+  const blocks=video()?uniq(source('A').map(c=>c.block)):[];
+  const scope=initial?args.get('scope'):value('scope');
+  $('opScope').hidden=!video();
+  $('scope').innerHTML=opt('all','整层 VXM')+blocks.map(b=>opt(b,blockLabel(b))).join('');
+  $('scope').value=blocks.includes(scope)?scope:'all';
+  for(const a of programNames) {
+    const frames=source(a).filter(c=>value('scope')==='all'||c.block===value('scope'));
+    const full=paired && a==='B' && value('timing')==='cold';
+    programs[a]=VXM.build(full?frames.map(fullSetup):frames,paired?'B':a);
+    programs[a].side=a;
+  }
+  const f=programs.A.commands[0];
+  sl=Math.min(f.sl-1,Math.max(0,initial?Math.trunc(+args.get('sl'))||0:+value('sl')));
+  $('sl').innerHTML=Array.from({length:f.sl},(_,i)=>opt(i,'SL '+i)).join('');
+  $('sl').value=String(sl);
+  $('bubbleSl').innerHTML=$('sl').innerHTML;
+  $('bubbleSl').value=String(sl);
+  const lane=Math.min(f.lanes-1,Math.max(0,initial?Math.trunc(+args.get('lane'))||0:+value('lane')));
+  $('lane').innerHTML=Array.from({length:f.lanes},(_,i)=>opt(i,'lane '+i)).join('');
+  $('lane').value=String(lane);
+  cached={A:new Map(),B:new Map()};
+  total=Math.max(programs.A.cycles,programs.B.cycles);
+  $('clock').max=total-1;
+  $('total').textContent='/ '+(total-1);
+  for(const a of programNames) {
+    const p=programs[a];
+    $('board'+a).innerHTML=makeBoard(p);
+    $('command'+a).lastElementChild.disabled=true;
+    $('command'+a).onchange=e=>{
+      const c=p.commands[+e.target.value];
+      if(c)toCommand(a,c);
+    };
+  }
+  $('contextName').textContent=`${labels[value('op')]||value('op')}${video()&&value('scope')!=='all'?' · '+blockLabel(value('scope')):''}${video()?'　'+num(+value('context'))+' token':''}　${value('target').replace(/^vxm-/,'').toUpperCase()}　${value('lut')} 份 LUT`;
+  $('foot').textContent=`VXM 组织实验　·　${f.sl} SL × ${f.lanes} lanes　·　时间仅包含 VXM 计算及配置切换，不含外部搬运。`;
+  $('opHead').hidden=!video()||value('scope')!=='all';
+  renderOverview();
+  pageStart=null;focus={};
+  go(initial && args.has('t')?+args.get('t'):sl+f.runs[0][3]);
+}
+const stateNames={alu:'基本运算占用',special:'特殊函数占用',byp:'直通',pad:'仅补齐',idle:'空闲',off:'未启用',outside:'配置范围外'};
+function stateOf(c,s,id){
+  if(s.c!==c)return 'outside';
+  return s.units[id]?.occupancy??(c.layout[id].disabled?'off':'idle');
+}
+const reasonNotes={
+  singleSfu:'每两个基本列共用一个特殊函数单元，同轮仅接入一条链。',
+  directSfu:'本次运算只需特殊函数，结果由 SFU 直接送到输出端。',
+  unselectedBasic:'奇数列配置为特殊函数，同一列的基本侧不能独立接收数据。',
+  unselectedSpecial:'奇数列配置为基本运算或直通，同一列的特殊侧未选通。',
+  sfuOff:'当前组没有安排特殊函数，SFU 关闭。',
+  lut:'每四列共用一个同函数 LUT 读口。另一条链已占用读口，此链未启用。',
+  masked:'当前块的独立任务不足以再启动一对镜像链。',
+  byAcc:'本段要做归约，累加器只接奇数列。前一列将输入传到累加列。',
+  bySpecial:'A 的特殊函数只能放在奇数列，前一列将输入送到该位置。',
+  byRow:'Softmax 的指数结果还要等整行的倒数，最后一段只做逐元素乘法。',
+  byInputs:'当前链已使用两路固定输入，下一步还需第三个张量，必须另起配置。',
+  byRound:'SiLU 必须先写回 BF16，再和 Up 相乘。该段剩余的列做直通。',
+  byReuse:'后续路径需要重复使用这个中间量，先写回 SR 供各路径读取。',
+  byWidth:'当前配置的运算数填不满给定链长，数据经过余下的列到达固定输出。',
+  padding:'本拍只有补齐数据，所选 SL 的所有 lane 都没有有效元素。',
+  reduction:'本级只接收最终归约值，正在等前级完成最后一次累加。',
+  spacing:'输入和输出都需要两拍，前一个数据已离开，下一轮尚未到达。',
+  inputGap:'输入占用两拍，前一个数据已离开，下一轮尚未到达。',
+  outputGap:'输出写回需要两拍，限制了下一轮的进入时间。',
+  fill:'前级仍在传递本块第一批数据，本级尚未收到。',
+  startup:'命令接收、配置载入或执行准备期间，还没有算术数据进入。',
+  read:'正在从固定 SR 读入本块首轮数据。',
+  store:'本块最后一轮正在写回 SR，当前单元已完成计算。',
+  drain:'最后一批数据已经离开本级，流水线正在排空。',
+  propagation:'命令尚未到达本 SL，或本 SL 已结束并在等其他 SL。'
+};
+function elementLabel(d){
+  if(!d)return '补齐，无有效元素';
+  if(d.sample!=null)return '样本组 '+d.sample+(d.k==null?' · 归约结果':' · K['+d.k+']');
+  const range=(x,y)=>x===y?x:x+'–'+y;
+  if(d.key!=null)return '头 '+d.head+' · Q token '+d.token+' · K token '+range(d.key,d.keyEnd);
+  if(d.modality)return d.modality+'调制表 · 通道 '+d.channel+' · 按模态广播';
+  const token='token '+d.token+' · ';
+  if(d.tensor)return token+d.tensor+' 头 '+d.head+' · '+(d.dim==null?'维度 0–127 归约值':
+    '维度 '+d.dim+(d.trig==='sin'?'（sin 取 '+d.paired+'）':d.trig?'（cos）':''));
+  if(d.ffn!=null)return token+'FFN 通道 '+d.ffn;
+  return token+'隐藏通道 '+range(d.channel,d.channelEnd);
+}
+function describeCell(s,id){
+  const c=s.c,r=c.layout[id],u=s.units[id],ln=+value('lane');
+  const why=VXM.reason(c,r,s.t,sl),alt=VXM.otherSide(c,r);
+  const lines=[];
+  if(c.ports && !r.disabled){
+    const ids=c.chains[r.chain].ids;
+    const predecessor=ids[r.order-1],dest=ids[r.order+1];
+    lines.push(routeLine(c,r.head)+'　'+(r.inserted?'独立 SFU':'使用 Q'+(+id.slice(1)%c.length)));
+    const src=r.arg==='@'?id+' 本地 FP32 累加器':r.arg.startsWith('#')?'立即数 '+r.arg.slice(1):
+      r.arg===c.src?'原始输入 '+c.src:r.arg;
+    lines.push('数据来源　'+(predecessor||c.src)+(src?' 与 '+src:'')+(r.arg==='@'?'　归约结束后送至 ':'　结果送至 ')+(dest||c.ports[r.head][3]));
+  }
+  if(VXM.reasons[why]){
+    let note=reasonNotes[why];
+    if(why in VXM.bypassReasons){
+      const next=c.chains[r.chain].ids.slice(r.order+1).map(k=>c.layout[k]).find(x=>x.op!=='BYP');
+      if(next)note+=' 下一单元为 '+next.id+' · '+shortOp(next.op,next.arg)+'。';
+      if(why==='byAcc' && c.block==='Softmax' && c.path.startsWith('partSum'))
+        note+=' EXP 还要用于最后的归一化，单个链尾无法同时输出指数和分块和。';
+    }
+    if(why==='startup'||why==='propagation')note=s.phase+'。';
+    if(why==='singleSfu' && c.reduce)
+      note='同组两列都能归约，但后续倒数使用共享 SFU，当前配置只启用一条链。';
+    if(why==='fill'||why==='reduction')
+      note+=' 本级首笔在 T'+(c.start+s.tile*c.duration+sl+r.first)+'。';
+    if(['spacing','inputGap','outputGap'].includes(why)){
+      const next=r.first+(1+Math.floor((s.t-r.first)/c.ii))*c.ii;
+      note+=' 下一笔在 T'+(c.start+s.tile*c.duration+sl+next)+'。';
+    }
+    lines.push('空泡 · '+VXM.reasons[why]+'　'+note);
+  }
+  if(u?.pipe.length){
+    lines.push('SL'+sl+' · lane '+ln+'　块 '+num(s.tile+1)+' / '+num(c.copies)+'　'+(c.src==='$'?'上段结果':c.src)+' → '+c.path);
+    for(const v of u.pipe){
+      const data=VXM.coordinates(c,r,s.tile,v.index,sl,ln);
+      const text=!data&&v.valid?'该 lane 补齐，有效 lane 0–'+(v.valid-1):elementLabel(data);
+      const feedback=r.arg==='@' && data;
+      const initial=feedback && !v.tag?' · 初值 '+(r.op==='MAX'?'−∞':'0'):'';
+      const result=v.output?(feedback && v.tag+1<c.count?' · FP32 反馈':' · 输出'):'';
+      lines.push('P'+(v.age+1)+'　'+text+(feedback?' · 归约 '+(v.tag+1)+'/'+c.count:'')+initial+result);
+    }
+  }
+  if(alt && alt!==why)lines.push('按 24 套电路统计，另计 1 个空泡 · '+VXM.reasons[alt]);
+  return lines;
+}
+function unitTip(c,s,id){
+  if(!s.c)return 'T'+s.clock+'　已完成，未计入空泡';
+  const r=s.c.layout[id];
+  return ['T'+s.clock+'　'+(c!==s.c?'相邻配置 · ':'')+titleOf(s.c),
+    (r.chain==null?'':'链 '+(r.chain+1)+'　')+id+(r.op?' · '+shortOp(r.op,r.arg):'')+'　'+stateNames[stateOf(s.c,s,id)],
+    ...describeCell(s,id)].join('\n');
+}
+function inspect(a,c,s,id){
+  const r=c.layout[id],u=s.units[id],kind=stateOf(c,s,id);
+  const info='<div class="cellExplanation">'+esc(describeCell(s,id).join('\n'))+'</div>';
+  if(r.disabled)return `<h3>T${time}　${id}　未启用</h3>${info}`;
+  const pipe=u?.pipe||[];
+  const cells=Array.from({length:r.latency},(_,i)=>{
+    const v=pipe.find(v=>v.age===i);
+    return `<span class="${v?(v.valid?kind:'pad'):'idle'}"><em>P${i+1}</em>${!v?'空':!v.valid?'补齐':'V'+v.index}</span>`;
+  }).join('');
+  const valid=pipe.filter(v=>v.valid);
+  const stage=valid.length?`${valid.length} / ${r.latency} 级有有效数据`:'没有有效数据';
+  const src=r.arg==='@'?'累加器':r.arg?.startsWith('#')?'立即数 '+r.arg.slice(1):r.arg||'';
+  return `<div class="row"><h3>T${time}　链 ${r.chain+1}　${id} · ${shortOp(r.op,r.arg)}　${stateNames[kind]}</h3><span class="sub">${stage}</span></div>
+    <div class="pipe">${cells}</div>${info}
+    <p class="sub">${valid.length?'V 为块内向量编号，当前有效 lane '+valid[0].valid+'/'+c.lanes+'。':''}每组数据经过 ${r.latency} 拍。${src?'第二操作数为 '+esc(src)+'。':''}</p>
+    <p class="sub">${routeLine(c,r.head)}　${format(c.lhs_bf16)} → FP32 → ${format(c.out_bf16)}</p>
+    ${c.runs[0][2].startsWith('#') && c.aux?'<p class="sub">链头使用立即数，同时保留第二路 SR 的 '+esc(c.aux)+' 供后级使用。</p>':''}`;
+}
+function cycleWindow(){
+  const board=$('board'+driver);
+  const available=board.clientWidth-25-139;
+  const max=Math.min(limit(),Math.max(4,Math.floor(available/(total>=1e6?69:total>1000?30:25))));
+  const select=$('window');
+  if(select.dataset.max!==String(max)){
+    const previous=select.value;
+    const choices=[5,9,13,17,25,33,41,49].filter(n=>n<max);
+    select.innerHTML=opt('auto','自动 · '+max+' 拍')+choices.map(n=>opt(n,n+' 拍')).join('');
+    select.value=choices.includes(+previous)?previous:'auto';
+    select.dataset.max=String(max);
+  }
+  const n=+select.value||max;
+  if(pageStart===null || time<pageStart || time>=pageStart+n){
+    const c=sample(driver,time).c;
+    pageStart=Math.max(0,time-Math.floor(n/2));
+    if(c && time-c.start<n/2)pageStart=c.start;
+  }
+  pageStart=Math.max(0,Math.min(pageStart,limit()-n));
+  return Array.from({length:n},(_,i)=>pageStart+i);
+}
+function cell(c,s,id,chosen){
+  const kind=stateOf(c,s,id),selected=s.clock===time;
+  const v=s.units[id];
+  const depth=value('display')==='depth' && v?.pipe.length && kind!=='outside'?v.pipe.length:'';
+  return `<td data-t="${s.clock}" data-id="${id}" class="${kind}${selected?' marker':''}${selected&&chosen?' chosen':''}" data-unit-cell>${depth}</td>`;
+}
+function matrix(a,c,states,chosen){
+  const ticks=states.map(s=>`<th data-t="${s.clock}" class="${s.clock===time?'marker':''}">${s.clock}</th>`).join('');
+  const groups=c.chains.map(({head,ids},i)=>({ids,label:`链 ${i+1}<small>C${head}</small>`}));
+  const off=programs[a].units.filter(id=>c.layout[id].disabled);
+  if(off.length)groups.push({ids:off,label:'未用'});
+  const rows=groups.map(({ids,label})=>ids.map((id,i)=>{
+    const r=c.layout[id],active=chosen===id;
+    const op=r.disabled?'关闭':shortOp(r.op,r.arg);
+    return `<tr class="${i===0?'first ':''}${active?'selected':''}">
+      ${i===0?`<th class="chain" scope="rowgroup" rowspan="${ids.length}">${label}</th>`:''}
+      <th class="unitName" data-id="${id}">${id}</th>
+      <th class="opName ${r.special?'specialText':r.op==='BYP'?'bypText':''}" data-id="${id}">${op}</th>
+      ${states.map(s=>cell(c,s,id,active)).join('')}</tr>`;
+  }).join('')).join('');
+  return `<table class="matrix" aria-label="方案 ${labelOf(a)} 各链逐拍占用">
+    <colgroup><col style="width:42px"><col style="width:34px"><col style="width:43px"><col span="${states.length}"></colgroup>
+    <thead><tr><th>链</th><th>单元</th><th>运算</th>${ticks}</tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+function drawBoard(a,ticks){
+  const s=sample(a,time), c=s.c;
+  $('board'+a).classList.toggle('focus',a===driver);
+  $('command'+a).value=c?c.index:-1;
+  $('range'+a).textContent=c?`T${c.start}–${c.end-1} · ${num(c.end-c.start)} 拍`:num(programs[a].cycles)+' 拍';
+  if(!c){
+    for(const name of ['config','key','inspect'])$(name+a).innerHTML='';
+    $('wave'+a).innerHTML='<p class="empty">本方案已完成。可从上方选择其他配置。</p>';
+    return;
+  }
+  if(focus[a]?.c!==c){
+    const runs=c.chains.flatMap(g=>g.ids.map(id=>c.layout[id]));
+    const r=runs.find(r=>r.special)||runs.find(r=>r.op!=='BYP')||runs[0];
+    focus[a]={c,id:r.id};
+  }
+  const id=focus[a].id,n=s.occupied;
+  const rate=VXM.rates(n.alu,n.special,1);
+  $('config'+a).innerHTML=`<b>${chainText(c)}</b><span>${rhythm(c)}</span><span>${esc(routeText(c))}</span><span>${esc(formula(c))}</span>
+    ${c.ports?'<code>Global · L'+c.length+'　'+(c.length===1?'Q0':'Q0–Q'+(c.length-1))+' 广播　SFU 配置 '+Math.ceil(c.length/2)+' 份　'+(c.startup===1?'预译码':'常规启动')+'</code>':''}
+    ${c.copies>1?'<span>第 '+num(s.tile+1)+' / '+num(c.copies)+' 块</span>':''}`;
+  $('key'+a).innerHTML=`<strong>T${time}</strong><em>计算中 ${s.active} / ${c.heads.length} 条链</em>
+    <span>基本 <b>${n.alu}/${VXM.capacity.basic} · ${precise(rate.basicRate)}</b></span>
+    <span>特殊 <b>${n.special}/${VXM.capacity.special} · ${precise(rate.specialRate)}</b></span><span>直通 <b>${n.byp}</b></span>
+    <span>空闲 <b>${n.idle}</b></span><span>未用 <b>${n.off}</b></span>${n.pad?'<span>补齐 <b>'+n.pad+'</b></span>':''}`;
+  $('wave'+a).innerHTML=matrix(a,c,ticks.map(t=>sample(a,t)),id);
+  $('inspect'+a).innerHTML=inspect(a,c,s,id);
+}
+function updateDrill(){
+  const both=value('panes')==='both';
+  if(!both)driver=value('panes');
+  else if(!sample(driver,time).c)driver=driver==='A'?'B':'A';
+  $('boards').classList.toggle('single',!both);
+  for(const a of programNames)$('board'+a).hidden=!both && a!==driver;
+  const c=sample(driver,time).c,marks=milestones(c);
+  $('ref').value=driver;
+  $('ref').hidden=!both;
+  $('ref').disabled=time>=Math.min(programs.A.cycles,programs.B.cycles);
+  $('prior').disabled=c.index===0;
+  $('jump').disabled=c.index===programs[driver].commands.length-1;
+  $('zoom').min=c.start;$('zoom').max=c.end-1;$('zoom').value=time;
+  $('place').textContent=`${labelOf(driver)} · 配置 ${ordinal(c)}　已过 ${num(time-c.start+1)} / ${num(c.end-c.start)} 拍`;
+  for(const b of $('jumpbar').querySelectorAll('[data-mark]'))b.title='T'+marks[b.dataset.mark];
+  const tile=sample(driver,time).tile;
+  const lastBeat=c.start+tile*c.duration+c.sl-1+c.outputFirst+c.output_beats-1;
+  const done=Math.max(0,Math.min(c.reduce?1:c.count,1+Math.floor((time-lastBeat)/c.ii)));
+  const n=c.reduce?c.items/c.count:c.items;
+  const out=Math.min(n,done*c.heads.length);
+  const nout=c.logical_rows?c.logical_rows*(c.reduce?1:c.span):n;
+  const valid=c.logical_rows?Math.min(nout,out*c.sl*c.lanes):out;
+  $('progress').innerHTML=`已输出 <b>${num(tile*nout+valid)} / ${num(nout*c.copies)}</b> ${c.logical_rows?'元素':'向量'}`;
+}
+function limit(){return value('panes')==='both'?total:programs[value('panes')].cycles;}
+function draw(){
+  if(view==='overview'){marked();return;}
+  if(view==='bubbles'){renderBubbles();return;}
+  updateDrill();
+  const ticks=cycleWindow(),end=limit()-1;
+  $('total').textContent='/ '+end;
+  $('clock').max=end;
+  $('clock').value=time;
+  $('prev').disabled=$('reset').disabled=time<=0;
+  $('next').disabled=time===end;
+  $('back').disabled=ticks[0]===0;
+  $('forward').disabled=ticks.at(-1)>=end;
+  $('tip').style.display='none';
+  for(const a of programNames)if(!$('board'+a).hidden)drawBoard(a,ticks);
+}
+function go(t,auto=false){
+  if(!auto)stop();
+  time=Math.max(0,Math.min(limit()-1,Math.trunc(t)||0));
+  draw();
+  if(time===limit()-1)stop();
+}
+function playIcon() {
+  $('play').innerHTML='<svg viewBox="0 0 16 16"><path d="'+(playing?'M3 2h4v12H3zM9 2h4v12H9z':'M3 1l11 7-11 7z')+'"/></svg>';
+  $('play').setAttribute('aria-label',playing?'暂停':'播放');
+}
+function stop() {
+  clearInterval(playing);
+  playing=null;playIcon();
+}
+function toggle() {
+  if(playing) return stop();
+  if(time===limit()-1)go(0);
+  playing=setInterval(()=>go(time+1,true),1000/+value('speed'));
+  playIcon();
+}
+$('clock').onchange=e=>go(+e.target.value);
+$('clock').onfocus=()=>stop();
+$('clock').onkeydown=e=>{if(e.key==='Enter')e.target.blur();};
+$('speed').onchange=()=>{if(playing){stop();toggle();}};
+$('prev').onclick=()=>go(time-1);
+$('next').onclick=()=>go(time+1);
+$('reset').onclick=()=>go(0);
+$('play').onclick=toggle;
+function changeCommand(delta){
+  const c=programs[driver].commands[sample(driver,time).c.index+delta];
+  if(c)toCommand(driver,c);
+}
+function page(delta){
+  const width=cycleWindow().length, t=pageStart+delta*width;
+  pageStart=Math.max(0,Math.min(limit()-width,t));
+  go(pageStart);
+}
+$('jump').onclick=()=>changeCommand(1);
+$('prior').onclick=()=>changeCommand(-1);
+$('back').onclick=()=>page(-1);
+$('forward').onclick=()=>page(1);
+$('panes').onchange=$('window').onchange=()=>{pageStart=null;go(time);};
+$('display').onchange=draw;
+$('ref').onchange=()=>{driver=value('ref');go(time);};
+$('zoom').oninput=()=>go(+$('zoom').value);
+$('jumpbar').onclick=e=>{
+  const b=e.target.closest('[data-mark]');
+  if(b){pageStart=null;go(milestones(sample(driver,time).c)[b.dataset.mark]);}
+};
+$('lane').onchange=draw;
+$('bubbleSl').onchange=()=>{$('sl').value=value('bubbleSl');$('sl').onchange();};
+$('sl').onchange=()=>{sl=+value('sl');$('bubbleSl').value=String(sl);cached={A:new Map(),B:new Map()};$('mstats').innerHTML=score(programs.A)+score(programs.B);go(time);};
+$('home').onclick=()=>switchView('overview');
+for(const k of keys)$(k).onchange=()=>reload();
+document.addEventListener('click',e=>{
+  const elem=e.target.closest('[data-t],[data-id]');
+  if(!elem)return;
+  const a=elem.closest('.a')?'A':'B';
+  const at=elem.dataset.t===undefined?time:+elem.dataset.t;
+  const c=sample(a,at).c;
+  if(c){
+    driver=a;
+    if(c===sample(a,time).c && c.layout[elem.dataset.id])focus[a]={c,id:elem.dataset.id};
+  }
+  go(at);
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape' && view==='detail'){switchView('overview');return;}
+  if(view!=='detail')return;
+  if(e.altKey||e.metaKey||e.ctrlKey||['INPUT','SELECT'].includes(e.target.tagName))return;
+  if(e.key==='ArrowRight'||e.key==='ArrowLeft')go(time+(e.key==='ArrowRight'?1:-1)*(e.shiftKey?10:1));
+  else if(e.key==='Home')go(0);
+  else if(e.key==='End')go(total-1);
+  else if(e.code==='Space'&&!['SUMMARY','BUTTON'].includes(e.target.tagName))toggle();
+  else return;
+  e.preventDefault();
+});
+document.addEventListener('pointermove',e=>{
+  const d=e.target.closest('[data-tip],[data-unit-cell]'), tip=$('tip');
+  if(!d||e.buttons||e.pointerType==='touch'){tip.style.display='none';return;}
+  if(d.hasAttribute('data-unit-cell')){
+    const a=d.closest('.a')?'A':'B';
+    tip.textContent=unitTip(sample(a,time).c,sample(a,+d.dataset.t),d.dataset.id);
+  }else tip.textContent=d.dataset.tip;
+  tip.style.display='block';
+  const w=tip.offsetWidth,h=tip.offsetHeight;
+  const x=e.clientX+w+22>innerWidth?e.clientX-w-12:e.clientX+14;
+  const y=e.clientY+h+20>innerHeight?e.clientY-h-12:e.clientY+15;
+  tip.style.left=Math.max(4,Math.min(innerWidth-w-6,x))+'px';
+  tip.style.top=Math.max(4,Math.min(innerHeight-h-6,y))+'px';
+});
+document.addEventListener('pointerleave',()=>{$('tip').style.display='none';});
+document.addEventListener('scroll',()=>{$('tip').style.display='none';});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+window.addEventListener('resize',()=>{if(view==='detail'){pageStart=null;draw();}});
+__OVERVIEW__
+reload(true);
+switchView(args.get('view')==='bubbles'?'bubbles':args.has('t')||args.get('view')==='detail'||(args.has('op')&&!video())?'detail':'overview');
+if(video() && ['exp','partSum','max','inv'].includes(args.get('stage')))
+  showSoftmax(args.get('stage'));
+</script>
+</body>
+</html>

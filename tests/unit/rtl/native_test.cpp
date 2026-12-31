@@ -100,12 +100,18 @@ int main() {
   assert(fp::dot(a, b).bits == 0x3f800000); // retain cancellation residual
   assert(fp::dequant(0x7f, 0x80, 0x3f80) ==
          0x437f); // 255, no integer->BF16 pre-round
+  const auto word = [](unsigned r) {
+    ftlpu::StreamPayloadTileSegment bytes{};
+    bytes[0] = std::uint8_t(r + 17);
+    bytes.back() = std::uint8_t(r + 33);
+    return std::bit_cast<MemPort::Word>(bytes);
+  };
   for (unsigned rows : {2, 4, 8}) {
     auto cfg = Config::profile(rows * 8);
     ftlpu::CModel model(cfg);
     auto& m = model.mem();
     for (unsigned r = 0; r < rows; ++r)
-      m.initialize(r, 0, r + 17);
+      m.initialize(r, 0, word(r));
     auto instruction = ftlpu::MemInstruction::Read(0, 0);
     instruction.delay3 = true;
     for (unsigned t = 0; t < 3 * (rows - 1) + 5; ++t) {
@@ -115,7 +121,7 @@ int main() {
       for (unsigned r = 0; r < rows; ++r) {
         assert(o.read[r].valid == (t == 3 * r));
         if (o.read[r].valid)
-          assert(o.read[r].data == r + 17);
+          assert(o.read[r].data == word(r));
       }
     }
     m.reset();
@@ -130,7 +136,7 @@ int main() {
         assert(o.executed[r].valid == (t == 3 * r || t == next + r));
     }
     m.reset();
-    assert(m.memory(0, 0) == 17);
+    assert(m.memory(0, 0) == word(0));
     instruction.delay3 = true;
     m.tick(ftlpu::isa::encode_mem_instruction(instruction, cfg.mem_depth));
     instruction.delay3 = false;
@@ -143,6 +149,8 @@ int main() {
     assert(rejected);
   }
   Config cfg = Config::profile(32);
+  // The following MXM fixture explicitly drives an 8x8 supercell.
+  cfg.terms = cfg.outputs = 8;
   Supercell cell(cfg);
   for (unsigned i = 0; i < 8; ++i)
     assert(cell.tick({{}, Weight{b, false}, {}}).weight_accepted);

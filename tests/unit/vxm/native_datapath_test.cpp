@@ -33,9 +33,8 @@ void log_latency(unsigned stage, Format format) {
     const auto raw = vxmath::narrow(std::bit_cast<std::uint32_t>(x), format);
     VxmAlu::Request r{op, format, raw, 0, 42};
     check(alu.ready() && !alu.tick(r, tables), "Log acceptance");
-    reject([&] { alu.tick(r, tables); });
     for (unsigned edge = 2; edge < 8; ++edge)
-      check(!alu.ready() && !alu.tick({}, tables), "early Log result");
+      check(alu.ready() && !alu.tick({}, tables), "early Log result");
     const auto y = alu.tick({}, tables);
     check(y && y->tag == 42 && y->fault == fault && alu.ready(), "Log edge 8");
     check(!alu.tick({}, tables), "duplicate Log result");
@@ -59,6 +58,102 @@ void log_latency(unsigned stage, Format format) {
   check(run(1.5f) == .25f, "Log ignored programmed Q28 coefficient");
   log.row[32] = std::uint64_t{1} << (28 + 22 - 1);
   check(run(1.5f) == .5f, "Log stale coefficient");
+}
+
+// Tags and faults must advance with bubbles, including across ring wrap.
+void log_burst() {
+  VxmAlu alu(3);
+  LaneLuts luts{};
+  using Request = VxmAlu::Request;
+  constexpr unsigned n = 29;
+  const auto input = [](unsigned i) { return i % 7 != 3; };
+  for (unsigned i = 0; i < n + 7; ++i) {
+    std::optional<Request> req;
+    if (i < n && input(i))
+      req = Request{VxmOperation::Log, Format::Fp32,
+                    i % 2 ? 0x3f800000u : 0x3fc00000u, 0, std::uint16_t(i)};
+    if (i == 1)
+      reject([&] { alu.tick(Request{VxmOperation::Log, Format::Bf16}, luts); });
+    check(alu.ready(), "pipelined Log refused a request");
+    const auto y = alu.tick(req, luts);
+    check(bool(y) == (i >= 7 && input(i - 7)), "Log bubble or latency");
+    if (y)
+      check(y->tag == i - 7 && y->fault == !(y->tag % 2) &&
+                y->bits == (y->fault ? fp::qnan : 0),
+            "Log tag, data or fault misaligned");
+  }
+  check(alu.idle(), "Log burst did not drain");
+  alu.tick(Request{VxmOperation::Log, Format::Bf16, 0x3f80}, luts);
+  alu.reset();
+  for (unsigned i = 0; i < 8; ++i)
+    check(!alu.tick({}, luts), "reset leaked Log result");
+}
+
+// Stall just one byte of a pair, then release it. One mirror is independent.
+// Both rows and FP32 halves must survive a stall longer than the pipeline.
+void backpressure(bool bf16) {
+  VxmTile tile;
+  VxmTile::Input init;
+  auto &c = init.configure.emplace();
+  c.global.compute = Format::Fp32;
+  c.global.lhs = Format::Bf16;
+  c.global.bf16_output = bf16;
+  c.active[0] = c.active[1] = true;
+  c.words[0] = 32;
+  c.words[1] = 6;
+  tile.configure_lut(0, 0, 1u << 25, 0, 0x3c00);
+  tile.tick(init);
+  constexpr unsigned count = 40;
+  const unsigned beats = bf16 ? 1 : 2;
+  unsigned launched = 0, consumed[2]{}, seen[2]{}, done = 0;
+  bool stalled = false;
+  for (unsigned cycle = 0; cycle < 200 && !done; ++cycle) {
+    VxmTile::Input in;
+    const auto &pre = tile.output();
+    if (launched && launched < count && !pre.execute_ready)
+      stalled = true;
+    if (launched < count && pre.execute_ready) {
+      in.execute = true;
+      in.phase = {launched == 0, launched + 1 == count, false, true, true};
+      ++launched;
+    }
+    in.immediate[0] = 0;
+    in.output_ready[1] = cycle < 15 || cycle >= 43;
+    if (cycle == 25)
+      reject([&] { tile.configure_lut(0, 0, 0, 0, 0); });
+    auto sample = [](unsigned row) { return 0x3d00u + row; };
+    for (unsigned m = 0; m < 2; ++m) {
+      const unsigned lo = 8 * m;
+      if (pre.valid[lo] && in.output_ready[lo+1]) {
+        bool fault = false;
+        auto value = VxmArithmetic::exp(Format::Fp32,
+            sample(seen[m]/beats) << 16, tile.lane_luts(0)[0], fault);
+        if (bf16) value = fp::bf16(value, true);
+        const auto half = (value >> (16*(seen[m]%beats))) & 65535;
+        check(!fault && half == (pre.bytes[lo][0] | unsigned(pre.bytes[lo+1][0]) << 8),
+              "stalled output skipped or duplicated a beat");
+        ++seen[m];
+      }
+      if (consumed[m] < count)
+        for (unsigned l = 0; l < VxmTile::kLanes; ++l) {
+          in.stream[16*m][l] = std::uint8_t(sample(consumed[m]));
+          in.stream[16*m+1][l] = 0x3d;
+        }
+    }
+    const auto &out = tile.tick(in);
+    check(!out.fault, "stall fault");
+    for (unsigned m = 0; m < 2; ++m)
+      consumed[m] += out.consume[16*m];
+    done += out.done;
+    if (launched && !done)
+      check(!out.configure_ready, "early reconfiguration");
+  }
+  check(stalled && done == 1 && tile.idle(), "no backpressure or drain");
+  for (unsigned m = 0; m < 2; ++m)
+    check(consumed[m] == count && seen[m] == count*beats, "stalled beat count");
+  c.global.bf16_output = false;
+  c.global.compute = Format::Bf16;
+  check(!tile.tick(init).fault, "post-drain precision change");
 }
 
 // Exercise all legal heads directly on the native tile, independent of SXM.
@@ -165,6 +260,9 @@ int main() try {
     for (unsigned chain = 0; chain < 3; ++chain)
       concurrent_chains(format, chain);
   }
+  log_burst();
+  backpressure(false);
+  backpressure(true);
   native_ports();
   schedule();
   std::cout << "VXM native ALU, mirrored chains and program timing passed\n";

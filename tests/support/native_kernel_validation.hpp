@@ -198,6 +198,19 @@ inline int run(const std::string &which) {
         }
     }
     if (which == "swiglu" || which == "all") {
+      // Alternate output formats without inserting a conversion frame.
+      std::array<kernels::Native::Frame, 3> frames{};
+      for (unsigned i = 0; i < frames.size(); ++i) {
+        auto &f = frames[i];
+        f.command = kernels::Native::chain();
+        f.command.resident.config.global.bf16_output = i != 1;
+        f.lhs.fill(std::bit_cast<float>(0x3f808001u + (i << 16)));
+      }
+      const auto rounded = engine.execute(frames);
+      for (unsigned i = 0; i < frames.size(); ++i)
+        for (auto value : rounded[i])
+          if (kernels::Native::bits(value) != (i == 1 ? 0x3f818001u : 0x3f810000u + (i << 16)))
+            throw std::runtime_error("native BF16 output frame");
       std::vector<float> gate(71), up(71);
       for (unsigned i = 0; i < 71; ++i) {
         gate[i] = (int(i % 25) - 12) / 4.f;

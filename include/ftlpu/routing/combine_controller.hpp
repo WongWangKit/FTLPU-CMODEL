@@ -77,20 +77,28 @@ public:
     // segment advances at the end of this physical cycle and cannot be held.
     if ((state_ == State::Feed || state_ == State::Compute) && slot_ + 1 == k_) {
       StreamInputPort input(fabric[0], output_column, StreamDirection::East,
-                            "combine native FP32 collector");
-      for (unsigned t=0;t<hw::kTileRows;++t) {
-        if (result_beats_[t]>=2 || !input.segment_valid(t,0) || !input.segment_valid(t,1)) continue;
-        const auto low=input.consume_segment(t,0), high=input.consume_segment(t,1);
-        for(unsigned lane=0;lane<8;++lane) {
-          const auto half=std::uint32_t(low[lane].data) | (std::uint32_t(high[lane].data)<<8);
-          result_bits_[t][lane] |= half << (16*result_beats_[t]);
-          if(result_beats_[t]==1) {
-            const auto f=descriptor_.destination.element==RoutingElement::BF16?rtl::Format::Bf16:rtl::Format::Fp16;
-            const auto value=rtl::vxmath::narrow(result_bits_[t][lane],f);
-            payload_[0][t][lane]=value; payload_[1][t][lane]=value>>8;
+                            "combine native result collector");
+      const bool bf16 = descriptor_.destination.element == RoutingElement::BF16;
+      const unsigned beats = bf16 ? 1 : 2;
+      for (unsigned t = 0; t < hw::kTileRows; ++t) {
+        if (result_beats_[t] >= beats || !input.segment_valid(t, 0) ||
+            !input.segment_valid(t, 1))
+          continue;
+        const auto low = input.consume_segment(t, 0), high = input.consume_segment(t, 1);
+        for (unsigned lane = 0; lane < hw::kLanesPerTile; ++lane) {
+          const auto half = std::uint32_t(low[lane].data) |
+                            (std::uint32_t(high[lane].data) << 8);
+          if (!bf16 && !result_beats_[t]) {
+            low_half_[t][lane] = half;
+            continue;
           }
+          const auto value = bf16 ? half : rtl::vxmath::narrow(
+              (half << 16) | low_half_[t][lane], rtl::Format::Fp16);
+          payload_[0][t][lane] = value;
+          payload_[1][t][lane] = value >> 8;
         }
-        if(++result_beats_[t]==2)++result_tile_;
+        if (++result_beats_[t] == beats)
+          ++result_tile_;
       }
     }
     switch (state_) {
@@ -225,6 +233,7 @@ public:
       VxmCommand command;
       auto &r=command.resident;
       r.config.global.compute=rtl::Format::Fp32;
+      r.config.global.bf16_output = descriptor_.destination.element == RoutingElement::BF16;
       r.config.global.lhs=descriptor_.source.element==RoutingElement::BF16?rtl::Format::Bf16:rtl::Format::Fp16;
       r.config.active[0]=r.config.active[1]=true;
       r.config.words[0]=3u | (1u<<5); // Stream * scalar FP32 weight.
@@ -232,7 +241,7 @@ public:
       command.immediate[0]=weight_;
       command.phase=rtl::VxmTile::Phase{slot_==0,slot_+1==k_,true,true};
       vxm.issue_native(command,owner_);
-      tile_=result_tile_=0; result_beats_={}; result_bits_={};
+      tile_=result_tile_=0; result_beats_={};
       state_=State::Feed;
       break;
     }
@@ -420,7 +429,7 @@ private:
       banks_; // at most four
   std::array<Hemisphere, 2> saved_input_{}, saved_output_{};
   std::array<unsigned,hw::kTileRows> result_beats_{};
-  std::array<std::array<std::uint32_t,8>,hw::kTileRows> result_bits_{};
+  std::array<std::array<std::uint16_t,hw::kLanesPerTile>,hw::kTileRows> low_half_{};
   std::array<std::array<StreamPayloadTileSegment, hw::kTileRows>, 2>
       payload_{}; // 64 bytes
 };

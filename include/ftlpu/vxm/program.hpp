@@ -160,7 +160,7 @@ decode_vxm_program_image(const std::vector<std::uint32_t> &w) {
     auto &r = c.resident;
     run.start = get();
     run.per_token = get(1);
-    r.config.global = rtl::VxmGlobalConfig::decode(get(32767));
+    r.config.global = rtl::VxmGlobalConfig::decode(get(UINT16_MAX));
     const auto active = get(255);
     r.count = get(kVxmResidentMaxCount);
     r.interval = get(255);

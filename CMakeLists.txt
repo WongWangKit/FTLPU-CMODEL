@@ -77,6 +77,15 @@ target_link_libraries(vxm_native_datapath_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.vxm.native_datapath COMMAND vxm_native_datapath_test)
 set_tests_properties(unit.vxm.native_datapath PROPERTIES LABELS "unit;vxm;fast")
 
+# Standalone architecture exploration. No experimental opcodes in the VXM ISA.
+add_executable(vxm_organization_study tools/vxm/organization_study.cpp)
+target_link_libraries(vxm_organization_study PRIVATE ftlpu_cmodel)
+if(NOT MSVC)
+    target_compile_options(vxm_organization_study PRIVATE -O2 -ffp-contract=off)
+endif()
+add_test(NAME study.vxm.organization COMMAND vxm_organization_study --check)
+set_tests_properties(study.vxm.organization PROPERTIES LABELS "study;vxm")
+
 add_executable(vxm_input_buffer_test tests/unit/vxm/input_buffer_test.cpp)
 target_link_libraries(vxm_input_buffer_test PRIVATE ftlpu_cmodel)
 if(MSVC)

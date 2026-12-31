@@ -330,9 +330,34 @@ LPU32 在 G=1 时 SL0 延迟 5 拍，在 G=2 时延迟 4 拍，消费指令和 M
 
 ### VXM
 
+#### B+ 广播配置（H3 架构实验）
+
+[`vxm_organization_study --broadcast`](vxm_organization_study.zh-CN.md) 中的 B+ 只支持 L1、L2、L4。
+[`kBroadcastMaxLength`](../tools/vxm/organization.hpp) 限定最长链为 4。
+16 个基本 ALU 分成 4 个四列区域，每个区域含 2 个共享 SFU，链不能跨区域。
+每列独立保留 FP32 归约状态。
+
+| 链长 | Global 低两位 | 局部操作配置 | SFU 选择字数 | 最多并行链数 |
+|---|---|---|---:|---:|
+| L1 | `00` | Q0 | 1 | 16（调用 SFU 时为 8） |
+| L2 | `01` | Q0、Q1 | 1 | 8 |
+| L4 | `10` | Q0 至 Q3 | 2 | 4 |
+
+[`BroadcastCommand`](../tools/vxm/broadcast.hpp) 保留一条顺序指令流，当前配置和待生效配置各存至多 4 个 Q、4 个立即数和 2 个 SFU 选择字。
+Q 按链内位置广播，所有列同步切换。编码 `11` 保留，译码器拒绝使用该编码的旧命令。
+机型 JSON 中的 `vxm.chain_lengths` 和 `vxm.local_instruction_bits` 属于下述整机 NVX1 接口，不控制 B+ 实验。
+
+#### 整机 NVX1
+
 `vxm.alus` 固定为 16，表示每个 lane 有两条镜像八级数据通路。
 Q0 至 Q7 同时配置 C0 至 C7 与 C8 至 C15。CMake 与 C++ 均会拒绝其他列数。
 链长 2、4、8 由驻留配置选择。
+`special_cycles=8`、`special_initiation_interval=1` 和 `special_metadata_fifo_depth=8`
+分别表示无阻塞延迟、连续发射间隔和每个特殊 ALU 的随路 FIFO 深度。
+`head_phase_fifo_depth=4` 用于每条链头的发射控制，允许镜像链输入相差一拍。
+`lut.copies_per_lane_per_bank=4`，每份 1 个读口，覆盖连续 4 列。
+`drain_before_reconfigure` 要求切换前排空。16 位 global 的位 15 选择 FP32 链尾
+直接输出 BF16，独立 SR 转换使用 `bf16_quant_mode=5`。
 `vxm.subnormals` 记录并校验各格式的非规格化数规则。FP32 使用渐进下溢（`gradual_underflow`），FP16 和 BF16 使用冲零（`flush_to_zero`）。
 
 `icu.vxm_instruction_bits` 对应 96 位 ICU 控制字。8 条控制队列保留同步功能，

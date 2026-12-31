@@ -473,10 +473,16 @@
       7,
       6
     ],
-    "global_config_bits": 15,
+    "global_config_bits": 16,
+    "bf16_output_bit": 15,
+    "bf16_quant_mode": 5,
     "basic_cycles": 1,
     "multiply_cycles": 2,
     "special_cycles": 8,
+    "special_initiation_interval": 1,
+    "special_metadata_fifo_depth": 8,
+    "head_phase_fifo_depth": 4,
+    "drain_before_reconfigure": true,
     "lut_entries": 64,
     "lut_functions": 4,
     "lut_private_per_lane": true,
@@ -515,7 +521,9 @@
       "high16"
     ],
     "lut": {
-      "read_ports_per_lane_per_bank": 1,
+      "copies_per_lane_per_bank": 4,
+      "read_ports_per_copy": 1,
+      "stages_per_copy": 4,
       "banks": [
         "Exp",
         "Reciprocal",
