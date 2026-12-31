@@ -3,6 +3,9 @@
 #include <map>
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+#include "ftlpu/vxm/group_program.hpp"
+#endif
 
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/column_program.hpp"
@@ -15,6 +18,9 @@ struct VxmCommand {
   std::array<std::optional<std::uint32_t>, 8> immediate{};
   // MoE contributions share accumulators across separately weighted launches.
   std::optional<rtl::VxmTile::Phase> phase;
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  std::optional<VxmGroupProgram> groups{};
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   std::optional<VxmColumnProgram> columns{};
 #endif
@@ -22,6 +28,20 @@ struct VxmCommand {
 inline void validate_vxm_command(const VxmCommand &c) {
   const auto &r = c.resident;
   const auto &g = r.config.global;
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  if (c.groups) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+    if (c.columns) throw std::invalid_argument("mixed NVX2/NVX3 configuration");
+#endif
+    if (c.phase || r.accumulate || !r.output || r.output_each || g.encode())
+      throw std::invalid_argument("NVX3 mixed legacy controls");
+    for (unsigned q = 0; q < 8; ++q)
+      if (r.config.active[q] || r.config.words[q] || c.immediate[q])
+        throw std::invalid_argument("NVX3 mixed legacy columns");
+    validate_vxm_groups(*c.groups, r.count, r.interval);
+    return;
+  }
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   if (c.columns) {
     if (c.phase || r.accumulate || !r.output || !r.output_each || g.encode())
@@ -79,6 +99,9 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   std::size_t words = 0;
 #endif
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  std::size_t group_words = 3;
+#endif
   for (std::size_t i = 0; i < p.runs.size(); ++i) {
     auto c = p.runs[i].command;
     if (p.runs[i].per_token) {
@@ -87,6 +110,23 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
       c.resident.count *= rows;
     }
     validate_vxm_command(c);
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    if (bool(c.groups) != bool(p.runs.front().command.groups))
+      throw std::invalid_argument("NVX3 requires a homogeneous program");
+    if (c.groups) {
+      const auto &p3 = *c.groups;
+      group_words += 3 + p3.length + (p3.length + 1) / 2;
+      for (const auto &a : p3.q) group_words += a.rhs == GroupSource::Immediate;
+      if (group_words > hw::kIcuVxmImemDepth * hw::kIcuVxmInstructionBits / 32)
+        throw std::invalid_argument("NVX3 physical program capacity");
+      const std::uint64_t last = std::uint64_t(p.runs[i].start) +
+          VxmGroupTiming::last(*c.groups, c.resident.count, c.resident.interval) +
+          hw::kTileRows - 1;
+      if (last > UINT32_MAX ||
+          (i+1 < p.runs.size() && p.runs[i+1].start < last+2))
+        throw std::invalid_argument("NVX3 command has not drained");
+    }
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
     words += c.columns ? vxm_column_record_words(*c.columns) : 25;
     if (words > 25 * kVxmProgramMaxRuns)
@@ -214,6 +254,14 @@ encode_plain_vxm_image(const VxmProgram &p, std::uint32_t rows = 1) {
   for (const auto &run : p.runs) {
     const auto &c = run.command;
     const auto &r = c.resident;
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    if (c.groups) {
+      w[0] = kVxmGroupMagic;
+      w.push_back(run.start);
+      encode_vxm_groups(w, *c.groups, r.count, r.interval, run.per_token);
+      continue;
+    }
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
     if (c.columns) {
       w[0] = 0x3258564eu;
@@ -252,6 +300,22 @@ decode_plain_vxm_image(const std::vector<std::uint32_t> &w) {
       throw std::invalid_argument("native VXM image field/truncation");
     return w[at++];
   };
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  if (!w.empty() && w.front() == kVxmGroupMagic) {
+    get();
+    const auto rows = get(32), n = get(kVxmProgramMaxRuns);
+    VxmProgram p;
+    for (unsigned i = 0; i < n; ++i) {
+      auto &run = p.runs.emplace_back();
+      run.start = get();
+      auto &r = run.command.resident;
+      run.command.groups = decode_vxm_groups(get, r.count, r.interval, run.per_token);
+    }
+    if (at != w.size()) throw std::invalid_argument("NVX3 image trailing words");
+    validate_vxm_program(p, rows);
+    return {p, rows};
+  }
+#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   const auto version = get();
   const bool extended = version == 0x3258564eu;

@@ -483,6 +483,10 @@ public:
                     const auto& compute = mxms_[i].core().output().compute;
                     activity_.observe(activity_.compute[i], !compute.empty() && bool(compute.front()));
                 }
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+                for (auto bits = vxm_.sfu_stages(0); bits; bits &= bits - 1)
+                    activity_.observe(activity_.sfu[std::countr_zero(bits)], true);
+#endif
                 const auto stages = vxm_.arithmetic_stages(0);
                 for (auto bits = stages; bits; bits &= bits - 1) {
                     const auto stage = static_cast<std::size_t>(std::countr_zero(bits));
@@ -1159,6 +1163,10 @@ private:
         std::size_t tile,
         std::size_t stream) const
     {
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+        if (vxm_.grouped())
+            return (vxm_.group_inputs(tile, source) >> stream) & 1u;
+#endif
         const auto& required = vxm_.required_streams_at(tile);
         if (!required.has_value() || !(*required)[stream]) {
             return false;
@@ -1295,13 +1303,15 @@ private:
                     const std::size_t stream = sparse ? std::countr_zero(live) : next++;
                     if (sparse) live &= live - 1;
                     // The VXM output and passive bypass share one boundary
-                    // mux.  A result produced in this cycle owns its output
-                    // byte; an unrelated value on the same numbered input
-                    // stream is discarded instead of being forwarded into
-                    // the same stream register.
+                    // mux. Legacy results take priority. NVX3 also checks
+                    // for an unrelated live input needing the same output.
+                    const auto stream_id = transfer.source.direction
+                        == StreamDirection::East
+                        ? StreamId::East(stream)
+                        : StreamId::West(stream);
                     auto vxm_output_owns_destination = false;
                     for (const auto& output : vxm_.outputs_at(tile)) {
-                        if (vxm_.output_stream_destination(output.stream)
+                        if (vxm_.output_stream_destination(output)
                                 != static_cast<Hemisphere>(destination_index)
                             || stream < output.stream
                             || stream >= output.stream + output.byte_count) {
@@ -1311,12 +1321,14 @@ private:
                         break;
                     }
                     if (vxm_output_owns_destination) {
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+                        if (vxm_.grouped() && !vxm_requires_stream_from(source, tile, stream)
+                            && source_fabric.segment_available_for_forwarding(
+                                transfer.source.column, tile, stream_id))
+                            throw std::logic_error("NVX3 result conflicts with passive bridge");
+#endif
                         continue;
                     }
-                    const auto stream_id = transfer.source.direction
-                        == StreamDirection::East
-                        ? StreamId::East(stream)
-                        : StreamId::West(stream);
                     if (transfer.source.column == stream_layout_.vxm_input.column
                         && transfer.source.direction
                             == stream_layout_.vxm_input.direction
@@ -1364,7 +1376,7 @@ private:
                         "VXM output is outside the fixed 32-byte stream set");
                 }
                 const auto destination =
-                    vxm_.output_stream_destination(output.stream);
+                    vxm_.output_stream_destination(output);
                 auto stream_output = StreamOutputPort(
                     streams_[hemisphere_index(destination)],
                     stream_layout_.vxm_output.column,

@@ -25,6 +25,10 @@ target_include_directories(ftlpu_cmodel PUBLIC
     "${FTLPU_GENERATED_INCLUDE_DIR}"
     include)
 
+option(FTLPU_EXPERIMENTAL_VXM_GROUPS "Enable experimental NVX3 16 ALU + 8 SFU groups" OFF)
+if(FTLPU_EXPERIMENTAL_VXM_GROUPS)
+    target_compile_definitions(ftlpu_cmodel PUBLIC FTLPU_EXPERIMENTAL_VXM_GROUPS=1)
+endif()
 option(FTLPU_EXPERIMENTAL_VXM_COLUMNS "Enable experimental NVX2 column programs" OFF)
 option(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL "NVX2 independent EXP/RCP/RSQRT/LOG on all 16 columns" OFF)
 if(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
@@ -93,6 +97,11 @@ add_test(NAME subsystem.vxm.native COMMAND native_vxm_system_test)
 set_tests_properties(subsystem.vxm.native PROPERTIES LABELS "subsystem;vxm;moe;fast")
 
 # The codec test also checks legacy encoding and the NVX2 rejection path when off.
+if(FTLPU_EXPERIMENTAL_VXM_GROUPS)
+    add_executable(vxm_group_test tests/subsystem/system/vxm_group_test.cpp)
+    target_link_libraries(vxm_group_test PRIVATE ftlpu_cmodel)
+    add_test(NAME subsystem.vxm.groups COMMAND vxm_group_test)
+endif()
 add_executable(vxm_column_program_test tests/unit/vxm/column_program_test.cpp)
 target_link_libraries(vxm_column_program_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.vxm.column_program COMMAND vxm_column_program_test)

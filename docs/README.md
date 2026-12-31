@@ -4,6 +4,8 @@
   the shared BANKED controller and the baseline interface.
   [Migration tests](dma_hz_validation.zh-CN.md) lists the tested modes and their limits.
 
+- [Experimental NVX3 ALU groups](vxm_groups.zh-CN.md) documents the dual SR ports, FP32 forwarding, feedback and whole-chip MEM measurements.
+
 - [Experimental NVX2 column programs](vxm_columns.zh-CN.md) covers opt-in builds, the ISA, SR timing and hardware limits.
 
 - [FU programs and issue paths](fu_instruction_frontends.zh-CN.md) covers MXM, MEM, VXM, SXM and MoE.

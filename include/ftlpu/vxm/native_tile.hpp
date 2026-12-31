@@ -75,6 +75,9 @@ public:
         }
     };
     reset_banks(luts_);
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    for (auto &copy : group_copies_) reset_banks(copy);
+#endif
 #if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
     reset_banks(column_copies_);
 #endif
@@ -107,11 +110,19 @@ public:
       }
     };
     broadcast(luts_, bank);
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+    for (auto &copy : group_copies_) broadcast(copy, bank);
+#endif
 #if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
     for (unsigned i = bank; i < kVxmColumnExtraBanks; i += hw::config::kVxmLutFunctions)
       broadcast(column_copies_, i);
 #endif
   }
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  const LaneLuts &group_luts(unsigned group, unsigned lane) const {
+    return group ? group_copies_.at(group - 1).at(lane) : lane_luts(lane);
+  }
+#endif
   const LaneLuts &lane_luts(unsigned lane) const { return luts_.at(lane); }
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   struct ColumnBanks {
@@ -670,6 +681,10 @@ private:
   Configuration configuration_{};
   bool configured_ = false, fault_ = false;
   std::array<LaneLuts, kLanes> luts_{};
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  // Group 0 reuses the original banks. Each other SFU has one private copy.
+  std::vector<std::array<LaneLuts, kLanes>> group_copies_{7};
+#endif
 #if defined(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT) || defined(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
   std::vector<std::array<LutBank, kVxmColumnExtraBanks>> column_copies_{kLanes};
 #endif

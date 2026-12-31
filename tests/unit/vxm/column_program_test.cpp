@@ -222,6 +222,11 @@ static void pipeline_arithmetic() {
 }
 #endif
 int main() {
+#ifndef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  // A valid NVX3 L1 ADD must not decode as a legacy native image.
+  rejects([] { decode_vxm_program_image(
+      {0x3358564eu, 1, 1, 0, 0x1004, 0xffff, 17, 0}); });
+#endif
   VxmCommand old;
   old.resident.config.active[0] = old.resident.config.active[1] = true;
   VxmProgram legacy{{{3, old, false}}};

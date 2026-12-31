@@ -1,5 +1,7 @@
 # 整机原生 VXM 接口
 
+本文描述默认 NVX1 路径。实验性分组配置见 [NVX3 分组 VXM 和带宽实测](vxm_groups.zh-CN.md)。
+
 `TspSliceSystem::vxm_unit()` 现在使用每个 superlane 一个 `rtl::VxmTile`
 和 `rtl::VxmController`。端口模型 `CModel::vxm()` 使用同一个 Tile 实现。
 整机算术路径为 `VxmProgramQueue → VxmSlice → rtl::VxmTile → rtl::VxmAlu`。
