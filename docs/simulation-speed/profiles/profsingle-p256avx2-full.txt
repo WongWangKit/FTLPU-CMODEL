@@ -1,0 +1,148 @@
+Total samples: 84172, end: 84172
+function
+  4.3%     3636 void rtl::MxmCore::clock_row<true>
+  4.1%     3441 rtl::fp::narrow_dot_avx2
+  3.9%     3321 rtl::fp::add
+  3.6%     2990 _mm256_set1_epi32
+  3.3%     2763 StreamRegisterFabric::stage_link
+  3.3%     2756 libc.so.6
+  2.8%     2379 void rtl::PacketPipe::tick<true>
+  2.4%     2003 _mm256_madd_epi16
+  2.3%     1975 StreamRegisterFabric::clear
+  2.3%     1972 rtl::fp::pack
+  2.3%     1934 Sram::read_segment
+  2.2%     1844 _mm256_loadu_si256
+  2.0%     1662 DistributedIcuQueue<MemInstruction, 96ul, 131072ul, 16ul, 1ul, 32ul,
+  1.5%     1288 StreamRegisterFabric::sample_payload
+  1.5%     1287 rtl::MxmCore::tick_avx2
+  1.4%     1207 StreamRegisterFabric::share
+  1.4%     1176 StreamRegisterFabric::packed_view
+  1.3%     1136 rtl::Accumulator::tick_into
+  1.2%     1051 _mm256_add_epi32
+  1.2%     1022 _mm_cvtsi64_ss
+  1.0%      879 rtl::fp::narrow_integer
+  1.0%      844 rtl::WeightDequantizer::tick
+  1.0%      823 rtl::VxmColumnEngine::tick
+  0.9%      790 MemArrayModel::Bank::execute<MemArrayModel::execute_bank
+  0.9%      781 rtl::fp::jam
+  0.9%      772 software::runtime::pack_weight_binding_page
+  0.9%      756 std::vector<StreamRegisterFabric::Entry, std::allocator<StreamRegisterFabric::Entry> >::operator[]
+  0.8%      704 rtl::fp::unpack
+  0.8%      701 void C2cRxSlice::evaluate_shared<C2cDmaEngine, TspSliceSystem::evaluate_c2c
+  0.8%      649 Mxm::publish
+  0.7%      602 operator
+  0.6%      520 std::_Vector_base<unsigned int, std::allocator<unsigned int> >::_Vector_impl_data::_M_copy_data
+  0.6%      517 _mm256_storeu_si256
+  0.6%      511 std::vector<unsigned int, std::allocator<unsigned int> >::size
+  0.6%      509 rtl::fp::prepare_weights
+  0.6%      487 InstructionControlUnit::dispatch
+  0.6%      486 StreamRegisterFabric::Group::push_back
+  0.6%      486 Mxm::sample
+  0.6%      476 MemArrayModel::MemTransfer& std::vector<MemArrayModel::MemTransfer, std::allocator<MemArrayModel::MemTransfer> >::emplace_back<MemArrayModel
+  0.5%      461 std::__array_traits<rtl::PacketPipe::Bank, 2ul>::_S_ref
+  0.5%      414 memcpy
+  0.5%      400 StreamRegisterFabric::stage_payload_segment
+  0.5%      400 rtl::fp::fits_split_dot
+  0.5%      390 void rtl::PacketPipe::Bank::compute<true>
+  0.5%      380 DistributedIcuQueue<C2cDmaInstruction, 96ul, 32768ul, 16ul, 1ul, 4ul,
+  0.4%      371 MemArrayModel::Bank::advance
+  0.4%      368 rtl::fp::prepare_operand
+  0.4%      365 StreamRegisterFabric::stage_segment
+source
+ 13.7%    11560 stream_fabric.hpp
+  8.9%     7454 float_bits.hpp
+  7.2%     6052 avxintrin.h
+  5.1%     4321 native_core.hpp
+  5.1%     4255 stl_vector.h
+  4.8%     4055 avx2intrin.h
+  4.5%     3816 packet_cell.hpp
+  4.0%     3386 avx2_packet.hpp
+  3.8%     3218 mem_array.hpp
+  3.7%     3107 native_datapath.hpp
+  3.6%     3012 libc.so.6
+  3.5%     2966 narrow_dot.hpp
+  3.0%     2512 distributed_queue.hpp
+  2.3%     1978 sram.hpp
+  2.0%     1708 string_fortified.h
+  1.8%     1529 column_engine.hpp
+  1.6%     1344 weight_page_builder.cpp
+  1.5%     1278 slice.hpp
+  1.4%     1207 xmmintrin.h
+  1.4%     1157 native_mxm.hpp
+  1.4%     1145 ddr4.hpp
+  1.2%     1006 stl_algobase.h
+  1.1%      936 vector.tcc
+  1.1%      925 runtime_execution_trace.cpp
+  1.0%      837 stl_iterator.h
+  1.0%      805 array
+  0.8%      649 icu.hpp
+  0.7%      586 optional
+  0.6%      515 model_session.cpp
+  0.5%      405 tsp_slice_system.hpp
+  0.4%      356 fifo_transpose.hpp
+  0.4%      320 program.hpp
+  0.3%      288 libstdc++.so.6.0.30
+  0.3%      278 active_macro_context.hpp
+  0.3%      277 pipeline.hpp
+  0.3%      246 transpose_shift_array.hpp
+  0.3%      236 macro_bitstream_decoder.hpp
+  0.3%      222 basic_string.h
+  0.3%      221 dma.hpp
+  0.3%      220 ranges_algo.h
+  0.2%      191 stl_deque.h
+  0.2%      189 cmodel_runtime.cpp
+  0.2%      176 compare
+  0.2%      170 stream.hpp
+  0.2%      170 stl_tree.h
+  0.2%      166 hashtable_policy.h
+  0.2%      165 bit
+  0.2%      157 ddr_bank_timing.hpp
+line
+  3.6%     2990 avxintrin.h:1328
+  2.4%     2003 avx2intrin.h:343
+  2.2%     1844 avxintrin.h:929
+  2.0%     1722 sram.hpp:72
+  1.9%     1610 string_fortified.h:29
+  1.8%     1547 stl_vector.h:1046
+  1.6%     1338 stl_vector.h:919
+  1.5%     1297 stream_fabric.hpp:561
+  1.4%     1164 avx2_packet.hpp:59
+  1.4%     1158 libc.so.6:0x1aedd3
+  1.4%     1143 stream_fabric.hpp:152
+  1.2%     1051 avx2intrin.h:121
+  1.2%     1022 xmmintrin.h:618
+  1.1%      942 avx2_packet.hpp:79
+  1.1%      927 stream_fabric.hpp:396
+  0.9%      762 vector.tcc:117
+  0.9%      748 array:57
+  0.9%      741 stream_fabric.hpp:171
+  0.9%      733 float_bits.hpp:62
+  0.7%      579 stl_vector.h:111
+  0.7%      576 native_core.hpp:553
+  0.7%      570 narrow_dot.hpp:39
+  0.7%      566 native_core.hpp:546
+  0.7%      548 float_bits.hpp:26
+  0.6%      543 libc.so.6:0x1afa3a
+  0.6%      517 avxintrin.h:935
+  0.6%      511 mem_array.hpp:196
+  0.6%      474 packet_cell.hpp:202
+  0.6%      463 stream_fabric.hpp:596
+  0.5%      454 stl_iterator.h:1054
+  0.5%      439 avx2_packet.hpp:54
+  0.5%      431 weight_page_builder.cpp:1196
+  0.5%      420 stream_fabric.hpp:399
+  0.5%      402 native_mxm.hpp:150
+  0.5%      389 narrow_dot.hpp:49
+  0.5%      387 float_bits.hpp:18
+  0.4%      376 native_core.hpp:524
+  0.4%      376 avx2_packet.hpp:53
+  0.4%      371 native_core.hpp:529
+  0.4%      368 packet_cell.hpp:141
+  0.4%      366 float_bits.hpp:96
+  0.4%      359 narrow_dot.hpp:237
+  0.4%      334 weight_page_builder.cpp:1877
+  0.4%      331 stream_fabric.hpp:592
+  0.4%      328 narrow_dot.hpp:50
+  0.4%      316 stream_fabric.hpp:397
+  0.4%      302 stream_fabric.hpp:394
+  0.4%      301 native_core.hpp:532

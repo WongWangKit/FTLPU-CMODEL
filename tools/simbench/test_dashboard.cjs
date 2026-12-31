@@ -45,6 +45,14 @@ for (const tab of Array.from(nodes.cases.items)) {
           }
         }
       }
+      const caps = data.runs.filter(r=>['capavx2','p256avx2','capnovnni','capscalar'].includes(r.stage)&&r.baseline&&
+          tab.textContent==='两层连续执行' && r.mode===(sub.textContent==='完整追踪'?'full':'off') &&
+          (host.textContent==='全部主机'||r.host===host.textContent));
+      assert.equal(nodes.dispatch.hidden,!caps.length);
+      if(caps.length) {
+        assert(!/NaN|undefined|Infinity/.test(nodes['dispatch-table'].innerHTML));
+        assert.equal(nodes['dispatch-table'].innerHTML.match(/<tr/g).length,caps.length+1);
+      }
       if (nodes.crossed.hidden===false) {
         assert.equal(tab.textContent,'两层连续执行');
         assert(nodes['crossed-table'].innerHTML.includes('CModel'));

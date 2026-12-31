@@ -30,10 +30,12 @@ The alternate page-building host path starts at SOFTWARE `e3b9925`.
 | limbs2 | 4f58b78 | Lossless four-limb signed packet path |
 | hotq | 4c181cd | Bounded MXM queues, bridge and ICU reuse |
 | hotstore | df77a89 | Compact ICU clock state, reuse issue slots |
+| wavephase | 6e8560c | Advance payload planes at array scope |
+| pkt256 | 389c525 | AVX2 accumulation with a scoped FP environment |
 
-For hotq and hotstore use SOFTWARE `89b1255`. For a CModel-only
+For hotq, hotstore, wavephase and pkt256 use SOFTWARE `89b1255`. For a CModel-only
 control, build the same CModel with SOFTWARE `26ca26c`. These controls are
-tagged newold and clockcm respectively. The reverse control oldnew uses
+tagged newold, clockcm, clockwp and clockpk respectively. The reverse control oldnew uses
 CModel `e0a63a7` with SOFTWARE `89b1255`. Keep the pre-existing DDR
 model, queue limits and the hardware JSON identical. See the
 [measured scope and evidence](../../docs/simulation-speed/README.md).
@@ -66,10 +68,10 @@ Set `B` to the absolute path of this tools directory. Use fresh tags.
 set -eu
 mkdir -p logs
 python3 "$B/standalone.py" fixtures/image fixtures/standalone
-for stage in base hotstore; do
+for stage in base pkt256; do
     bash "$B/build.sh" "$stage" 6
     export FTLPU_SIM_MXM_THREADS=1
-    if [ "$stage" = hotstore ]; then export FTLPU_SIM_MXM_THREADS=4; fi
+    if [ "$stage" = pkt256 ]; then export FTLPU_SIM_MXM_THREADS=4; fi
     for mode in full off; do
         bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-$mode" 12
         bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-attention-$mode" attention
@@ -77,7 +79,7 @@ for stage in base hotstore; do
         bash "$B/bench.sh" "$stage" "$mode" 20-25 "$stage-block1-$mode" 6
     done
 done
-python3 "$B/collect.py" --verify-sources logs/timing.json {base,hotstore}{,-attention,-ffn,-block1}-{full,off}
+python3 "$B/collect.py" --verify-sources logs/timing.json {base,pkt256}{,-attention,-ffn,-block1}-{full,off}
 python3 "$B/board.py" logs/timing.json logs/index.html
 node "$B/test_dashboard.cjs" logs/index.html
 ```
@@ -95,7 +97,7 @@ manifest. A missing comparison never supplies an inferred speed-up.
 ## Independent audit and profiling
 
 For a physical audit with endpoint records, prepare fresh extracted copies
-named `auditio-base` and `auditio-hotstore`. Run both modes with tags matching
+named `auditio-base` and `auditio-pkt256`. Run both modes with tags matching
 the stage names followed by `-full` and `-off`. The builder adds passive observers in the extracted copies only.
 Each edge records the physical clock and five triples of two ordered 64-bit
 signatures and a field count in edge.bin. These cover DDR requests, payloads,
@@ -122,20 +124,20 @@ Run in the same private fixture directory as the ordinary measurements.
 Extract each audit source once into a clean directory before building.
 
 ```bash
-for name in auditio-base auditio-hotstore; do
+for name in auditio-base auditio-pkt256; do
     bash "$B/build.sh" "$name" 4
     export FTLPU_SIM_MXM_THREADS=1
-    if [ "$name" = auditio-hotstore ]; then export FTLPU_SIM_MXM_THREADS=4; fi
+    if [ "$name" = auditio-pkt256 ]; then export FTLPU_SIM_MXM_THREADS=4; fi
     for mode in full off; do
         bash "$B/bench.sh" "$name" "$mode" 20-25 "$name-$mode" 12
     done
 done
 for mode in full off; do
-    cmp runs/auditio-{base,hotstore}-$mode/edge.bin
-    cmp runs/auditio-{base,hotstore}-$mode/edge.bin.issues.tsv
+    cmp runs/auditio-{base,pkt256}-$mode/edge.bin
+    cmp runs/auditio-{base,pkt256}-$mode/edge.bin.issues.tsv
 done
-python3 "$B/collect.py" --verify-sources logs/audit.json auditio-{base,hotstore}-{full,off}
-python3 "$B/archive.py" logs/evidence.zip {base,hotstore}-{full,off}
+python3 "$B/collect.py" --verify-sources logs/audit.json auditio-{base,pkt256}-{full,off}
+python3 "$B/archive.py" logs/evidence.zip {base,pkt256}-{full,off}
 python3 "$B/archive.py" logs/evidence.zip
 ```
 
@@ -143,3 +145,82 @@ Keep each run immutable. The full artifact tree contains the launched ICU
 images and actual runtime pipeline. The archive stores its relative-path
 manifest and deduplicated diagnostics without the model tensors. A new
 machine needs its own original control for each case and trace mode.
+
+## CPU fallback and stress verification
+
+On the Xeon hosts, the following optional procedure verifies the AVX2 path
+without changing the vector width of the modeled device. The fresh tree and
+the mask report are distinct from the production sources. Never overwrite a
+measured executable. The siblings `novnni` and `scalar` can be generated
+with different destination names. The feature mask controls dispatch only.
+This does not measure a different host.
+
+```bash
+python3 "$B/host_cap.py" pkt256 p256avx2 avx2
+bash "$B/build.sh" p256avx2 4
+export FTLPU_SIM_MXM_THREADS=4
+for mode in full off; do
+    bash "$B/bench.sh" p256avx2 "$mode" 20-25 "p256avx2-$mode" 12
+done
+python3 "$B/collect.py" --verify-sources logs/host.json {base,p256avx2}-{full,off}
+```
+
+For the separate endpoint test, copy the same uninstrumented source tree
+into a fresh `auditio-p256avx2` directory. Run the audit commands above on
+that tree and compare both streams to the original. Use matching targets
+and thread settings. To run the DDR comparison, build the LPU32 NVX1
+reference in `build/test-credit-32v1`. The MAX reference header is under
+`build/base`. Compile the **same** 32-seed driver against each checkout.
+
+```bash
+mkdir -p logs/replay32
+for target in test-credit-32v1 base; do
+    for v in baseline pkt256; do
+        key=pkt256-$target-$v
+        g++ -std=c++20 -Wall -Wextra -Werror -O2 -Ibuild/$target/generated/include \
+            -Isrc/$v/cm/include "$B/ddr_replay.cpp" -o "build/$key"
+        "build/$key" > "logs/replay32/$key.txt"
+    done
+    cmp logs/replay32/pkt256-$target-{baseline,pkt256}.txt
+done
+```
+
+For the CTest comparison save full CTest logs in
+`logs/test-pkt256-{32v1,32v2,max-fifo32v1,max-fifo32v2}-final.log`.
+Use the corresponding target JSON, `FTLPU_DDR_TIMING=AUTO`, `-O2 -UNDEBUG
+-ffp-contract=off` and enable experimental columns and all-special only
+for the v2 configurations. Preserve failures. Pass the four reference
+logs in the same order to `--baseline`.
+
+```bash
+python3 "$B/check_matrix.py" pkt256 logs/pkt256-matrix.json \
+    --replay-dir logs/replay32 --endpoints --audit-stage pkt256 \
+    --baseline logs/{32v1,32v2,max-fifo32v1,max-fifo32v2}-original.log
+```
+
+## Long sequence and dashboard
+
+The separate `fixtures/rows` archive needs `proof.json`, `rows.json`
+and all the files authenticated by that proof. This is the isolated FFN,
+with real sequence length and synthetic activations. The example runs
+serially. Independent single-thread baseline requests may be split over
+disjoint cores and request indices. Sum the process wall times in that
+case, never the queue's start-to-finish interval. Exclude compilation,
+profiling builds and scheduler wait time from all speed comparisons.
+
+```bash
+for mode in full off; do
+    python3 "$B/row_bench.py" base "$mode" base 2 1 {0..23}
+    python3 "$B/row_bench.py" pkt256 "$mode" pkt256 20-25 4 {0..23}
+done
+python3 "$B/row_report.py" logs/rows.json base pkt256
+python3 "$B/row_archive.py" logs/base-pkt256-long.zip base pkt256
+python3 "$B/row_archive.py" logs/base-pkt256-long.zip
+python3 "$B/board.py" logs/timing.json logs/index.html --rows logs/rows.json
+node "$B/test_dashboard.cjs" logs/index.html
+```
+
+Add `--phases logs/phases.json` to the board command for separately
+validated phase measurements from `phase_report.py`. Use `--verify-sources`
+whenever collecting timing records. Build each stage at most once per tag.
+A repeated trial uses the existing binary and a new **run** tag.

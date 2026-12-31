@@ -733,6 +733,10 @@
     "sha256": "b0977f24aa0fe3be03a36dd7a588c2b53acaacc5bf06b8dc059fb495300c8863",
     "bytes": 295921664,
     "cycles": 2311888,
+    "controls": [
+      "runs/auditbase-full/edge.bin",
+      "runs/auditbase-off/edge.bin"
+    ],
     "matched": [
       "runs/auditlimbs2-full/edge.bin",
       "runs/auditlimbs2-off/edge.bin"
