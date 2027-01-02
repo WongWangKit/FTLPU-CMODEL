@@ -1,0 +1,108 @@
+{
+  "stage": "portavx",
+  "driver_sha256": "829199ac6192b7e01488d9ed324a6df1f8f8bde754d565243a3bde714dd1f5d2",
+  "results": {
+    "baseline-max-fifo32v2": {
+      "observations": "933d0f691eee046f664534d47cfda81d8e3decef54f327312c11eccee123e7d7",
+      "bf16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 120,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 640,
+        "upper_8_not_last_gather": 0
+      }
+    },
+    "oldfit-max-fifo32v1-original": {
+      "observations": "933d0f691eee046f664534d47cfda81d8e3decef54f327312c11eccee123e7d7",
+      "bf16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 120,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 640,
+        "upper_8_not_last_gather": 0
+      }
+    },
+    "portavx-32v1-final": {
+      "observations": "89ac555a0595205178b5406e5e307349a0c8341ae20bd551d1b0f966a0da3ba0",
+      "bf16": {
+        "count": 128,
+        "lanes": 8,
+        "first_8_errors": 0,
+        "upper_8_errors": 0,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 128,
+        "lanes": 8,
+        "first_8_errors": 0,
+        "upper_8_errors": 0,
+        "upper_8_not_last_gather": 0
+      }
+    },
+    "portavx-max-fifo32v1-final": {
+      "observations": "933d0f691eee046f664534d47cfda81d8e3decef54f327312c11eccee123e7d7",
+      "bf16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 120,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 640,
+        "upper_8_not_last_gather": 0
+      }
+    },
+    "portavx-max-fifo32v2-final": {
+      "observations": "933d0f691eee046f664534d47cfda81d8e3decef54f327312c11eccee123e7d7",
+      "bf16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 120,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 1280,
+        "lanes": 16,
+        "first_8_errors": 0,
+        "upper_8_errors": 640,
+        "upper_8_not_last_gather": 0
+      }
+    },
+    "ref32-32v1-ref": {
+      "observations": "89ac555a0595205178b5406e5e307349a0c8341ae20bd551d1b0f966a0da3ba0",
+      "bf16": {
+        "count": 128,
+        "lanes": 8,
+        "first_8_errors": 0,
+        "upper_8_errors": 0,
+        "upper_8_not_last_gather": 0
+      },
+      "fp16": {
+        "count": 128,
+        "lanes": 8,
+        "first_8_errors": 0,
+        "upper_8_errors": 0,
+        "upper_8_not_last_gather": 0
+      }
+    }
+  }
+}

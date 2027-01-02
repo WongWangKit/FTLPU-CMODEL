@@ -3,6 +3,7 @@
 [Fast timing mode for static programs](docs/fast_timing.zh-CN.md) covers the hardware entry points, counters and compatibility limits.
 
 [Simulation speed and validation](docs/simulation-speed/README.md) ·
+[Full and Fast integration checks](docs/simulation-speed/integration.zh-CN.md) ·
 [Offline dashboard](docs/simulation-speed/index.html) ·
 [Benchmark commands](tools/simbench/README.md)
 

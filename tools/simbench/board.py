@@ -4,7 +4,7 @@ import argparse
 import json
 
 
-def write(source, output, rows=None, phases=None, msvc=None):
+def write(source, output, rows=None, phases=None, msvc=None, workers=None):
     content = json.loads(source.read_bytes())
     template = Path(__file__).with_name("dashboard.in.html").read_text(encoding="utf-8")
     for name in ("runs", "chain"):
@@ -26,9 +26,17 @@ def write(source, output, rows=None, phases=None, msvc=None):
                         (cold['complete'] and run['rows'] != 14896)):
                     raise ValueError('incomplete long-sequence group')
         content['cold'] = cold
+    if workers:
+        from row_cohort import verify
+        if not rows:
+            raise ValueError('worker comparison needs the cold sequence reference')
+        pool = json.loads(workers.read_bytes())
+        verify(cold, pool)
+        content['workers'] = pool['groups']
     if msvc:
         import math
         from windows_report import FORMAT
+        from collect import summation
         local = json.loads(msvc.read_bytes())
         if not rows or local.get("format") != FORMAT:
             raise ValueError("Windows results need the cold sequence reference")
@@ -44,6 +52,10 @@ def write(source, output, rows=None, phases=None, msvc=None):
             for k in ("fixture", "plan"):
                 if local[k] != base[k]:
                     raise ValueError("different local " + k)
+            if mode == "full":
+                expected = summation([fragment["signals"]], local["rows"] * 3 * 5376 * 14336)
+                if local["windows"] != expected:
+                    raise ValueError("different Windows device counters")
             control, candidate = (r for r in local["runs"] if r["mode"] == mode)
             if (control["kernel"] != "scalar" or candidate["kernel"] != "avx2"
                     or control["artifact_hash"] != candidate["artifact_hash"]
@@ -81,5 +93,6 @@ if __name__ == "__main__":
     cli.add_argument('--rows', type=Path, help='validated row_report.py cold invocation measurements')
     cli.add_argument('--phases', type=Path, help='verified full-mode phase summary')
     cli.add_argument('--msvc', type=Path, help='verified MSVC single request pair')
+    cli.add_argument('--workers', type=Path, help='matching row_cohort.py comparison')
     args = cli.parse_args()
-    write(args.source, args.output, args.rows, args.phases, args.msvc)
+    write(args.source, args.output, args.rows, args.phases, args.msvc, args.workers)

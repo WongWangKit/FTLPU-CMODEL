@@ -1,5 +1,11 @@
 # FTLPU-CMODEL
 
+[仿真速度与逐拍核验](docs/simulation-speed/README.md) ·
+[主线集成回归](docs/simulation-speed/integration.zh-CN.md) ·
+[Fast 静态时序](docs/fast_timing.zh-CN.md) ·
+[离线性能看板](docs/simulation-speed/index.html) ·
+[复现命令](tools/simbench/README.md)
+
 整机 VXM 使用原生 tile 和驻留控制器，包含八拍特殊函数、FP32 两拍 SR 传输和 MoE 集成。
 接口、时序和执行边界见 [VXM 整机说明](docs/native_vxm_system.zh-CN.md)。
 
