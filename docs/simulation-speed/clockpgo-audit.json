@@ -1,0 +1,49 @@
+{
+  "probe": {
+    "source": "clockpgo",
+    "instrumented": "auditio-clockpgo",
+    "original_sha256": "283f5239b81b912a46edbacca48f8dcf662b219a021ff7963ab263f770f8c627",
+    "instrumented_sha256": "f39d4320c94ac401037021d265b6c73b2c75968264768f76f45ff1f8bfcdcde0"
+  },
+  "audit": {
+    "baseline": "runs/auditio-base-full/edge.bin",
+    "sha256": "b0977f24aa0fe3be03a36dd7a588c2b53acaacc5bf06b8dc059fb495300c8863",
+    "bytes": 295921664,
+    "cycles": 2311888,
+    "controls": [
+      "runs/auditio-base-full/edge.bin",
+      "runs/auditio-base-off/edge.bin"
+    ],
+    "matched": [
+      "runs/auditio-clockpgo-full/edge.bin",
+      "runs/auditio-clockpgo-off/edge.bin"
+    ],
+    "endpoints": {
+      "path": "runs/auditio-base-full/edge.bin.issues.tsv",
+      "sha256": "65db979aac5aaa9961493d843aac01e5fbe924e8ad81f79e1021638b3891cb67",
+      "bytes": 971190,
+      "counts": {
+        "c2c_rx": 8832,
+        "c2c_dma": 13648,
+        "sxm_transpose": 656,
+        "c2c_tx": 4816
+      },
+      "by_port": {
+        "c2c_rx.0": 4454,
+        "c2c_dma.0": 5542,
+        "c2c_rx.1": 4378,
+        "c2c_dma.1": 8106,
+        "sxm_transpose.0": 422,
+        "c2c_tx.1": 3728,
+        "sxm_transpose.1": 234,
+        "c2c_tx.0": 1088
+      },
+      "total": 27952,
+      "matched": [
+        "runs/auditio-base-off/edge.bin.issues.tsv",
+        "runs/auditio-clockpgo-full/edge.bin.issues.tsv",
+        "runs/auditio-clockpgo-off/edge.bin.issues.tsv"
+      ]
+    }
+  }
+}

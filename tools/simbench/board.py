@@ -4,7 +4,7 @@ import argparse
 import json
 
 
-def write(source, output, rows=None, phases=None):
+def write(source, output, rows=None, phases=None, msvc=None):
     content = json.loads(source.read_bytes())
     template = Path(__file__).with_name("dashboard.in.html").read_text(encoding="utf-8")
     for name in ("runs", "chain"):
@@ -26,6 +26,35 @@ def write(source, output, rows=None, phases=None):
                         (cold['complete'] and run['rows'] != 14896)):
                     raise ValueError('incomplete long-sequence group')
         content['cold'] = cold
+    if msvc:
+        import math
+        from windows_report import FORMAT
+        local = json.loads(msvc.read_bytes())
+        if not rows or local.get("format") != FORMAT:
+            raise ValueError("Windows results need the cold sequence reference")
+        for mode in ("full", "off"):
+            base, = (r for r in cold["runs"] if r["mode"] == mode and r["name"] == "base")
+            i = local["index"]
+            if not 0 <= i < len(base["requests"]):
+                raise ValueError("Windows request index")
+            fragment = base["requests"][i]
+            for k in ("cycles", "pages", "page_log", "output"):
+                if local[k] != fragment[k]:
+                    raise ValueError("different local " + k)
+            for k in ("fixture", "plan"):
+                if local[k] != base[k]:
+                    raise ValueError("different local " + k)
+            control, candidate = (r for r in local["runs"] if r["mode"] == mode)
+            if (control["kernel"] != "scalar" or candidate["kernel"] != "avx2"
+                    or control["artifact_hash"] != candidate["artifact_hash"]
+                    or control["artifacts"] != candidate["artifacts"]
+                    or (control["artifacts"] > 0) != (mode == "full")
+                    or not math.isclose(candidate["speedup"], control["seconds"]/candidate["seconds"])):
+                raise ValueError("unmatched MSVC pair")
+            for r in (control, candidate):
+                if r["seconds"] <= 0 or not math.isclose(r["cps"] * r["seconds"], local["cycles"]):
+                    raise ValueError("invalid Windows counter")
+        content["msvc"] = local
     if phases:
         profile = json.loads(phases.read_bytes())
         if profile.get('format') != 'ftlpu.simbench.phases.v1' or not profile.get('runs'):
@@ -51,5 +80,6 @@ if __name__ == "__main__":
     cli.add_argument("output", type=Path)
     cli.add_argument('--rows', type=Path, help='validated row_report.py cold invocation measurements')
     cli.add_argument('--phases', type=Path, help='verified full-mode phase summary')
+    cli.add_argument('--msvc', type=Path, help='verified MSVC single request pair')
     args = cli.parse_args()
-    write(args.source, args.output, args.rows, args.phases)
+    write(args.source, args.output, args.rows, args.phases, args.msvc)
