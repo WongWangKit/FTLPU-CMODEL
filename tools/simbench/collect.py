@@ -340,6 +340,7 @@ def collect(root, path, tags, verify_sources=False, repeat_controls=()):
     records=[]
     for tag in sorted(set(tags)):
         require(re.fullmatch(r"[a-zA-Z0-9_-]+", tag), tag)
+        require(not tag.startswith("train-"), "profile collection is not a timed run")
         run = root/"runs"/tag
         if not (run/"exit").exists():
             continue

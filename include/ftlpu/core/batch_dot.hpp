@@ -110,8 +110,11 @@ inline bool dot_avx512(const std::uint16_t* a, const std::uint16_t* transposed, 
   return true;
 }
 
+#endif
+
+#ifdef FTLPU_HOST_AVX2
 template<unsigned N>
-__attribute__((target("avx2")))
+FTLPU_AVX2_KERNEL
 inline bool dot_avx2(const std::uint16_t* a, const std::uint16_t* transposed, Dot* out) {
   static_assert(N == 8 || N == 16);
   constexpr unsigned pos = N == 16 ? 58 : 59;
@@ -166,11 +169,13 @@ inline bool dot_avx2(const std::uint16_t* a, const std::uint16_t* transposed, Do
 #endif
 
 inline BatchDot batch_dot(unsigned terms, unsigned outputs) {
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
   if (terms != outputs) return nullptr;
+#ifdef FTLPU_X86_DOT
   if (terms == 16 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
     return dot_avx512<16>;
-  if (__builtin_cpu_supports("avx2")) {
+#endif
+  if (has_avx2()) {
     if (terms == 16) return dot_avx2<16>;
     if (terms == 8) return dot_avx2<8>;
   }

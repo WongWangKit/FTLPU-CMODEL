@@ -80,7 +80,13 @@ for (const tab of Array.from(nodes.cases.items)) {
         assert(nodes.repeated.innerHTML.includes('均值'));
         assert(!/NaN|undefined|Infinity/.test(nodes.repeated.innerHTML));
       }
-      if (host.textContent !== '全部主机') {
+      if (tab.textContent==='Windows 单请求') {
+        assert.equal(host.textContent,'Windows 本机');
+        assert(nodes.measure.innerHTML.includes('标量对照'));
+        assert(nodes.measure.innerHTML.includes('AVX2'));
+        assert(nodes.detail.innerHTML.includes(data.msvc.output));
+        assert(nodes.note.textContent.includes('独立'));
+      } else if (host.textContent !== '全部主机') {
         assert(nodes.context.textContent.startsWith(host.textContent+'　'));
         for (const other of new Set(data.runs.map(r=>r.host))) {
           if (other !== host.textContent)

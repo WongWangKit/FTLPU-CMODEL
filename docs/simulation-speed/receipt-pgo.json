@@ -1,0 +1,7 @@
+{
+  "image_runs": 56,
+  "row_requests": 96,
+  "distinct_pipelines": 18,
+  "image_sha256": "30fb411a1a8e1fa38f90e5d86e5465100d7b64d3a51f7bc4973cdf21d05c299a",
+  "rows_sha256": "d72b71a1d86fa718abc1c1271307513e3d573bb93a883fddb5e9b6f20385d327"
+}

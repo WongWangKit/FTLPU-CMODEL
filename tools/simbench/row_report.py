@@ -30,6 +30,12 @@ def inspect(root, directory, mode, index, folder, proof, expected):
     actual = re.search(r'Command being timed: "(.*)"', timer.read_text()).group(1)
     require(ctrl['argv'] == ['/usr/bin/time','-v','-o',str(timer),*cmd]
             and shlex.split(actual) == cmd, f'command {directory}')
+    row, actual = inspect_payload(directory, mode, index, proof, ctrl, timings(timer), expected)
+    return ctrl, row, actual
+
+
+def inspect_payload(directory, mode, index, proof, ctrl, resources, expected=None):
+    """Check the device artifacts independently of the host timer and launcher."""
     logs = (directory / 'run.log').read_text()
     jobs = re.findall(r'FTLPU package=(\d+) begin=(\d+) end=(\d+) wall_ns=(\d+)',logs)
     require(len(jobs) == 1 and jobs[0][:2] == ('0','0') and
@@ -45,7 +51,7 @@ def inspect(root, directory, mode, index, folder, proof, expected):
     cycles = int(jobs[0][2])
     row = dict(index=index, affinity=ctrl['affinity'], started=ctrl['started'], load=ctrl['load'],
                cycles=cycles, output=sha(actual), pages=len(pages), page_log=digest(pages),
-               artifacts=len(traces), artifact_hash=digest(traces), **timings(timer))
+               artifacts=len(traces), artifact_hash=digest(traces), **resources)
     if mode == 'full':
         require('runtime.pipeline.csv' in traces and 'task0/actual.runtime.ftlpu' in traces,
                 f'incomplete trace {directory}')
@@ -56,7 +62,7 @@ def inspect(root, directory, mode, index, folder, proof, expected):
         row['identical_to_archive'] = traces == spec['traces']
     else:
         require(not traces, f'diagnostic files in off mode {directory}')
-    return ctrl, row, actual
+    return row, actual
 
 
 def read_runs(root, tag, mode, fixture_data, compare, limit):

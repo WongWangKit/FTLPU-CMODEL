@@ -94,6 +94,33 @@ outputs against the frozen oracle, compares the page event log and checks the
 complete trace tree including ICU images byte for byte via a sorted SHA-256
 manifest. A missing comparison never supplies an inferred speed-up.
 
+## Optional GCC profile-guided host build
+
+For GCC 11 use a fresh source copy such as `src/clockpgo/{cm,rt}`. Use the
+same sources as the uninstrumented run and a verified standalone full-trace
+FFN from the original simulator. Run from the same scratch directory.
+
+```bash
+bash "$B/profile_build.sh" clockpgo 8 base-ffn-full 4
+export FTLPU_SIM_MXM_THREADS=4
+for mode in full off; do
+    bash "$B/bench.sh" clockpgo "$mode" 20-25 "clockpgo-$mode" 12
+done
+python3 "$B/collect.py" --verify-sources logs/host-pgo.json {base,clockpgo}-{full,off}
+```
+
+The CPU argument pins one execution of the FFN to collect branch counts.
+Its program comes from the frozen packages. The wrapper checks cycles, page
+events, raw output and trace hashes before using the counts. Both builds
+disable FP contraction. The first uses atomic profile updates. The second
+rebuilds the same object paths with partial training so unvisited functions
+keep normal optimization. Keep the build and source directories fixed.
+Check `logs/clockpgo.use.log` for missing counts and compiler diagnostics.
+The generate and use times, training process time, and normal run time are
+separate measurements. The collector rejects the reserved `train-` tags.
+Training metadata and the checksum list are in `build/clockpgo/pgo`.
+Use a separate fresh `auditio-` stage if collecting physical edge hashes.
+
 ## Independent audit and profiling
 
 For a physical audit with endpoint records, prepare fresh extracted copies
@@ -145,6 +172,19 @@ Keep each run immutable. The full artifact tree contains the launched ICU
 images and actual runtime pipeline. The archive stores its relative-path
 manifest and deduplicated diagnostics without the model tensors. A new
 machine needs its own original control for each case and trace mode.
+
+## Verify already downloaded receipts
+
+```bash
+python3 "$B/check_receipts.py" pkt256-evidence.zip base-pkt256-long.zip --receipt receipt.json
+```
+
+This runs both ZIP validators, checks GNU time records, CPU affinity,
+package intervals and page histories, and recomputes the full diagnostic
+windows directly from the archived pipeline CSVs. Identical traces are
+parsed once per digest and duration. The archives retain output hashes
+instead of model tensors. Checking new numerical outputs still requires the
+frozen input fixtures and running the simulator.
 
 ## CPU fallback and stress verification
 

@@ -61,4 +61,4 @@ for i, n in enumerate(samples.values()):
 for key, groups in [("function",methods), ("source",files), ("line",sites)]:
     print(key)
     for k, v in groups.most_common(args.limit):
-        print(f"{v*100/count:5.1f}% {v:8} {k[:140]}")
+        print(f"{v*100/count:5.1f}% {v:8} {k[:140].rstrip()}")
