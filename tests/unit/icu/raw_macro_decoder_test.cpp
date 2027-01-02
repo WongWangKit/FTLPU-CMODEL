@@ -2,6 +2,8 @@
 #include "ftlpu/system/icu.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +79,44 @@ const auto kMemExtendedImage = mem_fixture(Fixture::Extended);
 const auto kMemCompactEscapeImage = mem_fixture(Fixture::CompactEscape);
 const auto kMemWideEscapeImage = mem_fixture(Fixture::WideEscape);
 
+template <std::size_t Depth>
+void compare_waits()
+{
+    using namespace ftlpu;
+    using Decoder = IcuMacroV1Decoder<MemInstruction, 96, 2, 3, 64, Depth, 8, 1>;
+    for (auto shape : {Fixture::Dictionary, Fixture::CompactEscape, Fixture::WideEscape}) {
+        auto image = mem_fixture(shape);
+        // Put the first run well beyond the finite decode-ahead boundary.
+        if (shape == Fixture::Dictionary) image[1].lanes[1] += 160u << 7;
+        else image[1].lanes[0] += 160u << 3;
+        Decoder reference(IcuMacroQueueKind::Mem, image);
+        Decoder replay(IcuMacroQueueKind::Mem, image);
+        std::size_t hits = 0;
+        for (std::size_t t = 0; t < 400; ++t) {
+            if (t % 13 == 2) {
+                reference.hold_cycle();
+                replay.hold_cycle();
+            }
+            const auto cycle = t + (shape == Fixture::WideEscape && t > 200 ? 4999910 : 0);
+            const auto occupancy = t % 4;
+            auto a = reference.tick(cycle, occupancy, 3);
+            const bool idle = replay.try_tick_stalled(cycle, occupancy, 3);
+            auto b = idle ? std::nullopt : replay.tick(cycle, occupancy, 3);
+            hits += idle;
+            require(a.has_value() == b.has_value() && (!a ||
+                (a->instruction.address == b->instruction.address &&
+                 a->record_index == b->record_index && a->admission_cycle == b->admission_cycle)),
+                "cached decoder changed an admission");
+            require(reference.statistics() == replay.statistics() &&
+                reference.done() == replay.done() && reference.primed() == replay.primed() &&
+                reference.ddb_occupancy() == replay.ddb_occupancy() &&
+                reference.reservoir_occupancy_bits() == replay.reservoir_occupancy_bits(),
+                "cached decoder changed a counter or HOLD response");
+        }
+        require(hits > 150 && replay.done(), "raw decoder did not exercise a long static wait");
+    }
+}
+
 std::vector<ftlpu::DecodedIcuMacroContext<ftlpu::MemInstruction>>
 decode_mem_image(const std::vector<ftlpu::IcuRawImemWord96>& image)
 {
@@ -107,10 +147,92 @@ ftlpu::IcuMacroDecoderStatistics decode_statistics(
     return decoder.statistics();
 }
 
+template<class Word>
+void packed_fields()
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    std::array<Word, 256 / bits> lanes{};
+    for (std::size_t w = 0; w < lanes.size(); ++w)
+        lanes[w] = static_cast<Word>(0x54327610fedcba98ULL * (1 + 2*w));
+    auto reference = lanes;
+    for (std::size_t start = 0; start <= 256; ++start)
+        for (std::size_t n = 0; n <= 64 && n + start <= 256; ++n) {
+            const auto value = 0x6364136223846793ULL * (n + start * 71);
+            std::uint64_t expected = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                auto& lane = reference[(start + i) / bits];
+                const Word flag = Word{1} << ((start + i) % bits);
+                if (lane & flag) expected |= std::uint64_t{1} << i;
+                if ((value >> i) & 1) lane |= flag;
+                else lane &= ~flag;
+            }
+            require(ftlpu::icu_packed::read(lanes, start, n) == expected,
+                "packed field read differs from scalar bits");
+            ftlpu::icu_packed::write(lanes, start, n, value);
+            require(reference == lanes, "packed write damaged adjacent bits");
+        }
+}
+
+// Pin the left decoder's counter reference before dispatch. The right
+// one may batch accounting, but its public trace must still update even
+// across HOLD, idle tail, asynchronous notices and frontend resets.
+void compare_idle_spans()
+{
+    using namespace ftlpu;
+    using Queue = DistributedIcuQueue<MemInstruction, 96, 16, 4, 1, 2>;
+    Queue left, right;
+    for (unsigned probe : {10, 123, 330, 720}) {
+        left.reset();
+        right.reset();
+        auto image = kMemImage;
+        image[1].lanes[1] += 251u << 7;
+        for (auto* queue : {&left, &right}) {
+            queue->load_raw_macro(IcuMacroQueueKind::Mem, image);
+            prime(*queue);
+        }
+        const auto& reference = left.macro_decoder_statistics();
+        const auto& trace = right.last_trace();
+        const IcuMacroDecoderStatistics* retained = nullptr;
+        for (unsigned edge = 0; edge < 700; ++edge) {
+            if (edge == 435) {
+                left.notify(4);
+                right.notify(4);
+            }
+            if (edge % 17 == 1 || edge % 19 == 0) {
+                left.hold_compute_cycle();
+                right.hold_compute_cycle();
+            } else {
+                const auto a = left.dispatch_next();
+                const auto b = right.dispatch_next();
+                require(bool(a) == bool(b) && (!a || (a->address == b->address &&
+                        a->stream == b->stream)), "stalled queue changed issue");
+            }
+            if (edge == probe) retained = &right.macro_decoder_statistics();
+            if (retained) require(reference == *retained, "pinned counters stale");
+            const auto& expected = left.last_trace();
+            require(trace.cycle == expected.cycle && trace.action == expected.action &&
+                    trace.issue_pc == expected.issue_pc &&
+                    trace.iq_before == expected.iq_before && trace.iq_after == expected.iq_after &&
+                    trace.fetch_started_pc == expected.fetch_started_pc &&
+                    trace.fetch_completed_pc == expected.fetch_completed_pc &&
+                    left.queue_control_physical_cycles() == right.queue_control_physical_cycles() &&
+                    left.cycle() == right.cycle() && left.done() == right.done(),
+                    "stalled queue trace drift");
+        }
+        require(right.done() && right.issued_count() == 2 &&
+                reference == right.macro_decoder_statistics(), "stalled queue end counters");
+    }
+}
+
 } // namespace
 
 int main()
 try {
+    compare_idle_spans();
+    compare_waits<1>();
+    compare_waits<8>();
+    packed_fields<std::uint32_t>();
+    packed_fields<std::uint64_t>();
     using namespace ftlpu;
     // One compressed run, two task snapshots. Binding must not feed back into
     // the original operand delta chain, and every binding scan costs cycles.

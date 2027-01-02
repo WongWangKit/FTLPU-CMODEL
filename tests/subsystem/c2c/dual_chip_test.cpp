@@ -54,6 +54,69 @@ public:
     std::vector<C2cVector> sent{};
 };
 
+void test_indexed_round_trip()
+{
+    struct Loopback : VectorTransport {
+        bool accept{true};
+        bool can_send() const noexcept { return accept; }
+        bool receive_ready(std::size_t stream) const {
+            return stream == 0 && !received.empty();
+        }
+        C2cVector pop_received(std::size_t) {
+            return VectorTransport::pop_received();
+        }
+    } wire;
+    auto fabric = StreamRegisterFabric(1);
+    auto rx = C2cRxSlice({0, StreamDirection::West}, "loop RX", true);
+    auto tx = C2cTxSlice({0, StreamDirection::West}, "loop TX", true);
+    constexpr std::size_t count = 2 * hw::kTileRows + 3;
+    for (int trial = 0; trial < 2; ++trial) {
+        fabric.reset();
+        rx.reset();
+        tx.reset();
+        wire.sent.clear();
+        wire.received.clear();
+        std::vector<std::size_t> received_at;
+        for (std::size_t v = 0; v < count; ++v)
+            wire.received.push_back(make_vector(static_cast<std::uint8_t>(v), 200+v));
+        rx.issue(C2cInstruction::Receive(0, Hemisphere::East, 1, 0, true, 3, count, 2, 3));
+        tx.issue(C2cInstruction::Send(0, count, 3));
+
+        const auto latency = hw::kTileRows + 1;
+        std::size_t last = 0;
+        for (std::size_t cycle = 0; cycle < 5 * count + latency; ++cycle) {
+            fabric.begin_cycle();
+            rx.evaluate_shared(fabric, wire, 1,
+                [&](const auto&) { return !trial || cycle % 3 != 1; },
+                [&](const C2cReceiveNotification& event) {
+                    require(event.consumer.base_row == 3 + 2*received_at.size()
+                         && event.vector_tag == 200 + received_at.size(),
+                        "indexed RX lost vector identity");
+                    received_at.push_back(cycle);
+                    last = cycle + latency;
+                });
+            wire.accept = received_at.size() != count || cycle < last || cycle >= last+2;
+            tx.evaluate(fabric, wire);
+            fabric.commit_cycle();
+            const auto ready = static_cast<std::size_t>(std::count_if(
+                received_at.begin(), received_at.end(),
+                [&](auto start) { return cycle >= start + latency; }));
+            require(wire.sent.size() == ready - static_cast<std::size_t>(!wire.accept),
+                "indexed TX emitted on wrong cycle");
+            if (received_at.size() == count) {
+                require(rx.idle() == (cycle >= last), "RX lost final tile");
+                require(tx.idle() == (cycle >= last+2), "TX backpressure not retained");
+                if (cycle >= last+2) break;
+            }
+        }
+        require(wire.sent.size() == count && rx.completed_instruction_count(0) == 1,
+            "indexed round trip did not drain");
+        for (std::size_t i = 0; i < count; ++i)
+            require(wire.sent[i].payload == make_vector(static_cast<std::uint8_t>(i), 0).payload
+                    && wire.sent[i].vector_tag == 200+i, "indexed vector changed");
+    }
+}
+
 void test_rx_diagonal_pipeline_accepts_one_vector_per_cycle()
 {
     constexpr auto kColumn = 0U;
@@ -178,7 +241,7 @@ void test_link_credit_and_serialization()
 
     link.send(vector);
     require(!link.can_send(), "C2C accepted a second vector without credit");
-    for (std::size_t cycle = 0; cycle < 5; ++cycle) {
+    for (std::size_t cycle = 0; cycle + 1 < (hw::kPhysicalVectorBytes + 7)/8 + 2; ++cycle) {
         link.tick();
         require(!link.receive_ready(), "C2C vector arrived before serialization and flight completed");
     }
@@ -260,7 +323,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 {
     constexpr auto kStream = AxiProfile::distributed ? 1U : 5U;
     constexpr auto kFabric = AxiProfile::distributed ? AxiProfile::peer_sr(kStream) : kStream;
-    constexpr auto kSourceSlice = 48U;
+    constexpr auto kSourceSlice = hw::kMemSliceColumns - hw::kMemSlicesPerGroup;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kSourceRow = 23U;
     constexpr auto kTargetRow = 41U;
@@ -287,7 +350,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
                 tile,
                 kSourceRow,
                 lane,
-                static_cast<std::uint8_t>(0x40 + tile * 8 + lane));
+                static_cast<std::uint8_t>(0x40 + tile * hw::kLanesPerTile + lane));
         }
     }
 
@@ -316,7 +379,7 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
 
     bool observed_sync_wait = false;
     bool observed_sync_release = false;
-    for (std::size_t cycle = 0; cycle < 24; ++cycle) {
+    for (std::size_t cycle = 0; cycle < 16 + 2*hw::kTileRows; ++cycle) {
         system->tick();
         const auto action = destination.icu().mem_iq(target_queue).last_trace().action;
         observed_sync_wait = observed_sync_wait
@@ -335,9 +398,9 @@ void test_dual_chip_rx_notifies_mem_and_writes_sram()
     auto& receiver = destination.c2c_endpoint(Hemisphere::West);
 #endif
     require(sender.tx().idle(),
-        "C2C TX did not finish four-tile gather");
+        "C2C TX did not finish all-tile gather");
     require(receiver.rx().idle(),
-        "C2C RX did not finish four-tile replay");
+        "C2C RX did not finish all-tile replay");
 
     for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
@@ -363,7 +426,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
 {
     constexpr auto kStream = AxiProfile::distributed ? 0U : 7U;
     constexpr auto kFabric = AxiProfile::distributed ? AxiProfile::peer_sr(kStream) : kStream;
-    constexpr auto kSourceSlice = 48U;
+    constexpr auto kSourceSlice = hw::kMemSliceColumns - hw::kMemSlicesPerGroup;
     constexpr auto kTargetSlice = 16U;
     constexpr auto kTargetGroup =
         kTargetSlice / hw::kMemSlicesPerGroup;
@@ -398,7 +461,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
                     kSourceRows[source_index],
                     lane,
                     static_cast<std::uint8_t>(
-                        0x20 + source_index * 0x40 + tile * 8 + lane));
+                        0x20 + source_index * 0x40 + tile * hw::kLanesPerTile + lane));
             }
         }
 
@@ -426,7 +489,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
                 kTargetRows[source_index], StreamId::West(kFabric)));
     }
 
-    for (std::size_t cycle = 0; cycle < 24; ++cycle) system->tick();
+    for (std::size_t cycle = 0; cycle < 16 + 2*hw::kTileRows; ++cycle) system->tick();
 
     for (std::size_t source_index = 0; source_index < hw::kHemispheres;
          ++source_index) {
@@ -436,7 +499,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
         for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
             for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
                 const auto expected = static_cast<std::uint8_t>(
-                    0x20 + source_index * 0x40 + tile * 8 + lane);
+                    0x20 + source_index * 0x40 + tile * hw::kLanesPerTile + lane);
                 require(
                     destination.read_mem_sram_lane_byte(
                         destination_hemisphere,
@@ -454,6 +517,7 @@ void test_dual_hemisphere_endpoints_transfer_in_parallel()
 
 int main()
 try {
+    test_indexed_round_trip();
     test_rx_diagonal_pipeline_accepts_one_vector_per_cycle();
     test_tx_diagonal_pipeline_emits_one_vector_per_cycle();
     test_link_credit_and_serialization();

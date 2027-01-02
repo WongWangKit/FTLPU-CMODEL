@@ -17,7 +17,7 @@ void endpoint_codec_round_trip()
     using namespace ftlpu;
     const auto original = C2cRxIcuInstruction::Receive(Hemisphere::East,
         3, 21, 9, 0x22aa,
-        C2cMemNotifyRoute::Mem(Hemisphere::West, 51, 1));
+        C2cMemNotifyRoute::Mem(Hemisphere::West, hw::kMemSliceColumns-1, 1));
     const auto packet = C2cIcuPacketCodec::encode(original);
     require((packet.lanes[0] & 3U) == 0,
         "C2C endpoint packet does not use the ICU Instruction envelope");
@@ -26,7 +26,7 @@ void endpoint_codec_round_trip()
             && decoded.vector_count == 9 && decoded.sync_tag == 0x22aa
             && decoded.notify.enabled
             && decoded.notify.hemisphere == Hemisphere::West
-            && decoded.notify.mem_slice == 51 && decoded.notify.mem_bank == 1,
+            && decoded.notify.mem_slice == hw::kMemSliceColumns-1 && decoded.notify.mem_bank == 1,
         "C2C RX packet changed a hardware field");
     auto corrupt = packet;
     corrupt.lanes[2] |= 1U << 31;

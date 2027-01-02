@@ -14,9 +14,13 @@ constexpr std::size_t kBaseAddress = 128;
 constexpr std::size_t kFirstBridgeCycle = 32;
 constexpr std::size_t kBlockBeats = 4;
 constexpr std::size_t kBlocks = 48;
-constexpr std::array<std::size_t, 16> kSlices {
-    51, 50, 49, 48, 47, 46, 45, 44,
-    43, 42, 41, 40, 39, 38, 37, 36};
+constexpr auto kSlices = [] {
+    std::array<std::size_t, 16> slices{};
+    static_assert(ftlpu::hw::kMemSliceColumns >= 16);
+    for (std::size_t i=0; i<slices.size(); ++i)
+        slices[i] = ftlpu::hw::kMemSliceColumns - 1 - i;
+    return slices;
+}();
 constexpr std::size_t kMaxSliceGroup =
     kSlices.front() / ftlpu::hw::kMemSlicesPerGroup;
 constexpr std::size_t kBlockInterval =

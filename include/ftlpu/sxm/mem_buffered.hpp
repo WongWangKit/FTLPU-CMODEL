@@ -196,9 +196,12 @@ public:
     void evaluate(StreamRegisterFabric& fabric) {
         ports_.validate_for(fabric);
         if (!fabric.cycle_open()) throw std::logic_error("SXM requires an open SR cycle");
-        check_inputs(fabric);
-        transpose(fabric);
-        rotate(fabric);
+        if (!idle()) {
+            check_inputs(fabric);
+            transpose(fabric);
+            if (last_rotate_ && cycle_ <= *last_rotate_ + sxm_config::rotate_latency + S - 1)
+                rotate(fabric);
+        }
         ++cycle_;
     }
 };

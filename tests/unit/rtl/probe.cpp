@@ -1,3 +1,4 @@
+#include "pin_fixture.hpp"
 #include "ftlpu/cmodel.hpp"
 #include "ftlpu/mxm/native_core.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
@@ -297,15 +298,15 @@ int main(int argc, char **argv) {
       std::vector<MemPort::Stream> stream(rows);
       for (unsigned r = 0; r < rows; ++r)
         stream[r] = {((t + r) % 13) != 0,
-                     0x1020304050607080ull ^
-                         (0x0101010101010101ull * (t + 17 * r))};
+                     pin_fixture::pattern(0x1020304050607080ull ^
+                         (0x0101010101010101ull * (t + 17 * r)))};
       if (t == 240)
         mem.reset();
       const auto o = mem.tick(q, stream);
       for (unsigned r = 0; r < rows; ++r)
         output << std::dec << t << ' ' << r << ' ' << o.executed[r].valid << ' '
                << o.read[r].valid << ' ' << std::hex << std::setw(16)
-               << std::setfill('0') << (o.read[r].valid ? o.read[r].data : 0)
+               << std::setfill('0') << (o.read[r].valid ? pin_fixture::probe_data(o.read[r].data) : 0)
                << ' ' << std::dec << o.consume[r] << ' ' << o.fault[r] << ' '
                << (o.read[r].valid && o.read[r].west) << ' '
                << (o.read[r].valid ? unsigned(o.read[r].stream) : 0) << '\n';

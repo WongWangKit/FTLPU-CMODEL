@@ -14,6 +14,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <deque>
 #include <limits>
 #include <optional>
@@ -167,7 +169,8 @@ public:
     }
     std::size_t available() const noexcept {
         return config_.request_queue_depth -
-            (requests_.size() + active_.size() + responses_.size() + reserved_followers_);
+            (requests_.size() + active_.size() + bank_order_.size() + sleeping_ +
+             responses_.size() + reserved_followers_);
     }
 #endif
 
@@ -200,6 +203,7 @@ private:
         ready_.fill({});
         accepted_.fill(false);
         responses_.clear();
+        next_ack_ = never;
         grants_.clear();
         last_beat_.reset();
         bandwidth_remainder_ = 0;
@@ -214,6 +218,12 @@ public:
         quiet_cycles_ = 0;
         requests_.clear();
         active_.clear();
+        bank_order_.clear();
+        bank_slots_.clear();
+        for (auto& bucket : wake_) bucket.clear();
+        sleeping_ = 0;
+        payloads_.clear();
+        available_.clear();
         read_completions_.clear();
         write_completions_.clear();
         cycle_ = 0;
@@ -239,7 +249,8 @@ public:
     std::size_t cycle() const noexcept { return cycle_; }
     bool idle() const noexcept
     {
-        return requests_.empty() && active_.empty() && responses_.empty();
+        return requests_.empty() && active_.empty() && bank_order_.empty() && !sleeping_ &&
+            responses_.empty();
     }
     bool drained() const noexcept {
         return idle() && read_completions_.empty() && write_completions_.empty();
@@ -254,9 +265,20 @@ public:
             for (auto offset : {interval, interval / 2})
                 limit = std::min(limit, interval - (cycle_ % interval + interval - offset) % interval);
         }
-        for (const auto& a : active_) {
+        // The wake wheel still owns the credit and the exact due edge.
+        // Account for it even when the bank arbitration list is empty.
+        for (auto id : bank_order_) {
+            const auto& a = bank_slots_[id];
             if (!a.scheduled || a.write() || a.due <= cycle_) return 0;
             limit = std::min(limit, a.due - cycle_);
+        }
+        if (sleeping_) {
+            for (const auto& bucket : wake_)
+                for (auto id : bucket) {
+                    const auto due = bank_slots_[id].due;
+                    if (due <= cycle_) return 0;
+                    limit = std::min(limit, due - cycle_);
+                }
         }
         for (const auto& b : responses_) {
             if (b.due <= cycle_) return 0;
@@ -304,7 +326,7 @@ public:
 #if FTLPU_DETAILED_DMA
         return available() != 0;
 #else
-        return requests_.size() + active_.size() + responses_.size()
+        return requests_.size() + active_.size() + bank_order_.size() + sleeping_ + responses_.size()
             < config_.request_queue_depth;
 #endif
     }
@@ -324,7 +346,7 @@ public:
         accept_address(transport_lane, false);
         const auto id = allocate_request_id();
         requests_.push_back(Request {
-            id, Operation::Read, address, {},
+            id, Operation::Read, address, acquire_payload(),
             config_.read_latency_cycles
                 + latency_jitter(id, address, Operation::Read),transport_lane});
         return id;
@@ -340,7 +362,7 @@ public:
             id,
             Operation::Write,
             address,
-            std::move(vector),
+            acquire_payload(&vector),
             config_.write_latency_cycles
                 + latency_jitter(id, address, Operation::Write),
             transport_lane,
@@ -358,17 +380,18 @@ public:
 
     ReadCompletion pop_read_completion(RequestId id)
     {
-        if (!read_completion_ready(id)) {
-            throw std::logic_error(
-                "DDR4 read completion is not ready or is out of order");
-        }
         const auto it = std::find_if(
             read_completions_.begin(), read_completions_.end(),
             [id](const ReadCompletion& completion) {
                 return completion.id == id;
             });
+        if (it == read_completions_.end()) {
+            throw std::logic_error(
+                "DDR4 read completion is not ready or is out of order");
+        }
         auto completion = std::move(*it);
-        read_completions_.erase(it);
+        if (it != read_completions_.end() - 1) *it = std::move(read_completions_.back());
+        read_completions_.pop_back();
         return completion;
     }
 
@@ -382,42 +405,32 @@ public:
 
     WriteCompletion pop_write_completion(RequestId id)
     {
-        if (!write_completion_ready(id)) {
-            throw std::logic_error(
-                "DDR4 write completion is not ready or is out of order");
-        }
         const auto it = std::find_if(
             write_completions_.begin(), write_completions_.end(),
             [id](const WriteCompletion& completion) {
                 return completion.id == id;
             });
+        if (it == write_completions_.end()) {
+            throw std::logic_error(
+                "DDR4 write completion is not ready or is out of order");
+        }
         const auto completion = *it;
-        write_completions_.erase(it);
+        if (it != write_completions_.end() - 1) *it = std::move(write_completions_.back());
+        write_completions_.pop_back();
         return completion;
     }
 
     void initialize_vector(std::uint64_t address, const C2cVector& vector)
     {
         validate_vector_range(address);
-        write_payload(address, vector);
+        write_payload(address, std::as_bytes(std::span(vector.payload)));
     }
 
     C2cVector read_vector(std::uint64_t address) const
     {
         validate_vector_range(address);
-        auto vector = C2cVector {};
-        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto offset = tile * hw::kLanesPerTile + lane;
-                const std::uint64_t byte_address = address + offset;
-                const auto page = pages_.find(
-                    byte_address / kStoragePageBytes);
-                vector.payload[tile][lane] = page == pages_.end()
-                    ? 0
-                    : page->second[static_cast<std::size_t>(
-                          byte_address % kStoragePageBytes)];
-            }
-        }
+        C2cVector vector{};
+        read_payload(address, std::as_writable_bytes(std::span(vector.payload)));
         return vector;
     }
 
@@ -425,19 +438,24 @@ public:
     {
         last_beat_.reset();
         grants_.clear();
-        while (!requests_.empty()) {
-            active_.push_back(
-                ActiveRequest {std::move(requests_.front()), 0, cycle_, cycle_});
-            requests_.pop_front();
-        }
-
         if (config_.bank_timing) {
+            if (bank_slots_.size() < payloads_.size())
+                bank_slots_.resize(payloads_.size());
+            for (auto& request : requests_) {
+                const auto slot = request.payload;
+                bank_slots_[slot] = ActiveRequest{std::move(request), 0, cycle_, cycle_};
+                bank_order_.push_back(slot);
+            }
+            requests_.clear();
             tick_banked();
             accepted_.fill(false);
             ++cycle_;
             return;
         }
 
+        for (auto& request : requests_)
+            active_.push_back(ActiveRequest{std::move(request), 0, cycle_, cycle_});
+        requests_.clear();
         bandwidth_remainder_ += config_.peak_bandwidth_bytes_per_second;
         std::uint64_t byteBudget =
             bandwidth_remainder_ / config_.lpu_clock_hz;
@@ -494,7 +512,7 @@ private:
         RequestId id{0};
         Operation operation{Operation::Read};
         std::uint64_t address{0};
-        C2cVector vector{};
+        std::size_t payload{};
         std::size_t remaining_latency{0};
         // DMA requests identify a physical direction/lane; aggregate DDR
         // concurrency must not service that lane more than once per cycle.
@@ -518,6 +536,36 @@ private:
             return request.transport_lane ? *request.transport_lane / 2 : DdrBankTiming::no_port;
         }
     };
+    // Slot and payload have the same lifetime. Keep admission order
+    // separately so removing a retired request only moves small handles.
+    // Unscheduled commands and all writes are examined every edge. A
+    // scheduled read cannot arbitrate, transfer, or retire before "due".
+    std::vector<std::size_t> bank_order_;
+    std::vector<ActiveRequest> bank_slots_;
+    // An implementation detail, independent of the simulated queue depth
+    // and latency. A delay covering several revolutions is checked against
+    // its absolute due edge. It never releases its physical queue credit.
+    static constexpr std::size_t wheel_size = 256;
+    std::array<std::vector<std::size_t>, wheel_size> wake_;
+    std::size_t sleeping_{};
+
+    void wake_reads() {
+        auto& bucket = wake_[cycle_ % wheel_size];
+        // Preserve the original request order for every arbitration tie,
+        // per-lane selection and completion, even across different stripes.
+        std::erase_if(bucket, [&](std::size_t slot) {
+            const auto& a = bank_slots_[slot];
+            if (a.due > cycle_) return false;
+            const auto where = std::lower_bound(bank_order_.begin(), bank_order_.end(),
+                a.request.id, [&](std::size_t active, RequestId id) {
+                    return bank_slots_[active].request.id < id;
+                });
+            bank_order_.insert(where, slot);
+            --sleeping_;
+            return true;
+        });
+    }
+
     struct Response {
         std::size_t due, port;
         WriteCompletion reply;
@@ -530,6 +578,8 @@ private:
     // Program loading and data DMA can address the same physical port.
     std::array<bool, kTransportLaneCount> accepted_{};
     std::deque<Response> responses_;
+    static constexpr auto never = std::numeric_limits<std::size_t>::max();
+    std::size_t next_ack_{never};
     std::vector<Grant> grants_;
 
 #if FTLPU_DETAILED_DMA
@@ -561,9 +611,9 @@ private:
             + (config_.latency_random_seed ^ 1179929680ULL);
         const auto delay = (write ? config_.write_latency_cycles : config_.read_latency_cycles)
             + phase % (jitter + 1);
-        Request r{next_request_id_, op, address, {}, config_.ideal ? 0 : delay, lane, b};
+        Request r{next_request_id_, op, address, acquire_payload(), config_.ideal ? 0 : delay, lane, b};
         if (write) {
-            r.vector = std::move(data.front());
+            payloads_[r.payload] = std::move(data.front());
             r.write_data = std::move(data);
         }
         requests_.push_back(std::move(r));
@@ -580,13 +630,36 @@ private:
         return r.remaining_latency ? r.remaining_latency - 1 : 0;
     }
 
-    void schedule_commands() {
+    // A lane can transfer at most one stripe. Only the oldest eligible
+    // request per (lane, channel) can win. Collect these during command
+    // arbitration, then include newly scheduled zero-latency winners by
+    // request ID. Bank winners are iterated in bank order, not ID order.
+    struct Candidates {
+        std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
+            kTransportLaneCount> lanes{};
+        bool unbound{};
+
+        void include(ActiveRequest& a, std::size_t ch) {
+            if (!a.request.transport_lane) {
+                unbound = true;
+                return;
+            }
+            auto& slot = lanes[*a.request.transport_lane][ch];
+            if (!slot || a.request.id < slot->request.id) slot = &a;
+        }
+    };
+
+    bool schedule_commands(Candidates& data) {
         using Timing = DdrBankTiming;
         const auto edge = cycle_ + 1;
         banks_.begin(edge, config_);
         std::array<bool, Timing::ports> writing{};
-        for (std::size_t i = 0; i < active_.size(); ++i) {
-            auto& a = active_[i];
+        if (sleeping_) wake_reads();
+        bool delay = false;
+        for (std::size_t i = 0; i < bank_order_.size(); ++i) {
+            auto& a = bank_slots_[bank_order_[i]];
+            if (a.scheduled && a.due <= cycle_)
+                data.include(a, channel(a.address()));
             // W data stays ordered even when an older vector spans stripes.
             if (a.write() && a.port() != Timing::no_port) {
                 if (writing[a.port()]) {
@@ -601,6 +674,8 @@ private:
                 if (!config_.ideal && !a.write() && !a.request.index)
                     a.due += registered_delay(a.request);
                 a.scheduled = true;
+                if (a.due <= cycle_) data.include(a, channel(a.address()));
+                else if (!a.write()) delay = true;
             }
 #endif
             if (!a.scheduled)
@@ -609,7 +684,7 @@ private:
         }
         for (const auto& w : banks_.winners) {
             if (!w.valid) continue;
-            auto& a = active_[w.index];
+            auto& a = bank_slots_[bank_order_[w.index]];
             const auto addr = Timing::decode(a.address());
             const auto cost = config_.row_penalty[w.hit];
             if (config_.refresh_cycles && cost >= banks_.until_refresh[addr.channel])
@@ -629,7 +704,10 @@ private:
             if (!a.write() && !a.bytes_transferred) a.due += registered_delay(a.request);
 #endif
             a.scheduled = true;
+            if (a.due <= cycle_) data.include(a, addr.channel);
+            else if (!a.write()) delay = true;
         }
+        return delay;
     }
 
     void serve_stripe(ActiveRequest& a) {
@@ -662,32 +740,25 @@ private:
     }
 
     void tick_banked() {
-        schedule_commands();
+        Candidates data;
+        const bool delayed_reads = schedule_commands(data);
 #if FTLPU_DETAILED_DMA
         // Preserve both candidates until arbitration: an earlier port can
         // exhaust one channel, leaving only a single-beat stream on the other.
         struct ReadChoice { ActiveRequest* rr{}; unsigned rank{256}; bool multi{}; };
         std::array<std::array<ReadChoice, DdrBankTiming::channels>, DdrBankTiming::ports> reads{};
-#endif
-        // Each active vector owns exactly one request credit. Re-evaluate
-        // eligibility after every grant since unrelated ports share each bus.
-        std::array<std::array<ActiveRequest*, DdrBankTiming::channels>,
-            kTransportLaneCount> choices{};
-        for (auto& a : active_) {
-            if (!a.scheduled || a.due > cycle_ || !a.request.transport_lane ||
-                !banks_.capacity[channel(a.address())]) continue;
-            const auto lane = *a.request.transport_lane;
-            auto& candidate = choices[lane][channel(a.address())];
-            if (!candidate) candidate = &a;
-#if FTLPU_DETAILED_DMA
-            if (!a.write() && a.request.burst.count) {
-                auto& choice = reads[a.port()][channel(a.address())];
-                const auto rank = (a.request.burst.id - read_cursor_[a.port()]) & 255u;
-                choice.multi |= a.request.burst.count > 1;
-                if (rank < choice.rank) { choice.rank = rank; choice.rr = &a; }
-            }
-#endif
+        for (const auto slot : bank_order_) {
+            auto& a = bank_slots_[slot];
+            if (!a.scheduled || a.due > cycle_ || a.write() || !a.request.burst.count)
+                continue;
+            auto& choice = reads[a.port()][channel(a.address())];
+            const auto rank = (a.request.burst.id - read_cursor_[a.port()]) & 255u;
+            choice.multi |= a.request.burst.count > 1;
+            if (rank < choice.rank) { choice.rank = rank; choice.rr = &a; }
         }
+#endif
+        // Capacity can only decrease within this edge. Re-check it at
+        // each grant, in the original rotating port and direction order.
         auto left = config_.transfer_channels;
         for (std::size_t k = 0; k < DdrBankTiming::ports && left; ++k) {
             const auto p = (cycle_ + k) % DdrBankTiming::ports;
@@ -695,7 +766,7 @@ private:
                 const auto lane = 2 * p + 1 - ((pass + cycle_) & 1);
                 ActiveRequest* a = nullptr;
                 for (unsigned ch = 0; ch < DdrBankTiming::channels; ++ch) {
-                    auto* candidate = choices[lane][ch];
+                    auto* candidate = data.lanes[lane][ch];
                     if (candidate && banks_.capacity[ch] &&
                         (!a || candidate->request.id < a->request.id))
                         a = candidate;
@@ -724,53 +795,79 @@ private:
                 --left;
             }
         }
-        for (auto& a : active_) {
+        if (data.unbound) grant_unbound(left);
+        if (delayed_reads || std::any_of(grants_.begin(), grants_.end(),
+                                         [](const Grant& g) { return g.tail; }))
+            retire_or_park();
+        if (next_ack_ <= cycle_) acknowledge_writes();
+    }
+
+    void grant_unbound(std::size_t left) {
+        for (const auto slot : bank_order_) {
             if (!left) break;
+            auto& a = bank_slots_[slot];
             if (a.request.transport_lane || !a.scheduled || a.due > cycle_ ||
                 !banks_.capacity[channel(a.address())]) continue;
             serve_stripe(a);
             --left;
         }
-        // Advance burst heads before compaction. A removal predicate must
-        // not mutate retained requests or move data out of their payloads.
-        for (auto& a : active_) {
-            if (a.bytes_transferred != hw::kPhysicalVectorBytes) continue;
+    }
+
+    void retire_or_park() {
+        std::erase_if(bank_order_, [&](std::size_t slot) {
+            auto& a = bank_slots_[slot];
+            if (!a.write() && a.scheduled && a.due > cycle_) {
+                wake_[a.due % wheel_size].push_back(slot);
+                ++sleeping_;
+                return true;
+            }
+            if (a.bytes_transferred != hw::kPhysicalVectorBytes) return false;
             auto& r = a.request;
 #if FTLPU_DETAILED_DMA
             // One active object owns the entire burst. Advance only after
             // the prior beat transferred; same-stripe beats share its command.
-            if (!a.write()) read_completions_.push_back({r.id, r.address, std::move(r.vector)});
+            if (!a.write()) read_completions_.push_back({r.id, r.address, std::move(payloads_[r.payload])});
             if (r.index + 1 < r.burst.count) {
                 --reserved_followers_;
                 ++r.index;
                 ++r.id;
                 r.address += AxiProfile::beat;
                 a.bytes_transferred = 0;
-                if (a.write()) r.vector = std::move(r.write_data[r.index]);
-                continue;
+                if (a.write()) payloads_[r.payload] = std::move(r.write_data[r.index]);
+                return false;
             }
             if (a.write()) {
                 const auto due = cycle_ + (config_.ideal ? 0 : registered_delay(r));
                 responses_.push_back({due, a.port(), {r.id, r.address},
                     r.burst.count ? std::optional<unsigned>(r.burst.id) : std::nullopt});
+                next_ack_ = std::min(next_ack_, due);
             } else if (r.burst.count) {
                 outstanding_[*r.transport_lane].reset(r.burst.id);
             }
 #else
-            if (a.write())
+            if (a.write()) {
                 responses_.push_back({cycle_ + registered_delay(r), a.port(), {r.id, r.address}});
-            else
-                read_completions_.push_back({r.id, r.address, std::move(r.vector)});
+                next_ack_ = std::min(next_ack_, responses_.back().due);
+            } else
+                read_completions_.push_back({r.id, r.address, std::move(payloads_[r.payload])});
 #endif
-        }
-        std::erase_if(active_, [](const ActiveRequest& a) {
-            return a.bytes_transferred == hw::kPhysicalVectorBytes;
+            available_.push_back(r.payload);
+            return true;
         });
+    }
+
+    void acknowledge_writes() {
+        // Due dates need not be monotonic. Preserve insertion order and
+        // keep blocked responses live for the very next edge.
+        next_ack_ = never;
         std::array<bool, DdrBankTiming::ports> acknowledged{};
         std::erase_if(responses_, [&](const Response& b) {
-            if (b.due > cycle_) return false;
+            if (b.due > cycle_ || (b.port != DdrBankTiming::no_port &&
+                                     (!ready_[b.port].b || acknowledged[b.port]))) {
+                next_ack_ = std::min(next_ack_, b.due);
+                return false;
+            }
             if (b.port != DdrBankTiming::no_port) {
-                if (!ready_[b.port].b || acknowledged[b.port]) return false;
                 acknowledged[b.port] = true;
 #if FTLPU_DETAILED_DMA
                 if (b.bid) outstanding_[2*b.port + 1].reset(*b.bid);
@@ -786,26 +883,58 @@ private:
     {
         auto request = std::move(active_[index].request);
         active_.erase(active_.begin() + index);
+        available_.push_back(request.payload);
         if (request.operation == Operation::Read) {
             read_completions_.push_back(ReadCompletion {
-                request.id, request.address, std::move(request.vector)});
+                request.id, request.address, std::move(payloads_[request.payload])});
             return;
         }
         write_completions_.push_back(
             WriteCompletion {request.id, request.address});
     }
 
-    void write_payload(std::uint64_t address, const C2cVector& vector)
+    // Active requests are traversed several times per edge in issue order.
+    // Moving the scheduling records must not also copy hundreds of payload
+    // bytes for every younger request. Each request owns a unique backing
+    // slot until completion. Credits continue to be counted by the queues.
+    std::size_t acquire_payload(const C2cVector* data = nullptr)
     {
-        for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-            for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                const auto offset = tile * hw::kLanesPerTile + lane;
-                const std::uint64_t byte_address = address + offset;
-                pages_[byte_address / kStoragePageBytes]
-                    [static_cast<std::size_t>(
-                        byte_address % kStoragePageBytes)] =
-                    vector.payload[tile][lane];
-            }
+        const auto slot = available_.empty() ? payloads_.size() : available_.back();
+        if (available_.empty()) payloads_.emplace_back();
+        else available_.pop_back();
+        if (data) payloads_[slot] = *data;
+        else payloads_[slot].vector_tag = 0; // all bytes are set by individual grants
+        return slot;
+    }
+
+    // A beat can cross storage pages, even within a single logical lane
+    // group. Only look up pages touched by the current grant. Never sample
+    // a future read beat or publish a write before its own service edge.
+    static_assert(sizeof(StreamPayloadSliceVector) == hw::kPhysicalVectorBytes);
+    void read_payload(std::uint64_t address, std::span<std::byte> dst) const
+    {
+        while (!dst.empty()) {
+            const std::size_t offset = address % kStoragePageBytes;
+            const auto n = std::min<std::size_t>(dst.size(), kStoragePageBytes-offset);
+            const auto page = pages_.find(address / kStoragePageBytes);
+            if (page == pages_.end())
+                std::memset(dst.data(), 0, n);
+            else
+                std::memcpy(dst.data(), page->second.data() + offset, n);
+            dst = dst.subspan(n);
+            address += n;
+        }
+    }
+
+    void write_payload(std::uint64_t address, std::span<const std::byte> src)
+    {
+        while (!src.empty()) {
+            const std::size_t offset = address % kStoragePageBytes;
+            const auto n = std::min<std::size_t>(src.size(), kStoragePageBytes-offset);
+            auto& page = pages_[address / kStoragePageBytes];
+            std::memcpy(page.data() + offset, src.data(), n);
+            src = src.subspan(n);
+            address += n;
         }
     }
 
@@ -864,30 +993,18 @@ private:
     static constexpr std::uint64_t kStoragePageBytes = 4096;
     using StoragePage = std::array<std::uint8_t, kStoragePageBytes>;
     std::unordered_map<std::uint64_t, StoragePage> pages_{};
-    std::deque<Request> requests_{};
+    std::vector<Request> requests_{};
+    std::vector<C2cVector> payloads_{};
+    std::vector<std::size_t> available_{};
     void transfer_active_beat(
         ActiveRequest& active, std::size_t byte_count)
     {
         const auto offset = active.bytes_transferred;
-        for (std::size_t byte = 0; byte < byte_count; ++byte) {
-            const auto vector_offset = offset + byte;
-            const auto tile = vector_offset / hw::kLanesPerTile;
-            const auto lane = vector_offset % hw::kLanesPerTile;
-            const auto address = active.request.address + vector_offset;
-            if (active.request.operation == Operation::Read) {
-                const auto page = pages_.find(
-                    address / kStoragePageBytes);
-                active.request.vector.payload[tile][lane] =
-                    page == pages_.end() ? 0
-                    : page->second[static_cast<std::size_t>(
-                          address % kStoragePageBytes)];
-            } else {
-                pages_[address / kStoragePageBytes]
-                    [static_cast<std::size_t>(
-                        address % kStoragePageBytes)] =
-                    active.request.vector.payload[tile][lane];
-            }
-        }
+        auto& vector = payloads_[active.request.payload];
+        auto data = std::as_writable_bytes(std::span(vector.payload)).subspan(offset, byte_count);
+        const auto address = active.request.address + offset;
+        if (active.request.operation == Operation::Read) read_payload(address, data);
+        else write_payload(address, data);
         active.bytes_transferred += byte_count;
         if (active.request.operation == Operation::Read)
             read_bytes_transferred_ += byte_count;
@@ -902,8 +1019,12 @@ private:
     }
 
     std::vector<ActiveRequest> active_{};
-    std::deque<ReadCompletion> read_completions_{};
-    std::deque<WriteCompletion> write_completions_{};
+    // Retired replies are private sets queried exclusively by unique ID.
+    // No consumer observes their host storage order. Keep high-water capacity
+    // and erase by moving only the last slot. Pending and in-flight requests,
+    // arbitration, command order and response credits are independent of this.
+    std::vector<ReadCompletion> read_completions_{};
+    std::vector<WriteCompletion> write_completions_{};
     std::optional<BeatTrace> last_beat_{};
     RequestId next_request_id_{1};
     std::size_t cycle_{0};

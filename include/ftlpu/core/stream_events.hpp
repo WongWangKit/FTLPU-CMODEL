@@ -171,6 +171,9 @@ public:
     Mask valid_lanes(std::size_t col, std::size_t tile, StreamId stream) const {
         return current_.lookup(key(col, tile, stream)).valid;
     }
+    bool staged_any(std::size_t col, std::size_t tile, StreamId stream) const {
+        return next_.lookup(key(col, tile, stream)).valid != 0;
+    }
     bool valid(std::size_t col, std::size_t tile, StreamId stream, bool unconsumed, bool staged=false) const {
         const auto& s = (staged ? next_ : current_).lookup(key(col,tile,stream));
         return s.valid == all && (!unconsumed || !s.consumed);

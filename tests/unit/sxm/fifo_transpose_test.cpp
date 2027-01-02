@@ -20,7 +20,13 @@ void run(bool reverse, std::size_t gap) {
                       out = reverse ? 0 : 1;
     const auto original =
         SxmInstruction::FifoTranspose({offset}, {offset + 2});
-    const std::size_t starts[] = {0, N + gap, 2 * (N + gap)};
+    // Several pool wraps, with adjacent waves or a gap between commands.
+    constexpr std::size_t repeats = 7;
+    std::array<std::size_t, repeats> starts{};
+    for (std::size_t i=0; i<repeats; ++i) starts[i] = i*(N+gap);
+    const auto at_start = [&](std::size_t t) {
+        return t % (N+gap) == 0 && t<=starts.back();
+    };
     std::vector<IcuRawImemWord96> image(2);
     image[0].lanes[0] = 0x17; // Enabled Macro v1 with one descriptor.
     std::size_t bit_offset = 96;
@@ -40,12 +46,12 @@ void run(bool reverse, std::size_t gap) {
     write(extended, 1);
     write(isa::encode_sxm_stream_operand(original), isa::kSxmStreamOperandBits);
     if (extended) {
-        write(3, 32); write(interval, 32); write(0, 32);
+        write(repeats, 32); write(interval, 32); write(0, 32);
         write(1, 32); write(1, 32); write(0, 32);
         write(0, 2); // No induction.
     } else {
         write(1, 2); write(0, 2); // Inner loop, no induction.
-        write(2, 11); write(interval - 1, 8); write(0, 10);
+        write(repeats-1, 11); write(interval - 1, 8); write(0, 10);
     }
     auto icu = std::make_unique<InstructionControlUnit>();
     auto& queue = icu->sxm_transpose_iq(Hemisphere::East);
@@ -64,7 +70,7 @@ void run(bool reverse, std::size_t gap) {
             check(icu->prime_raw_macro_frontends() > 0 && queue.raw_macro_ready());
         } else {
             queue.push_instruction(original);
-            queue.push_repeat({2, interval, 0});
+            queue.push_repeat({repeats-1, interval, 0});
         }
     } else {
         bool refused = false;
@@ -82,7 +88,7 @@ void run(bool reverse, std::size_t gap) {
         return static_cast<unsigned>((tile * 1723 + r * 43 + c * 7) & 65535);
     };
     auto inject = [&](std::size_t t) {
-        for (std::size_t k = 0; k < 3; k++)
+        for (std::size_t k = 0; k < repeats; k++)
             for (std::size_t sl = 0; sl < hw::kTileRows; sl++) {
                 if (t < starts[k] + sl || t >= starts[k] + sl + N)
                     continue;
@@ -104,15 +110,15 @@ void run(bool reverse, std::size_t gap) {
     inject(0);
     fabric.commit_cycle();
     std::size_t checked = 0;
-    for (std::size_t t = 0; t <= starts[2] + sxm_fifo::execution_cycles; t++) {
+    for (std::size_t t = 0; t <= starts.back() + sxm_fifo::execution_cycles; t++) {
         fabric.begin_cycle();
         std::optional<SxmInstruction> issued;
         if constexpr (hw::config::kSxmUseFifo)
             issued = queue.tick();
-        else if (t == starts[0] || t == starts[1] || t == starts[2])
+        else if (at_start(t))
             issued = isa::decode_sxm_packet(isa::encode_sxm_packet(original));
         if (issued) {
-            check(t == starts[0] || t == starts[1] || t == starts[2]);
+            check(at_start(t));
             check(slice.can_issue(*issued));
             slice.issue(*issued);
             check(!slice.can_issue(*issued));
@@ -123,7 +129,7 @@ void run(bool reverse, std::size_t gap) {
         fabric.commit_cycle();
         for (std::size_t sl = 0; sl < hw::kTileRows; sl++) {
             std::optional<std::pair<std::size_t, std::size_t>> expected;
-            for (std::size_t k = 0; k < 3; k++) {
+            for (std::size_t k = 0; k < repeats; k++) {
                 auto first = starts[k] + sxm_fifo::output_offset + sl;
                 if (t >= first && t < first + N)
                     expected = {{k, t - first}};
@@ -144,7 +150,7 @@ void run(bool reverse, std::size_t gap) {
                 }
         }
     }
-    check(checked == 3 * N * N * 2);
+    check(checked == repeats * N * N * 2);
     check(slice.idle());
     slice.reset();
     check(slice.cycle() == 0 && slice.idle());

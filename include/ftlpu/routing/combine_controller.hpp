@@ -81,7 +81,7 @@ public:
       for (unsigned t=0;t<hw::kTileRows;++t) {
         if (result_beats_[t]>=2 || !input.segment_valid(t,0) || !input.segment_valid(t,1)) continue;
         const auto low=input.consume_segment(t,0), high=input.consume_segment(t,1);
-        for(unsigned lane=0;lane<8;++lane) {
+        for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
           const auto half=std::uint32_t(low[lane].data) | (std::uint32_t(high[lane].data)<<8);
           result_bits_[t][lane] |= half << (16*result_beats_[t]);
           if(result_beats_[t]==1) {
@@ -420,8 +420,8 @@ private:
       banks_; // at most four
   std::array<Hemisphere, 2> saved_input_{}, saved_output_{};
   std::array<unsigned,hw::kTileRows> result_beats_{};
-  std::array<std::array<std::uint32_t,8>,hw::kTileRows> result_bits_{};
+  std::array<std::array<std::uint32_t, hw::kLanesPerTile>, hw::kTileRows> result_bits_{};
   std::array<std::array<StreamPayloadTileSegment, hw::kTileRows>, 2>
-      payload_{}; // 64 bytes
+      payload_{}; // Two byte planes of the physical vector.
 };
 } // namespace ftlpu

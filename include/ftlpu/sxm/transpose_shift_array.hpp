@@ -2,7 +2,6 @@
 
 #include "ftlpu/core/stream.hpp"
 #include "ftlpu/sxm/config.hpp"
-#include <algorithm>
 #include <array>
 #include <cstddef>
 
@@ -19,27 +18,38 @@ public:
     }
 
     Planes clock(Direction direction, const Planes& input) {
-        if (direction == Direction::Up)
-            return shift(rows_, input);
-
-        Planes output{};
-        for (std::size_t row = 0; row < rows_.size(); ++row)
-            for (std::size_t p = 0; p < input.size(); ++p)
-                output[p][row] = shift(rows_[row][p], input[p][row]);
+        // A shift changes one common origin for the entire register file.
+        // Only the departing edge gets new payload. The perpendicular
+        // origin still applies after a partial fill or a direction change.
+        Planes output;
+        if (direction == Direction::Up) {
+            auto& first = rows_[row_];
+            if (column_ == 0) {
+                output = first;
+                first = input;
+            } else {
+                for (std::size_t lane = 0; lane < rows_.size(); ++lane)
+                    for (std::size_t p = 0; p < input.size(); ++p) {
+                        auto& v = first[p][(column_ + lane) % rows_.size()];
+                        output[p][lane] = v;
+                        v = input[p][lane];
+                    }
+            }
+            row_ = (row_ + 1) % rows_.size();
+        } else {
+            for (std::size_t lane = 0; lane < rows_.size(); ++lane)
+                for (std::size_t p = 0; p < input.size(); ++p) {
+                    auto& v = rows_[(row_ + lane) % rows_.size()][p][column_];
+                    output[p][lane] = v;
+                    v = input[p][lane];
+                }
+            column_ = (column_ + 1) % rows_.size();
+        }
         return output;
     }
 
 private:
     std::array<Planes, sxm_config::lanes> rows_{};
-
-    // Vertical chains move a full row together. Horizontal chains shift
-    // each row's byte planes in parallel. Sample the old edge before moving.
-    template<class Chain>
-    static typename Chain::value_type shift(Chain& chain, const typename Chain::value_type& input) {
-        auto output = chain.front();
-        std::shift_left(chain.begin(), chain.end(), 1);
-        chain.back() = input;
-        return output;
-    }
+    std::size_t row_ = 0, column_ = 0;
 };
 } // namespace ftlpu
