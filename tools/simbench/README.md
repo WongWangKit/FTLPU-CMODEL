@@ -32,10 +32,12 @@ The alternate page-building host path starts at SOFTWARE `e3b9925`.
 | hotstore | df77a89 | Compact ICU clock state, reuse issue slots |
 | wavephase | 6e8560c | Advance payload planes at array scope |
 | pkt256 | 389c525 | AVX2 accumulation with a scoped FP environment |
+| clockpgo | 389c525 | Separate GNU profile-guided build of pkt256 |
+| portavx | d6ca3f0 | MSVC x64 AVX2 dispatch, Linux retest using the same GNU profile procedure |
 
-For hotq, hotstore, wavephase and pkt256 use SOFTWARE `89b1255`. For a CModel-only
+For hotq, hotstore, wavephase, pkt256, clockpgo and portavx use SOFTWARE `89b1255`. For a CModel-only
 control, build the same CModel with SOFTWARE `26ca26c`. These controls are
-tagged newold, clockcm, clockwp and clockpk respectively. The reverse control oldnew uses
+tagged newold, clockcm, clockwp and clockpk for the first four stages respectively. The reverse control oldnew uses
 CModel `e0a63a7` with SOFTWARE `89b1255`. Keep the pre-existing DDR
 model, queue limits and the hardware JSON identical. See the
 [measured scope and evidence](../../docs/simulation-speed/README.md).
@@ -245,7 +247,7 @@ and all the files authenticated by that proof. This is the isolated FFN,
 with real sequence length and synthetic activations. The example runs
 serially. Independent single-thread baseline requests may be split over
 disjoint cores and request indices. Sum the process wall times in that
-case, never the queue's start-to-finish interval. Exclude compilation,
+case for the single-request metric. Measure pool wall time separately. Exclude compilation,
 profiling builds and scheduler wait time from all speed comparisons.
 
 ```bash
@@ -264,3 +266,73 @@ Add `--phases logs/phases.json` to the board command for separately
 validated phase measurements from `phase_report.py`. Use `--verify-sources`
 whenever collecting timing records. Build each stage at most once per tag.
 A repeated trial uses the existing binary and a new **run** tag.
+
+For an additional fixed-core throughput comparison, run the following
+once per build. Keep the two CPU lists disjoint. Use a fresh tag each time.
+The local baseline measurements used `base` as both stage and tag. The
+new measurements used `portavx` as stage and `portavx6` as tag.
+
+```bash
+stage=portavx tag=portavx6
+pids=()
+for mode in full off; do
+    if [ "$mode" = full ]; then pins=(3 4 5 6 7 24); else pins=(8 9 10 11 26 27); fi
+    for i in {0..5}; do
+        nice -n 5 python3 -B "$B/row_bench.py" "$stage" "$mode" "$tag" "${pins[i]}" 1 \
+            "$i" "$((i+6))" "$((i+12))" "$((i+18))" > "logs/rows-$tag-$mode-$i.log" 2>&1 &
+        pids+=("$!")
+        sleep 1
+    done
+done
+for p in "${pids[@]}"; do wait "$p" || exit 1; done
+python3 -B "$B/row_report.py" logs/pool.json base portavx6
+python3 -B "$B/row_cohort.py" logs/pool.json logs/workers.json base portavx6
+python3 -B "$B/board.py" logs/timing.json logs/index.html --rows logs/pool.json --workers logs/workers.json
+```
+
+The worker report checks all per-request clocks and counter records, CPU
+assignments, output hashes, page histories and trace identities. It times
+each mode separately from its first launch to its last verified output.
+The CPU percentage adds user and system time for the whole pool. Peak
+RSS refers to the largest process. Aggregated cycles/s is a host throughput
+measurement and does not change the device utilization denominator.
+
+
+## Windows x64 host check
+
+Use a Developer PowerShell with the x64 MSVC compiler, CMake and Ninja on
+PATH. Keep the same two trees and frozen `fixtures/rows` folder in the
+scratch directory. The recorded builds used MSVC 14.51.36231, CModel
+`d6ca3f0`, SOFTWARE `89b1255` and no global AVX2 flag. Use the current
+bench scripts as `$B`. The scalar control disables the handwritten dot
+product acceleration in the optimized simulator. It does not roll back
+other stages.
+
+```powershell
+$B = "$PWD/cm/tools/simbench"
+$opts = @('-G','Ninja','-DCMAKE_BUILD_TYPE=Release',
+  '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DFTLPU_BUILD_COMPILER=OFF',
+  "-DFTLPU_CMODEL_DIR=$PWD/cm",
+  "-DFTLPU_HARDWARE_CONFIG=$PWD/cm/config/ftlpu-max-fifo32.json",
+  '-DFTLPU_DDR_TIMING=BANKED','-DFTLPU_EXPERIMENTAL_VXM_COLUMNS=ON',
+  '-DFTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL=ON','-DFTLPU_EXPERIMENTAL_PAGE_HOLD=ON',
+  '-DFTLPU_EXPERIMENTAL_VXM_FP32_IO=ON')
+cmake -S rt -B ms-scalar @opts '-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /DFTLPU_SCALAR_DOT=1'
+cmake -S rt -B ms-packet @opts
+foreach ($build in 'ms-scalar','ms-packet') {
+  cmake --build $build --target resident_stage_pair_runner --parallel 1
+  if ($LASTEXITCODE) { throw "Build failed in $build" }
+}
+python -B "$B/windows_row.py" ms-scalar winrows/scalar-f23 full 23 --threads 1
+python -B "$B/windows_row.py" ms-packet winrows/packet-f23 full 23 --threads 1 --reference winrows/scalar-f23
+python -B "$B/windows_row.py" ms-packet winrows/packet-o23 off 23 --threads 1
+python -B "$B/windows_row.py" ms-scalar winrows/scalar-o23 off 23 --threads 1
+python -B "$B/windows_report.py" cm/docs/simulation-speed/rows.json windows.json --full winrows/scalar-f23 winrows/packet-f23 --off winrows/scalar-o23 winrows/packet-o23
+```
+
+The launcher uses below-normal priority and inherits the CPU affinity of the
+terminal. Each destination must be new. Keep the four run directories, the
+fixture and the build trees until the report has rechecked the artifacts.
+Its reference to the Linux run is limited to the device record. It never
+forms a throughput ratio between hosts. Pass `--msvc windows.json` to
+`board.py` to include the report.

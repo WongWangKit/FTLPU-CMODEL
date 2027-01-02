@@ -66,6 +66,20 @@ for (const tab of Array.from(nodes.cases.items)) {
         assert(nodes.subcase.textContent.includes('合成输入'));
         assert(nodes.detail.innerHTML.includes(data.cold.runs[0].output));
       }
+      if (tab.textContent==='长序列 FFN' && data.workers) {
+        const mode=sub.textContent==='完整追踪'?'full':'off';
+        const pool=data.workers.filter(r=>r.mode===mode);
+        assert.equal(nodes.workers.hidden,false);
+        assert.equal(pool.length,2);
+        for (const record of pool) {
+          const table = nodes['worker-table'].innerHTML.replaceAll(',','');
+          assert(table.includes(record.speedup.toFixed(2)+'×'));
+          assert(table.includes(record.wall_sec.toFixed(2)));
+          assert(table.includes(record.aggregate_cps.toFixed(2)));
+        }
+      } else {
+        assert(nodes.workers.hidden);
+      }
       if (!nodes.consistency.hidden) {
         assert(nodes.stable.innerHTML.includes('中位加速'));
         assert(nodes.cards.innerHTML.includes('中位仿真速度'));
@@ -73,6 +87,15 @@ for (const tab of Array.from(nodes.cases.items)) {
         const first = nodes.stable.innerHTML.match(/<tbody><tr[^>]*>(.*?)<\/tr>/)[1];
         const cells = Array.from(first.matchAll(/<td>(.*?)<\/td>/g),m=>m[1]);
         assert(Number(cells[4])>=3);
+        const paired = data.runs.filter(r=>r.case==='block2' && r.stage==='portavx' &&
+            r.mode===(sub.textContent==='完整追踪'?'full':'off') &&
+            (host.textContent==='全部主机'||r.host===host.textContent) && r.name.startsWith('paired-g1port'));
+        if(tab.textContent==='两层连续执行' && paired.length>=3) {
+          assert(cells[0].includes('g1port'));
+          assert(cells[0].includes('d6ca3f0'));
+          assert.equal(Number(cells[4]),paired.length);
+          assert.equal(Number(cells[5]),paired.map(r=>r.seconds).sort((a,b)=>a-b)[1]);
+        }
         for (const value of [cells[5]+' s',cells[6],cells[7]]) assert(nodes.cards.innerHTML.includes(value),value);
         assert(!/NaN|undefined|Infinity/.test(nodes.stable.innerHTML));
       }
