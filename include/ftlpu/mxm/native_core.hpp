@@ -150,9 +150,9 @@ public:
         load_queue_(c.queue_depth), parameter_queue_(c.queue_depth),
         dequant_queue_(c.queue_depth), backend_queue_(c.queue_depth) {
     c_.validate();
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
     if (c.terms == 16 && c.outputs == 16 &&
-        (fp::narrow_available() || __builtin_cpu_supports("avx2"))) {
+        (fp::narrow_available() || fp::has_avx2())) {
       packets_.resize(c.rows*c.columns);
       packet_weights_.resize(packets_.size());
       packet_registers_.resize(PacketPipe::planes*packets_.size());
@@ -163,7 +163,7 @@ public:
       cells_.reserve(c.rows*c.columns);
     for (std::size_t r = 0; r < c.rows; ++r) {
       dequantizers_.emplace_back(c);
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
       if (!packets_.empty()) continue;
 #endif
       for (std::size_t col = 0; col < c.columns; ++col)
@@ -189,7 +189,7 @@ public:
     dequant_.reset();
     backend_.reset();
     returns_.reset();
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
     packet_phase_ = {};
     for (std::size_t i=0; i<packets_.size(); ++i)
       packets_[i].reset(packet_weights_[i]);
@@ -229,7 +229,7 @@ public:
         !parameter_.idle() || !dequant_.idle() || !backend_.idle() ||
         !returns_.idle()) return false;
     for (auto n : remaining_) if (n) return false;
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
     for (const auto& p : packets_) if (!p.idle()) return false;
 #endif
     for (const auto &c : cells_) if (!c.idle()) return false;
@@ -318,12 +318,16 @@ public:
         next.fault = true;
       }
       const auto& ingress = present ? sampled_ : empty;
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
       if (!packets_.empty()) {
         const auto& w = dequantizers_[r].output().weight;
-        if (!fp::narrow_available()) tick_avx2(r, ingress, w);
-        else if (__builtin_cpu_supports("avx512vnni")) tick_vnni(r, ingress, w);
-        else tick_packets(r, ingress, w);
+#ifdef FTLPU_X86_DOT
+        if (fp::narrow_available()) {
+          if (__builtin_cpu_supports("avx512vnni")) tick_vnni(r, ingress, w);
+          else tick_packets(r, ingress, w);
+        } else
+#endif
+          tick_avx2(r, ingress, w);
       } else
 #endif
       for (std::size_t col = c_.columns; col--;) {
@@ -351,7 +355,7 @@ public:
       else if (remaining_[r])
         --remaining_[r];
     }
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
     if (!packets_.empty()) packet_phase_.advance();
 #endif
     std::optional<TaggedCompute> tc;
@@ -474,7 +478,7 @@ private:
         run && !backend_queue_.empty()};
   }
   Config c_;
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
   std::vector<PacketPipe> packets_;
   PacketPipe::Phase packet_phase_;
   std::vector<PacketPipe::Payload> packet_registers_;
@@ -482,12 +486,13 @@ private:
   std::vector<PacketPipe::ActivationLine> activation_lines_;
   // Select the host ISA outside the column loop. All three paths share
   // the same registers and consume the old left and below ports.
-  __attribute__((target("avx2")))
+  FTLPU_AVX2_KERNEL
   void tick_avx2(std::size_t r, const std::optional<Activation>& a,
                  const std::optional<Weight>& w) {
     fp::PacketRoundScope rounding;
     clock_row<true>(r, a, w);
   }
+#ifdef FTLPU_X86_DOT
   __attribute__((target("avx512f,avx512dq")))
   void tick_packets(std::size_t r, const std::optional<Activation>& a,
                     const std::optional<Weight>& w) {
@@ -500,8 +505,9 @@ private:
                  const std::optional<Weight>& w) {
     clock_row(r, a, w);
   }
+#endif
   template<bool Avx2 = false>
-  __attribute__((always_inline))
+  FTLPU_HOST_INLINE
   void clock_row(std::size_t r, const std::optional<Activation>& a,
                  const std::optional<Weight>& w) {
     auto& line = activation_lines_[r];
@@ -528,9 +534,9 @@ private:
         const auto& future = line.at(col - 3);
         if (future.valid) {
           const auto& next = weights[col - 3][future.buffer].decoded;
-          __builtin_prefetch(&next.prepared, 0, 3);
-          __builtin_prefetch(next.coeff[0], 0, 3);
-          __builtin_prefetch(next.coeff[4], 0, 3);
+          fp::prefetch_packet(&next.prepared);
+          fp::prefetch_packet(next.coeff[0]);
+          fp::prefetch_packet(next.coeff[4]);
         }
       }
       // A replacement weight consumes the old row before depositing the
@@ -543,14 +549,14 @@ private:
         const auto& writing = row[col-7].weight;
         if (writing.valid) {
           const auto& target = weights[col-6][writing.buffer];
-          __builtin_prefetch(&target.head, 1, 3);
+          fp::prefetch_packet<true>(&target.head);
         }
       }
       if (col >= 4) {
         const auto& arriving = row[col-4].weight;
         if (arriving.valid) {
           const auto& target = weights[col-3][arriving.buffer];
-          __builtin_prefetch(target.data.data() + 16*((target.head + 15)&15), 1, 3);
+          fp::prefetch_packet<true>(target.data.data() + 16*((target.head + 15)&15));
         }
       }
       auto& cell = row[col];

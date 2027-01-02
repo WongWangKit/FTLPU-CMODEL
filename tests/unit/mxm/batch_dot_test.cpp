@@ -261,6 +261,9 @@ static void check_add_packet() {
     _mm_setcsr(csr);
 }
 
+#endif
+
+#ifdef FTLPU_HOST_AVX2
 static void check_activation_line() {
     using namespace ftlpu::rtl;
     std::mt19937 rng(5551);
@@ -297,7 +300,7 @@ static void check_activation_line() {
 // Exercise the 256-bit fallback on development hosts that normally select
 // AVX-512. Check signed ties, sticky flags, alternate rounding, FTZ and DAZ.
 static void check_avx2_packets() {
-    if (!__builtin_cpu_supports("avx2")) return;
+    if (!has_avx2()) return;
     std::mt19937 rng(173);
     std::array<std::uint16_t,16> a{};
     std::array<std::uint16_t,256> b{};
@@ -372,7 +375,7 @@ static void check_avx2_packets() {
 template<bool Avx2>
 static void check_cells() {
     using namespace ftlpu::rtl;
-    if (Avx2 ? !__builtin_cpu_supports("avx2") : !narrow_available()) return;
+    if (Avx2 ? !has_avx2() : !narrow_available()) return;
     Config c;
     c.terms=c.outputs=16;
     Supercell bottom(c,true,false), top(c,false,true);
@@ -506,15 +509,17 @@ int main() {
     check_packet_encoding();
     check_packed_terms();
     check_extended_terms();
-    check_activation_line();
     check_cells<false>();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
+        check_dot<16>(dot_avx512<16>, "avx512");
+#endif
+#ifdef FTLPU_HOST_AVX2
+    check_activation_line();
     check_avx2_packets();
     check_cells<true>();
-    if (__builtin_cpu_supports("avx2")) {
+    if (has_avx2()) {
         check_dot<8>(dot_avx2<8>, "avx2");
         check_dot<16>(dot_avx2<16>, "avx2");
     }
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
-        check_dot<16>(dot_avx512<16>, "avx512");
 #endif
 }

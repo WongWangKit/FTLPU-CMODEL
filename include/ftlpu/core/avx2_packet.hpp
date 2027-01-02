@@ -1,7 +1,7 @@
 #pragma once
 #include "ftlpu/core/narrow_dot.hpp"
 
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
 namespace ftlpu::rtl::fp {
 
 // AVX2 has no instruction-local SAE/rounding. Isolate the arithmetic of one
@@ -23,7 +23,7 @@ public:
 // Round the signed integer directly to binary32. In particular do not round
 // it via binary64: a lost low bit can decide a tie. Each vector contains
 // the even or odd results for one group of eight physical output lanes.
-__attribute__((target("avx2")))
+FTLPU_AVX2_KERNEL
 inline __m256i convert_interleaved(__m256i even, __m256i odd) {
   alignas(32) std::int64_t x[4], y[4];
   _mm256_store_si256(reinterpret_cast<__m256i*>(x), even);
@@ -40,7 +40,7 @@ inline __m256i convert_interleaved(__m256i even, __m256i odd) {
 // terms fits vpmaddwd without the -32768 * -32768 overflow case. The
 // signed-dot and split-dot proofs in narrow_dot.hpp cover every partial
 // sum. Otherwise multiply each term separately in signed 64-bit lanes.
-__attribute__((target("avx2")))
+FTLPU_AVX2_KERNEL
 inline bool narrow_dot_avx2(const NarrowOperand& a, const NarrowWeights& b,
                             std::uint32_t* dst) {
   const int scale = a.base + b.base - 254 - 14;
@@ -97,7 +97,7 @@ inline bool narrow_dot_avx2(const NarrowOperand& a, const NarrowWeights& b,
   return true;
 }
 
-__attribute__((target("avx2")))
+FTLPU_AVX2_KERNEL
 inline void add_packet_avx2(const std::uint32_t* a,const std::uint32_t* b,
                             std::uint32_t* out) {
   for (unsigned i = 0; i < 16; i += 8) {

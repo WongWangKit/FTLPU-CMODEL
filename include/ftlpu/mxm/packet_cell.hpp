@@ -4,7 +4,7 @@
 #include "ftlpu/mxm/native_datapath.hpp"
 
 namespace ftlpu::rtl {
-#ifdef FTLPU_X86_DOT
+#ifdef FTLPU_HOST_AVX2
 // Private representation of a 16-output Supercell. The vertical register's
 // tag is necessarily uniform: every valid lane in a dot comes from one
 // activation, and a partial with a different tag must fault, never propagate.
@@ -23,8 +23,11 @@ public:
       std::copy_n(a->values.data(),16,words.data());
       buffer = a->buffer;
       tag = a->tag;
+#ifdef FTLPU_X86_DOT
       if (fp::narrow_available()) fp::prepare_packet_operand(packed,words.data());
-      else fp::prepare_operand(packed,words.data());
+      else
+#endif
+        fp::prepare_operand(packed,words.data());
     }
   };
   // The horizontal registers form a fixed-depth delay. Advancing a row
@@ -77,7 +80,7 @@ public:
     unsigned head{}, count{};
     void clear() { count = head = 0; decoded.prepared = false; }
     template<bool Avx2>
-    __attribute__((always_inline)) void compute(const ActivationPort& a, Status& d, std::uint32_t* bits) {
+    FTLPU_HOST_INLINE void compute(const ActivationPort& a, Status& d, std::uint32_t* bits) {
       d.mask = std::uint16_t((1u << count) - 1);
       d.tag = a.tag;
       d.lost = 0;
@@ -85,10 +88,13 @@ public:
         if constexpr (Avx2) {
           if (!decoded.prepared) fp::prepare_weights(decoded,data.data(),head,true);
           if (fp::narrow_dot_avx2(a.packed,decoded,bits)) return;
-        } else {
+        }
+#ifdef FTLPU_X86_DOT
+        else {
           if (!decoded.prepared) fp::prepare_packet_weights(decoded,data.data(),head);
           if (fp::narrow_dot(a.packed,decoded,bits)) return;
         }
+#endif
       }
       compute_aligned(a,d,bits);
     }
@@ -96,7 +102,7 @@ public:
     // flag for each output. Reuse the general vector kernel in that case.
     // Reconstruct the logical order from this edge's weight rotation, not
     // the coefficient cache (it may only contain the compact representation).
-    __attribute__((noinline)) void compute_aligned(const ActivationPort& a, Status& d, std::uint32_t* bits) const {
+    FTLPU_HOST_NOINLINE void compute_aligned(const ActivationPort& a, Status& d, std::uint32_t* bits) const {
       if (count == 16) {
         if (auto batch = fp::batch_dot(16,16)) {
           alignas(64) std::uint16_t columns[256];
@@ -157,7 +163,7 @@ public:
   bool fault{};
 
   template<bool Avx2 = false>
-  __attribute__((always_inline))
+  FTLPU_HOST_INLINE
   void tick(Phase phase, Payload& product, Payload& sum, Banks& banks,
             const ActivationPort& a, const WeightPort& w,
             Register below, bool last, bool host_gradual = fp::gradual_underflow()) {
@@ -177,7 +183,11 @@ public:
     }
     if (p.mask) {
       if constexpr (Avx2) fp::add_packet_avx2(product.bits,below.bits,sum.bits);
+#ifdef FTLPU_X86_DOT
       else fp::add_packet(product.bits,below.bits,sum.bits,host_gradual);
+#else
+      static_assert(Avx2, "Host compiler only supports AVX2 packets");
+#endif
     }
     if (live_) --live_;
     if (p.mask) live_ = std::max(live_,unsigned(adds_.size()));
