@@ -96,6 +96,30 @@ outputs against the frozen oracle, compares the page event log and checks the
 complete trace tree including ICU images byte for byte via a sorted SHA-256
 manifest. A missing comparison never supplies an inferred speed-up.
 
+## Append a validated batch
+
+For a long-running experiment, use a separate report for every completed
+batch. Collect all new tags with their original controls in the same call.
+Do not collect a partial batch over the historical results file. To append
+a batch with `--verify-sources` evidence, run the following in the scratch
+directory, after the control and both new runs have exited successfully.
+
+```bash
+python3 "$B/collect.py" --verify-sources logs/new.json {base,portavx}-{full,off}
+python3 "$B/merge.py" logs/timing.json logs/new.json
+python3 "$B/board.py" logs/timing.json logs/index.html
+node "$B/test_dashboard.cjs" logs/index.html
+```
+
+The merge is idempotent. It checks the chain and source evidence, run
+identity, original host and mode, package boundaries, outputs, pages, edge
+signatures, traces, utilization and timing before replacing the report.
+A changed run under an existing tag is an error. Audit-only observations
+may be retained without a same-host control but cannot contribute timing
+ratios. Archive the raw runs independently for offline verification.
+The snapshot can be regenerated with `--phases`, `--rows`, `--workers` and
+`--msvc` when those separate reports are available.
+
 ## Optional GCC profile-guided host build
 
 For GCC 11 use a fresh source copy such as `src/clockpgo/{cm,rt}`. Use the
