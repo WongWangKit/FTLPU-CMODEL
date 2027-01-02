@@ -1,3 +1,4 @@
+#include "pin_fixture.hpp"
 #include "ftlpu/cmodel.hpp"
 #include "ftlpu/mxm/native_datapath.hpp"
 #include "ftlpu/mxm/native_core.hpp"
@@ -105,7 +106,7 @@ int main() {
     ftlpu::CModel model(cfg);
     auto& m = model.mem();
     for (unsigned r = 0; r < rows; ++r)
-      m.initialize(r, 0, r + 17);
+      m.initialize(r, 0, pin_fixture::pattern(r + 17));
     auto instruction = ftlpu::MemInstruction::Read(0, 0);
     instruction.delay3 = true;
     for (unsigned t = 0; t < 3 * (rows - 1) + 5; ++t) {
@@ -115,7 +116,7 @@ int main() {
       for (unsigned r = 0; r < rows; ++r) {
         assert(o.read[r].valid == (t == 3 * r));
         if (o.read[r].valid)
-          assert(o.read[r].data == r + 17);
+          assert(o.read[r].data == pin_fixture::pattern(r + 17));
       }
     }
     m.reset();
@@ -130,7 +131,7 @@ int main() {
         assert(o.executed[r].valid == (t == 3 * r || t == next + r));
     }
     m.reset();
-    assert(m.memory(0, 0) == 17);
+    assert(m.memory(0, 0) == pin_fixture::pattern(17));
     instruction.delay3 = true;
     m.tick(ftlpu::isa::encode_mem_instruction(instruction, cfg.mem_depth));
     instruction.delay3 = false;
@@ -142,7 +143,9 @@ int main() {
     }
     assert(rejected);
   }
+  // This hand-encoded 32-cycle waveform targets the 4x4 eight-lane profile.
   Config cfg = Config::profile(32);
+  cfg.terms = cfg.outputs = 8;
   Supercell cell(cfg);
   for (unsigned i = 0; i < 8; ++i)
     assert(cell.tick({{}, Weight{b, false}, {}}).weight_accepted);

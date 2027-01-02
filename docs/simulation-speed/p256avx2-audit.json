@@ -1,0 +1,91 @@
+{
+  "probe": {
+    "source": "p256avx2",
+    "instrumented": "auditio-p256avx2",
+    "original_sha256": "528527245c5ffdcc634dbd994acb278463e689326d2687d4da1da970f8eeeb0a",
+    "instrumented_sha256": "63e7ea0cc317b845ff4bade9f11b1c4c1c3b1d6a9c1cbe67798d35c46e0b604b"
+  },
+  "audit": {
+    "baseline": "runs/auditio-base-full/edge.bin",
+    "sha256": "b0977f24aa0fe3be03a36dd7a588c2b53acaacc5bf06b8dc059fb495300c8863",
+    "bytes": 295921664,
+    "cycles": 2311888,
+    "controls": [
+      "runs/auditio-base-full/edge.bin",
+      "runs/auditio-base-off/edge.bin"
+    ],
+    "matched": [
+      "runs/auditio-p256avx2-full/edge.bin",
+      "runs/auditio-p256avx2-off/edge.bin"
+    ],
+    "endpoints": {
+      "path": "runs/auditio-base-full/edge.bin.issues.tsv",
+      "sha256": "65db979aac5aaa9961493d843aac01e5fbe924e8ad81f79e1021638b3891cb67",
+      "bytes": 971190,
+      "counts": {
+        "c2c_rx": 8832,
+        "c2c_dma": 13648,
+        "sxm_transpose": 656,
+        "c2c_tx": 4816
+      },
+      "by_port": {
+        "c2c_rx.0": 4454,
+        "c2c_dma.0": 5542,
+        "c2c_rx.1": 4378,
+        "c2c_dma.1": 8106,
+        "sxm_transpose.0": 422,
+        "c2c_tx.1": 3728,
+        "sxm_transpose.1": 234,
+        "c2c_tx.0": 1088
+      },
+      "total": 27952,
+      "matched": [
+        "runs/auditio-base-off/edge.bin.issues.tsv",
+        "runs/auditio-p256avx2-full/edge.bin.issues.tsv",
+        "runs/auditio-p256avx2-off/edge.bin.issues.tsv"
+      ]
+    }
+  },
+  "mask": {
+    "parent": "pkt256",
+    "name": "p256avx2",
+    "mask": "avx2",
+    "changes": {
+      "core/batch_dot.hpp": {
+        "original": "fe15206e3d9861e353a2c33aa2175b41f51cd04538d30e7e41d50e56b27836da",
+        "masked": "c12a340c307e36ef603771930771fa5fa706a4e1c020ed0af1edafe1b02ed59a",
+        "removed": [
+          "avx512dq",
+          "avx512f",
+          "avx512bw"
+        ]
+      },
+      "core/narrow_dot.hpp": {
+        "original": "3ada5ff2941f6624db2f01fe4960f85699f0697219026d51b63e1c0766506e8a",
+        "masked": "401ffa9cf689b257cb856de2cedf05f53850fa168f10799e46a5eeedd9a7113e",
+        "removed": [
+          "avx512vnni",
+          "avx512vnni",
+          "avx512vnni",
+          "avx512f",
+          "avx512dq"
+        ]
+      },
+      "mxm/native_core.hpp": {
+        "original": "fee29171e689e7241f446a3d5e7337dfa1d599825e182498ff939e9542578744",
+        "masked": "d83c31cd84c72ec8d23db6a3b300a16476c5e452272224e097c30fb50a348113",
+        "removed": [
+          "avx512vnni"
+        ]
+      },
+      "vxm/column_vector.hpp": {
+        "original": "25bde12502057a7dba676e203941ed4a6bb1e8123a3b5e3aaf7adcfe28b09cd4",
+        "masked": "22a393c5f00b319c3586da2e42b497f766a71a0145cc616bfbf8a90e173c58d7",
+        "removed": [
+          "avx512f",
+          "avx512f"
+        ]
+      }
+    }
+  }
+}

@@ -1,6 +1,8 @@
 # NVX2 单向列程序实验
 
-本实验扩展整机 CModel 的 VXM 指令和列间数据通路。实验开关默认关闭。既有 [NVX1 接口](native_vxm_system.zh-CN.md) 仍走原生路径。实验结果仅描述 CModel 行为，未完成 RTL、面积、布线或时钟验证。
+> 本文记录 `005569e` 的 NVX2 实验和当时的构建方法。当前主线仅装载 NVX3。迁移请查阅[整机接口](native_vxm_system.zh-CN.md)和[集成验证](simulation-speed/integration.zh-CN.md)。
+
+本实验扩展整机 CModel 的 VXM 指令和列间数据通路。实验开关默认关闭。既有 [NVX1 接口](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/docs/native_vxm_system.zh-CN.md) 仍走原生路径。实验结果仅描述 CModel 行为，未完成 RTL、面积、布线或时钟验证。
 
 ## 独立构建和回归
 
@@ -24,7 +26,7 @@ ctest --test-dir build-native -C Release -R 'vxm\.(native$|column_program)' --ou
 
 ## 镜像布局
 
-以 32 位无符号字计数。字段范围与保留位由 [program.hpp](../include/ftlpu/vxm/program.hpp) 和 [column_program.hpp](../include/ftlpu/vxm/column_program.hpp) 校验。未用位必须为 0，镜像不能截断或多出尾字。
+以 32 位无符号字计数。字段范围与保留位由 [program.hpp](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/program.hpp) 和 [column_program.hpp](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/column_program.hpp) 校验。未用位必须为 0，镜像不能截断或多出尾字。
 
 | 位置 | 内容 |
 |---|---|
@@ -78,7 +80,7 @@ ctest --test-dir build-native -C Release -R 'vxm\.(native$|column_program)' --ou
 
 例如 C1 在第 3 拍输出 x，C2 在第 4 拍取 x 求负，C3 在第 5 拍同时取 x 和 −x 求最大值。C8 在第 10 拍同时取得 x 和 |x|。即使中间某列不做运算，数据也会逐拍前进。若另一条运算路径多耗一拍，C8 不能等到第 11 拍再取原值。
 
-BF16 使用两个相邻字节流，FP32 使用四个。每列可独立选择结果保持 FP32，或经原生 `vxmath::convert` 以最近偶数舍入到 BF16。后级按源格式重新扩展，沿用 BF16 冲零规则。禁止跳过中间舍入。[column_engine.hpp](../include/ftlpu/vxm/column_engine.hpp) 的行号只用于核验。
+BF16 使用两个相邻字节流，FP32 使用四个。每列可独立选择结果保持 FP32，或经原生 `vxmath::convert` 以最近偶数舍入到 BF16。后级按源格式重新扩展，沿用 BF16 冲零规则。禁止跳过中间舍入。[column_engine.hpp](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/column_engine.hpp) 的行号只用于核验。
 
 整机通过 `configure_vxm_input_group_source` 和 `configure_vxm_output_block_destination` 选择各对所在半球。四片一组、每组一拍的当前配置下，令 `g=floor(slice/4)`。输入对 p 的两个字节在各自 MEM 片使用 `StreamId::West(2p+b)`，输出对 q 使用 `StreamId::East(2q+b)`，其中 b 为 0 或 1。SL0 的读发令为 `C+r×II+issue−1−(g+1)`，写发令为 `C+r×II+R+g+1`。每个字节按实际片号分别计算，SL 偏移由硬件传播。测试中 C15 在 +37 发乘法、+38 退休，C0 在 +53 发加法并退休。两个输入分别在 +36、+52 采样，MEM 读分别从 +35−g、+51−g 开始，写从 +54+g 开始。
 
@@ -103,8 +105,8 @@ BF16 使用两个相邻字节流，FP32 使用四个。每列可独立选择结�
 
 ### 共同约束
 
-- [VxmSlice](../include/ftlpu/vxm/slice.hpp) 的两种模式共用控制器和命令窗口，不能并行发两条 VXM 指令。NVX1 沿用原 `VxmAlu::tick` 的忙闲规则。NVX2 使用 [VxmColumnAlu](../include/ftlpu/vxm/column_engine.hpp) 的独立流水，每列每 lane 每拍至多接收一条运算。`vxm_column_initiation_interval` 返回 1。满足固定到达条件的 II=8 指令仍可运行。
-- 未开启全列配置时，默认每个 SL 的每种函数、每个 lane 各有一个 LUT 读口。启用 `FTLPU_EXPERIMENTAL_VXM_DUAL_LUT` 时，C0–C7 和 C8–C15 各有一份 EXP 表和倒数表，配置同时写两份。LOG 和 RSQRT 仍各自共用一个读口。[column_lut.hpp](../include/ftlpu/vxm/column_lut.hpp) 定义列到读口的映射。静态校验覆盖全体重复，执行时复核实际查表。同一 SL 同一读口的访问必须错开。相邻 SL 的查表可同拍。外发同一对的结果禁止撞拍。
+- [VxmSlice](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/slice.hpp) 的两种模式共用控制器和命令窗口，不能并行发两条 VXM 指令。NVX1 沿用原 `VxmAlu::tick` 的忙闲规则。NVX2 使用 [VxmColumnAlu](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/column_engine.hpp) 的独立流水，每列每 lane 每拍至多接收一条运算。`vxm_column_initiation_interval` 返回 1。满足固定到达条件的 II=8 指令仍可运行。
+- 未开启全列配置时，默认每个 SL 的每种函数、每个 lane 各有一个 LUT 读口。启用 `FTLPU_EXPERIMENTAL_VXM_DUAL_LUT` 时，C0–C7 和 C8–C15 各有一份 EXP 表和倒数表，配置同时写两份。LOG 和 RSQRT 仍各自共用一个读口。[column_lut.hpp](https://github.com/WongWangKit/FTLPU-CMODEL/blob/005569e822b0c661a83b0c3d0a982bbd543651e4/include/ftlpu/vxm/column_lut.hpp) 定义列到读口的映射。静态校验覆盖全体重复，执行时复核实际查表。同一 SL 同一读口的访问必须错开。相邻 SL 的查表可同拍。外发同一对的结果禁止撞拍。
 - 双 LUT 开关默认关闭，要求启用列程序。它没有新增 SR 回线、输入对或延迟寄存器。对需要双读口的程序，编译器和执行端都应显式开启该选项。NVX1 维持原有端口规则。
 - 入口仍须满足 MEM、SR、ICU 队列、iMEM、页租约和读写寿命。列程序校验不能证明外部 MEM 发令无冲突。缺失字节、未排空或错配令牌会报错。VXM Done 不包含后续 MEM 飞行与排空。
 - `issued_stages(sl)` 记录实际发令，`arithmetic_stages(sl)` 排除 Bypass。用 `tile_output(sl)`、`tile_idle(sl)` 观察当前模式。日志的 `columns=1` 标明列程序，不能仅用命令时长推算运算占用。

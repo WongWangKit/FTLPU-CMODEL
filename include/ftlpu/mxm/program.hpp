@@ -137,8 +137,11 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
       p.result_stream % 32 > 28 || p.runs.empty() || p.runs.size() > kMxmProgramMaxRuns ||
       !rows || rows > 32)
     throw std::invalid_argument("native MXM program capacity/stream");
-  // Preserve legacy 1-D admission. A 2-D run owns its entire queue window,
-  // including unused cycles between tiles.
+  // Reject two commands on the same queue/edge at installation, not after
+  // modifying the hardware. Most descriptors are chronological on their
+  // own queue. A start after that queue's greatest end cannot collide.
+  // For interleaving/unsorted descriptors check the exact common interval.
+  std::array<std::uint64_t,5> last{};
   for (std::size_t n = 0; n < p.runs.size(); ++n) {
     const auto &r = p.runs[n];
     const auto inner = mxm_inner_count(r, rows);
@@ -153,12 +156,18 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
     const auto end = mxm_run_end(r, rows);
     if (end > UINT32_MAX) throw std::invalid_argument("native MXM run edge overflow");
     // Check all four extrema, including opposite-signed address steps.
-    mxm_run_word(r, 0, buffer, c);
+    mxm_run_word(r, 0, buffer, c, rows);
     mxm_run_word(r, count - 1, buffer, c, rows);
     if (r.outer_count > 1) {
       mxm_run_word(r, static_cast<std::uint32_t>(inner - 1), buffer, c, rows);
       mxm_run_word(r, static_cast<std::uint32_t>(count - inner), buffer, c, rows);
     }
+    auto& through = last.at(static_cast<unsigned>(r.stream));
+    if (r.start > through) {
+      through = end;
+      continue;
+    }
+    through = std::max(through, end);
     for (std::size_t j = 0; j < n; ++j) {
       const auto &q = p.runs[j];
       if (q.stream != r.stream)
@@ -167,9 +176,14 @@ inline void validate_mxm_program(const MxmProgram &p, std::uint32_t rows = 32,
       if (r.start > qend || q.start > end) continue;
       if (r.outer_count > 1 || q.outer_count > 1)
         throw std::invalid_argument("interleaved native MXM 2D run");
-      for (std::uint64_t i = 0; i < count; ++i) {
-        const auto t = std::uint64_t(r.start) + i * r.interval;
-        if (t >= q.start && t <= qend && (t - q.start) % q.interval == 0)
+      // Both descriptors have already passed range and nonzero-II checks.
+      const auto lo = std::uint64_t(std::max(q.start, r.start));
+      const auto hi = std::min(qend, end);
+      const auto stride = std::gcd(r.interval, q.interval);
+      if ((lo - std::min(q.start, r.start)) % stride) continue;
+      const auto skip = (lo - r.start + r.interval - 1) / r.interval;
+      for (auto t = std::uint64_t(r.start) + skip*r.interval; t <= hi; t += r.interval) {
+        if ((t - q.start) % q.interval == 0)
           throw std::invalid_argument("overlapping native MXM command runs");
       }
     }
@@ -261,6 +275,7 @@ public:
       append_mxm_macro(ram, p.runs[index]);
     macro_words_ = std::move(ram);
     program_ = std::move(p);
+    config_ = mxm_program_config(program_);
     rows_ = rows;
     buffer_ = buffer;
     ready_ = true;
@@ -322,7 +337,7 @@ public:
         throw std::logic_error("MXM active context overflow");
       *it = {run, edge, 0, static_cast<std::uint32_t>(mxm_issue_count(run, rows_))};
     }
-    const auto c = mxm_program_config(program_);
+    const auto& c = config_;
     bool live = false;
     for (auto &slots : contexts_)
       for (auto &ctx : slots) {
@@ -370,6 +385,7 @@ private:
   };
   std::array<std::array<Context, hw::kIcuMxmMacroContextDepth>, 5> contexts_{};
   std::array<bool, 5> launch_{};
+  rtl::Config config_;
   std::vector<std::uint32_t> macro_words_;
   std::size_t cursor_{}, decoded_{};
   MxmProgram program_;

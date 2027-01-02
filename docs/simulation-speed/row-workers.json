@@ -1,0 +1,431 @@
+{
+  "format": "ftlpu.simbench.row-workers.v1",
+  "groups": [
+    {
+      "name": "base",
+      "mode": "full",
+      "host": "gpu02",
+      "runner": "5d72ff9b2cab5c0997049a7889b446acba0504dceb909d9aa7534cb96446c5e9",
+      "workers": [
+        {
+          "cpu": "3",
+          "jobs": [
+            0,
+            6,
+            12,
+            18
+          ]
+        },
+        {
+          "cpu": "4",
+          "jobs": [
+            1,
+            7,
+            13,
+            19
+          ]
+        },
+        {
+          "cpu": "5",
+          "jobs": [
+            2,
+            8,
+            14,
+            20
+          ]
+        },
+        {
+          "cpu": "6",
+          "jobs": [
+            3,
+            9,
+            15,
+            21
+          ]
+        },
+        {
+          "cpu": "7",
+          "jobs": [
+            4,
+            10,
+            16,
+            22
+          ]
+        },
+        {
+          "cpu": "24",
+          "jobs": [
+            5,
+            11,
+            17,
+            23
+          ]
+        }
+      ],
+      "peak": 6,
+      "begin": "2026-12-29T22:17:25.231871+00:00",
+      "end": "2026-12-30T06:49:27.173760+00:00",
+      "wall_sec": 30721.941889,
+      "aggregate_cps": 320.69486478417053,
+      "cpu_pct": 580.1964948830972,
+      "max_process_rss_kib": 968032,
+      "speedup": 1.0
+    },
+    {
+      "name": "base",
+      "mode": "off",
+      "host": "gpu02",
+      "runner": "5d72ff9b2cab5c0997049a7889b446acba0504dceb909d9aa7534cb96446c5e9",
+      "workers": [
+        {
+          "cpu": "8",
+          "jobs": [
+            0,
+            6,
+            12,
+            18
+          ]
+        },
+        {
+          "cpu": "9",
+          "jobs": [
+            1,
+            7,
+            13,
+            19
+          ]
+        },
+        {
+          "cpu": "10",
+          "jobs": [
+            2,
+            8,
+            14,
+            20
+          ]
+        },
+        {
+          "cpu": "11",
+          "jobs": [
+            3,
+            9,
+            15,
+            21
+          ]
+        },
+        {
+          "cpu": "26",
+          "jobs": [
+            4,
+            10,
+            16,
+            22
+          ]
+        },
+        {
+          "cpu": "27",
+          "jobs": [
+            5,
+            11,
+            17,
+            23
+          ]
+        }
+      ],
+      "peak": 6,
+      "begin": "2026-12-29T22:17:31.415003+00:00",
+      "end": "2026-12-30T06:16:29.505785+00:00",
+      "wall_sec": 28738.090782,
+      "aggregate_cps": 342.83310866882624,
+      "cpu_pct": 580.2557005785716,
+      "max_process_rss_kib": 964588,
+      "speedup": 1.0
+    },
+    {
+      "name": "portavx6",
+      "mode": "full",
+      "host": "gpu02",
+      "runner": "d5f8fb7b28b2c04db1b3fea0a342faa319ded41e8a608ee1cc85ddd2ea03a8c2",
+      "workers": [
+        {
+          "cpu": "3",
+          "jobs": [
+            0,
+            6,
+            12,
+            18
+          ]
+        },
+        {
+          "cpu": "4",
+          "jobs": [
+            1,
+            7,
+            13,
+            19
+          ]
+        },
+        {
+          "cpu": "5",
+          "jobs": [
+            2,
+            8,
+            14,
+            20
+          ]
+        },
+        {
+          "cpu": "6",
+          "jobs": [
+            3,
+            9,
+            15,
+            21
+          ]
+        },
+        {
+          "cpu": "7",
+          "jobs": [
+            4,
+            10,
+            16,
+            22
+          ]
+        },
+        {
+          "cpu": "24",
+          "jobs": [
+            5,
+            11,
+            17,
+            23
+          ]
+        }
+      ],
+      "peak": 6,
+      "begin": "2027-01-02T06:32:19.910662+00:00",
+      "end": "2027-01-02T06:42:40.694921+00:00",
+      "wall_sec": 620.784259,
+      "aggregate_cps": 15870.842176106144,
+      "cpu_pct": 563.1312246272662,
+      "max_process_rss_kib": 961180,
+      "speedup": 49.48891896596882
+    },
+    {
+      "name": "portavx6",
+      "mode": "off",
+      "host": "gpu02",
+      "runner": "d5f8fb7b28b2c04db1b3fea0a342faa319ded41e8a608ee1cc85ddd2ea03a8c2",
+      "workers": [
+        {
+          "cpu": "8",
+          "jobs": [
+            0,
+            6,
+            12,
+            18
+          ]
+        },
+        {
+          "cpu": "9",
+          "jobs": [
+            1,
+            7,
+            13,
+            19
+          ]
+        },
+        {
+          "cpu": "10",
+          "jobs": [
+            2,
+            8,
+            14,
+            20
+          ]
+        },
+        {
+          "cpu": "11",
+          "jobs": [
+            3,
+            9,
+            15,
+            21
+          ]
+        },
+        {
+          "cpu": "26",
+          "jobs": [
+            4,
+            10,
+            16,
+            22
+          ]
+        },
+        {
+          "cpu": "27",
+          "jobs": [
+            5,
+            11,
+            17,
+            23
+          ]
+        }
+      ],
+      "peak": 6,
+      "begin": "2027-01-02T06:32:19.908775+00:00",
+      "end": "2027-01-02T06:42:26.435611+00:00",
+      "wall_sec": 606.526836,
+      "aggregate_cps": 16243.912742551758,
+      "cpu_pct": 537.6382060034686,
+      "max_process_rss_kib": 958472,
+      "speedup": 47.38140025514056
+    }
+  ],
+  "sources": [
+    {
+      "name": "base",
+      "mode": "full",
+      "logs": [
+        {
+          "file": "rows-base-full-0.log",
+          "sha256": "45b89656b24c3bc5472868c8ab41abadab376496f42c5f7f116cf8b37798cfb2",
+          "text": "2026-12-29T22:17:25.231871+00:00 0 full begin\n2026-12-30T00:23:31.334525+00:00 0 pass {'seconds': 7566.0, 'user': 7562.72, 'system': 3.14, 'cpu_pct': 100.0, 'voluntary': 1578, 'involuntary': 15540, 'rss_kib': 968032}\n2026-12-30T00:23:31.340590+00:00 6 full begin\n2026-12-30T02:32:29.198689+00:00 6 pass {'seconds': 7737.0, 'user': 7732.55, 'system': 4.12, 'cpu_pct': 100.0, 'voluntary': 1136, 'involuntary': 18970, 'rss_kib': 967948}\n2026-12-30T02:32:29.204874+00:00 12 full begin\n2026-12-30T04:43:04.305064+00:00 12 pass {'seconds': 7835.0, 'user': 7592.82, 'system': 14.86, 'cpu_pct': 97.1, 'voluntary': 1574, 'involuntary': 57320, 'rss_kib': 967592}\n2026-12-30T04:43:04.310104+00:00 18 full begin\n2026-12-30T06:49:27.173760+00:00 18 pass {'seconds': 7582.0, 'user': 7531.96, 'system': 50.63, 'cpu_pct': 100.01, 'voluntary': 1186, 'involuntary': 15767, 'rss_kib': 967540}\n"
+        },
+        {
+          "file": "rows-base-full-1.log",
+          "sha256": "0cbb0ead87059eb8fb4931b059264ef4a6b4dcc80d2435d901fc998812d11ac8",
+          "text": "2026-12-29T22:17:26.232175+00:00 1 full begin\n2026-12-30T00:21:48.853543+00:00 1 pass {'seconds': 7462.0, 'user': 7459.49, 'system': 3.04, 'cpu_pct': 100.01, 'voluntary': 1325, 'involuntary': 10255, 'rss_kib': 967856}\n2026-12-30T00:21:48.859405+00:00 7 full begin\n2026-12-30T02:29:26.913107+00:00 7 pass {'seconds': 7658.0, 'user': 7653.85, 'system': 4.06, 'cpu_pct': 100.0, 'voluntary': 1444, 'involuntary': 10453, 'rss_kib': 967924}\n2026-12-30T02:29:26.918070+00:00 13 full begin\n2026-12-30T04:39:38.111033+00:00 13 pass {'seconds': 7811.0, 'user': 7540.38, 'system': 49.34, 'cpu_pct': 97.17, 'voluntary': 1116, 'involuntary': 51073, 'rss_kib': 967440}\n2026-12-30T04:39:38.116302+00:00 19 full begin\n2026-12-30T06:44:21.150239+00:00 19 pass {'seconds': 7482.0, 'user': 7435.24, 'system': 47.64, 'cpu_pct': 100.01, 'voluntary': 1424, 'involuntary': 9633, 'rss_kib': 967508}\n"
+        },
+        {
+          "file": "rows-base-full-2.log",
+          "sha256": "f34c866cbae6ec034c258f097693bc7684c954baa972f812a292021524e2d4be",
+          "text": "2026-12-29T22:17:27.335950+00:00 2 full begin\n2026-12-30T00:21:35.287991+00:00 2 pass {'seconds': 7447.0, 'user': 7444.88, 'system': 3.01, 'cpu_pct': 100.01, 'voluntary': 1305, 'involuntary': 9185, 'rss_kib': 968016}\n2026-12-30T00:21:35.293307+00:00 8 full begin\n2026-12-30T02:28:31.837137+00:00 8 pass {'seconds': 7616.0, 'user': 7612.48, 'system': 3.94, 'cpu_pct': 100.01, 'voluntary': 1466, 'involuntary': 9235, 'rss_kib': 967972}\n2026-12-30T02:28:31.842227+00:00 14 full begin\n2026-12-30T04:38:10.339903+00:00 14 pass {'seconds': 7778.0, 'user': 7512.68, 'system': 49.3, 'cpu_pct': 97.22, 'voluntary': 1438, 'involuntary': 56963, 'rss_kib': 967660}\n2026-12-30T04:38:10.345130+00:00 20 full begin\n2026-12-30T06:42:54.223399+00:00 20 pass {'seconds': 7483.0, 'user': 7436.09, 'system': 47.65, 'cpu_pct': 100.01, 'voluntary': 1275, 'involuntary': 8966, 'rss_kib': 967616}\n"
+        },
+        {
+          "file": "rows-base-full-3.log",
+          "sha256": "3cd7d0cfd4129383dbd0ba5da757008247c6dcfe747174b04014a235b03cf742",
+          "text": "2026-12-29T22:17:28.373199+00:00 3 full begin\n2026-12-30T00:21:17.286708+00:00 3 pass {'seconds': 7428.0, 'user': 7426.03, 'system': 2.81, 'cpu_pct': 100.01, 'voluntary': 1542, 'involuntary': 9242, 'rss_kib': 967996}\n2026-12-30T00:21:17.294683+00:00 9 full begin\n2026-12-30T02:27:56.585646+00:00 9 pass {'seconds': 7599.0, 'user': 7595.12, 'system': 4.03, 'cpu_pct': 100.0, 'voluntary': 1184, 'involuntary': 9192, 'rss_kib': 967896}\n2026-12-30T02:27:56.590684+00:00 15 full begin\n2026-12-30T04:37:22.739952+00:00 15 pass {'seconds': 7766.0, 'user': 7499.76, 'system': 51.72, 'cpu_pct': 97.24, 'voluntary': 1582, 'involuntary': 116637, 'rss_kib': 967456}\n2026-12-30T04:37:22.745300+00:00 21 full begin\n2026-12-30T06:41:26.709335+00:00 21 pass {'seconds': 7443.0, 'user': 7396.29, 'system': 47.56, 'cpu_pct': 100.01, 'voluntary': 1093, 'involuntary': 9248, 'rss_kib': 967416}\n"
+        },
+        {
+          "file": "rows-base-full-4.log",
+          "sha256": "4c33dbd6f266a9ba7828db908b5d7cee538cf75a3b55e9e229db5d9c46875824",
+          "text": "2026-12-29T22:17:29.415305+00:00 4 full begin\n2026-12-30T00:19:38.225671+00:00 4 pass {'seconds': 7328.0, 'user': 7326.25, 'system': 2.45, 'cpu_pct': 100.01, 'voluntary': 1650, 'involuntary': 9048, 'rss_kib': 967836}\n2026-12-30T00:19:38.231538+00:00 10 full begin\n2026-12-30T02:25:13.647593+00:00 10 pass {'seconds': 7535.0, 'user': 7531.97, 'system': 3.3, 'cpu_pct': 100.0, 'voluntary': 1342, 'involuntary': 9101, 'rss_kib': 967744}\n2026-12-30T02:25:13.652657+00:00 16 full begin\n2026-12-30T04:34:44.530386+00:00 16 pass {'seconds': 7770.0, 'user': 7476.05, 'system': 45.98, 'cpu_pct': 96.81, 'voluntary': 1556, 'involuntary': 53728, 'rss_kib': 967384}\n2026-12-30T04:34:44.535477+00:00 22 full begin\n2026-12-30T06:39:32.960025+00:00 22 pass {'seconds': 7488.0, 'user': 7440.39, 'system': 47.93, 'cpu_pct': 100.0, 'voluntary': 1353, 'involuntary': 9030, 'rss_kib': 967620}\n"
+        },
+        {
+          "file": "rows-base-full-5.log",
+          "sha256": "3baa0b448db06a2024a23b78b00952311a0d6ae57e8edea3586c516e98412dd1",
+          "text": "2026-12-29T22:17:30.453895+00:00 5 full begin\n2026-12-30T00:19:04.203141+00:00 5 pass {'seconds': 7293.0, 'user': 7259.39, 'system': 34.02, 'cpu_pct': 100.01, 'voluntary': 1131, 'involuntary': 22449, 'rss_kib': 967772}\n2026-12-30T00:19:04.208872+00:00 11 full begin\n2026-12-30T02:17:53.655549+00:00 11 pass {'seconds': 7129.0, 'user': 7085.82, 'system': 43.09, 'cpu_pct': 100.0, 'voluntary': 1894, 'involuntary': 20117, 'rss_kib': 967496}\n2026-12-30T02:17:53.660342+00:00 17 full begin\n2026-12-30T04:13:39.224398+00:00 17 pass {'seconds': 6945.0, 'user': 6931.54, 'system': 5.08, 'cpu_pct': 99.88, 'voluntary': 1676, 'involuntary': 39976, 'rss_kib': 967736}\n2026-12-30T04:13:39.229237+00:00 23 full begin\n2026-12-30T05:56:55.098161+00:00 23 pass {'seconds': 6195.0, 'user': 6154.76, 'system': 40.42, 'cpu_pct': 100.0, 'voluntary': 1167, 'involuntary': 21634, 'rss_kib': 960436}\n"
+        }
+      ]
+    },
+    {
+      "name": "base",
+      "mode": "off",
+      "logs": [
+        {
+          "file": "rows-base-off-0.log",
+          "sha256": "2ce39c6a542a1b495f701dc90857bef50f00eba1ba8c1b35434a672cf20b728c",
+          "text": "2026-12-29T22:17:31.415003+00:00 0 off begin\n2026-12-30T00:15:09.299117+00:00 0 pass {'seconds': 7057.0, 'user': 7054.99, 'system': 2.92, 'cpu_pct': 100.01, 'voluntary': 405, 'involuntary': 4477, 'rss_kib': 964256}\n2026-12-30T00:15:09.304850+00:00 6 off begin\n2026-12-30T02:12:20.522424+00:00 6 pass {'seconds': 7031.0, 'user': 7027.93, 'system': 3.28, 'cpu_pct': 100.0, 'voluntary': 672, 'involuntary': 3233, 'rss_kib': 964488}\n2026-12-30T02:12:20.527198+00:00 12 off begin\n2026-12-30T04:17:03.746286+00:00 12 pass {'seconds': 7483.0, 'user': 7167.13, 'system': 3.19, 'cpu_pct': 95.82, 'voluntary': 567, 'involuntary': 57519, 'rss_kib': 964372}\n2026-12-30T04:17:03.751175+00:00 18 off begin\n2026-12-30T06:16:29.505785+00:00 18 pass {'seconds': 7165.0, 'user': 7119.99, 'system': 45.76, 'cpu_pct': 100.01, 'voluntary': 588, 'involuntary': 2954, 'rss_kib': 964128}\n"
+        },
+        {
+          "file": "rows-base-off-1.log",
+          "sha256": "d59c4d88ed0c66abca8f1575ce87e076a2645e2778967402662a0c1431f160e6",
+          "text": "2026-12-29T22:17:32.461978+00:00 1 off begin\n2026-12-30T00:14:27.741253+00:00 1 pass {'seconds': 7015.0, 'user': 7012.29, 'system': 2.98, 'cpu_pct': 100.0, 'voluntary': 506, 'involuntary': 6333, 'rss_kib': 964532}\n2026-12-30T00:14:27.749465+00:00 7 off begin\n2026-12-30T02:10:56.739195+00:00 7 pass {'seconds': 6988.0, 'user': 6986.23, 'system': 2.76, 'cpu_pct': 100.01, 'voluntary': 667, 'involuntary': 3117, 'rss_kib': 964372}\n2026-12-30T02:10:56.744108+00:00 13 off begin\n2026-12-30T04:15:25.520862+00:00 13 pass {'seconds': 7468.0, 'user': 7148.2, 'system': 46.27, 'cpu_pct': 96.34, 'voluntary': 444, 'involuntary': 50767, 'rss_kib': 964000}\n2026-12-30T04:15:25.525858+00:00 19 off begin\n2026-12-30T06:14:18.812415+00:00 19 pass {'seconds': 7133.0, 'user': 7087.68, 'system': 45.63, 'cpu_pct': 100.0, 'voluntary': 466, 'involuntary': 2916, 'rss_kib': 964080}\n"
+        },
+        {
+          "file": "rows-base-off-2.log",
+          "sha256": "bbf130bcab70f727fc7f718b0d8379b2f18a7c10227b4336c865de4600453819",
+          "text": "2026-12-29T22:17:33.556535+00:00 2 off begin\n2026-12-30T00:14:30.825119+00:00 2 pass {'seconds': 7017.0, 'user': 7013.25, 'system': 3.56, 'cpu_pct': 100.0, 'voluntary': 520, 'involuntary': 15132, 'rss_kib': 964588}\n2026-12-30T00:14:30.830619+00:00 8 off begin\n2026-12-30T02:10:38.996543+00:00 8 pass {'seconds': 6968.0, 'user': 6964.49, 'system': 3.2, 'cpu_pct': 100.0, 'voluntary': 561, 'involuntary': 11707, 'rss_kib': 964576}\n2026-12-30T02:10:39.001477+00:00 14 off begin\n2026-12-30T04:14:54.404184+00:00 14 pass {'seconds': 7455.0, 'user': 7143.39, 'system': 36.47, 'cpu_pct': 96.31, 'voluntary': 674, 'involuntary': 54629, 'rss_kib': 964032}\n2026-12-30T04:14:54.409486+00:00 20 off begin\n2026-12-30T06:13:20.144364+00:00 20 pass {'seconds': 7105.0, 'user': 7065.06, 'system': 40.7, 'cpu_pct': 100.01, 'voluntary': 342, 'involuntary': 2986, 'rss_kib': 964080}\n"
+        },
+        {
+          "file": "rows-base-off-3.log",
+          "sha256": "63413735c643eabb69c4a8b541ede75b508e444bb8165bf642915fd2b71e6c9e",
+          "text": "2026-12-29T22:17:34.558374+00:00 3 off begin\n2026-12-30T00:15:12.201911+00:00 3 pass {'seconds': 7057.0, 'user': 7052.87, 'system': 4.01, 'cpu_pct': 100.0, 'voluntary': 554, 'involuntary': 22895, 'rss_kib': 964564}\n2026-12-30T00:15:12.207788+00:00 9 off begin\n2026-12-30T02:12:15.249086+00:00 9 pass {'seconds': 7023.0, 'user': 7018.28, 'system': 4.03, 'cpu_pct': 99.99, 'voluntary': 662, 'involuntary': 19075, 'rss_kib': 964484}\n2026-12-30T02:12:15.253988+00:00 15 off begin\n2026-12-30T04:14:59.888104+00:00 15 pass {'seconds': 7364.0, 'user': 7120.87, 'system': 4.66, 'cpu_pct': 96.76, 'voluntary': 659, 'involuntary': 73403, 'rss_kib': 964104}\n2026-12-30T04:14:59.893180+00:00 21 off begin\n2026-12-30T06:14:16.080210+00:00 21 pass {'seconds': 7156.0, 'user': 7104.1, 'system': 48.12, 'cpu_pct': 99.95, 'voluntary': 282, 'involuntary': 55114, 'rss_kib': 964088}\n"
+        },
+        {
+          "file": "rows-base-off-4.log",
+          "sha256": "80790d7f3f6f8a49082db95ebcf93655c7c561d351feec6a17691293a24c8ee6",
+          "text": "2026-12-29T22:17:35.648298+00:00 4 off begin\n2026-12-30T00:14:32.799924+00:00 4 pass {'seconds': 7017.0, 'user': 6971.09, 'system': 45.19, 'cpu_pct': 99.99, 'voluntary': 657, 'involuntary': 6530, 'rss_kib': 964308}\n2026-12-30T00:14:32.805276+00:00 10 off begin\n2026-12-30T02:07:50.615483+00:00 10 pass {'seconds': 6797.0, 'user': 6754.59, 'system': 43.27, 'cpu_pct': 100.01, 'voluntary': 514, 'involuntary': 2789, 'rss_kib': 964128}\n2026-12-30T02:07:50.619893+00:00 16 off begin\n2026-12-30T03:59:12.688988+00:00 16 pass {'seconds': 6682.0, 'user': 6632.05, 'system': 33.47, 'cpu_pct': 99.75, 'voluntary': 587, 'involuntary': 48590, 'rss_kib': 964072}\n2026-12-30T03:59:12.693471+00:00 22 off begin\n2026-12-30T05:50:45.746733+00:00 22 pass {'seconds': 6692.0, 'user': 6649.66, 'system': 43.24, 'cpu_pct': 100.01, 'voluntary': 638, 'involuntary': 6318, 'rss_kib': 964004}\n"
+        },
+        {
+          "file": "rows-base-off-5.log",
+          "sha256": "fa03cb5e3b3b404d9bc8cb453396374899e4d514a692e7571e64641ecdc19b1e",
+          "text": "2026-12-29T22:17:36.510648+00:00 5 off begin\n2026-12-30T00:13:29.169239+00:00 5 pass {'seconds': 6952.0, 'user': 6907.27, 'system': 44.9, 'cpu_pct': 100.0, 'voluntary': 663, 'involuntary': 8021, 'rss_kib': 964188}\n2026-12-30T00:13:29.175011+00:00 11 off begin\n2026-12-30T02:06:02.869052+00:00 11 pass {'seconds': 6753.0, 'user': 6710.03, 'system': 43.22, 'cpu_pct': 100.0, 'voluntary': 794, 'involuntary': 5900, 'rss_kib': 964188}\n2026-12-30T02:06:02.873628+00:00 17 off begin\n2026-12-30T03:56:16.795054+00:00 17 pass {'seconds': 6613.0, 'user': 6595.64, 'system': 3.57, 'cpu_pct': 99.79, 'voluntary': 589, 'involuntary': 17142, 'rss_kib': 964132}\n2026-12-30T03:56:16.800532+00:00 23 off begin\n2026-12-30T05:34:30.220075+00:00 23 pass {'seconds': 5893.0, 'user': 5890.24, 'system': 2.69, 'cpu_pct': 100.0, 'voluntary': 732, 'involuntary': 7628, 'rss_kib': 957496}\n"
+        }
+      ]
+    },
+    {
+      "name": "portavx6",
+      "mode": "full",
+      "logs": [
+        {
+          "file": "rows-portavx6-full-0.log",
+          "sha256": "826a6562627ed23b839903fb7b4c756d785b03de224d18d2fbb88d1813ce9804",
+          "text": "2027-01-02T06:32:19.912743+00:00 0 full begin\n2027-01-02T06:34:55.135237+00:00 0 pass {'seconds': 155.17, 'user': 153.74, 'system': 1.33, 'cpu_pct': 99.94, 'voluntary': 841, 'involuntary': 372, 'rss_kib': 960808}\n2027-01-02T06:34:55.141390+00:00 6 full begin\n2027-01-02T06:37:30.211287+00:00 6 pass {'seconds': 155.02, 'user': 152.99, 'system': 1.93, 'cpu_pct': 99.94, 'voluntary': 1347, 'involuntary': 319, 'rss_kib': 960900}\n2027-01-02T06:37:30.216326+00:00 12 full begin\n2027-01-02T06:40:05.418745+00:00 12 pass {'seconds': 155.15, 'user': 153.13, 'system': 1.92, 'cpu_pct': 99.94, 'voluntary': 1369, 'involuntary': 377, 'rss_kib': 960952}\n2027-01-02T06:40:05.423843+00:00 18 full begin\n2027-01-02T06:42:35.414712+00:00 18 pass {'seconds': 149.94, 'user': 147.92, 'system': 1.91, 'cpu_pct': 99.93, 'voluntary': 1331, 'involuntary': 513, 'rss_kib': 960932}\n"
+        },
+        {
+          "file": "rows-portavx6-full-1.log",
+          "sha256": "3a7962d4c7ecb3eeed1979b549506226e76e54c442b1bd1e1e4a381f67d545c1",
+          "text": "2027-01-02T06:32:19.910662+00:00 1 full begin\n2027-01-02T06:34:57.443808+00:00 1 pass {'seconds': 157.48, 'user': 156.2, 'system': 1.19, 'cpu_pct': 99.94, 'voluntary': 1244, 'involuntary': 228, 'rss_kib': 961148}\n2027-01-02T06:34:57.449939+00:00 7 full begin\n2027-01-02T06:37:34.055415+00:00 7 pass {'seconds': 156.55, 'user': 154.56, 'system': 1.9, 'cpu_pct': 99.94, 'voluntary': 1247, 'involuntary': 219, 'rss_kib': 960976}\n2027-01-02T06:37:34.060671+00:00 13 full begin\n2027-01-02T06:40:10.622353+00:00 13 pass {'seconds': 156.51, 'user': 154.51, 'system': 1.91, 'cpu_pct': 99.94, 'voluntary': 1145, 'involuntary': 220, 'rss_kib': 960988}\n2027-01-02T06:40:10.627364+00:00 19 full begin\n2027-01-02T06:42:40.694921+00:00 19 pass {'seconds': 150.01, 'user': 148.15, 'system': 1.77, 'cpu_pct': 99.94, 'voluntary': 868, 'involuntary': 236, 'rss_kib': 960980}\n"
+        },
+        {
+          "file": "rows-portavx6-full-2.log",
+          "sha256": "5b342885b2068486ced80e748b651cc4584fdace429d859467a3089ceeb5864f",
+          "text": "2027-01-02T06:32:19.917738+00:00 2 full begin\n2027-01-02T06:34:56.378155+00:00 2 pass {'seconds': 156.41, 'user': 155.03, 'system': 1.29, 'cpu_pct': 99.94, 'voluntary': 1435, 'involuntary': 224, 'rss_kib': 960956}\n2027-01-02T06:34:56.384004+00:00 8 full begin\n2027-01-02T06:37:33.070443+00:00 8 pass {'seconds': 156.64, 'user': 154.64, 'system': 1.91, 'cpu_pct': 99.94, 'voluntary': 1465, 'involuntary': 216, 'rss_kib': 960936}\n2027-01-02T06:37:33.075713+00:00 14 full begin\n2027-01-02T06:40:09.070069+00:00 14 pass {'seconds': 155.94, 'user': 154.02, 'system': 1.83, 'cpu_pct': 99.94, 'voluntary': 1065, 'involuntary': 208, 'rss_kib': 960872}\n2027-01-02T06:40:09.074710+00:00 20 full begin\n2027-01-02T06:42:38.837839+00:00 20 pass {'seconds': 149.72, 'user': 147.66, 'system': 1.93, 'cpu_pct': 99.91, 'voluntary': 1473, 'involuntary': 201, 'rss_kib': 960984}\n"
+        },
+        {
+          "file": "rows-portavx6-full-3.log",
+          "sha256": "e9505b37713d598168ce14681163efccc85174e8ce4ef80c93d499baf89bee21",
+          "text": "2027-01-02T06:32:19.912365+00:00 3 full begin\n2027-01-02T06:34:53.059122+00:00 3 pass {'seconds': 153.11, 'user': 151.73, 'system': 1.29, 'cpu_pct': 99.94, 'voluntary': 1363, 'involuntary': 220, 'rss_kib': 961004}\n2027-01-02T06:34:53.064928+00:00 9 full begin\n2027-01-02T06:37:26.335289+00:00 9 pass {'seconds': 153.23, 'user': 151.2, 'system': 1.94, 'cpu_pct': 99.94, 'voluntary': 1418, 'involuntary': 212, 'rss_kib': 960988}\n2027-01-02T06:37:26.339968+00:00 15 full begin\n2027-01-02T06:39:58.694228+00:00 15 pass {'seconds': 152.32, 'user': 150.34, 'system': 1.88, 'cpu_pct': 99.93, 'voluntary': 1376, 'involuntary': 212, 'rss_kib': 961180}\n2027-01-02T06:39:58.699229+00:00 21 full begin\n2027-01-02T06:42:29.275353+00:00 21 pass {'seconds': 150.54, 'user': 148.54, 'system': 1.88, 'cpu_pct': 99.92, 'voluntary': 1346, 'involuntary': 279, 'rss_kib': 961024}\n"
+        },
+        {
+          "file": "rows-portavx6-full-4.log",
+          "sha256": "c9d028899c9637409bb531141b72cb3a565a74aab2b504691d25ce9a084c43b7",
+          "text": "2027-01-02T06:32:19.929733+00:00 4 full begin\n2027-01-02T06:34:52.852061+00:00 4 pass {'seconds': 152.87, 'user': 151.46, 'system': 1.32, 'cpu_pct': 99.94, 'voluntary': 1483, 'involuntary': 225, 'rss_kib': 961036}\n2027-01-02T06:34:52.860148+00:00 10 full begin\n2027-01-02T06:37:25.156481+00:00 10 pass {'seconds': 152.22, 'user': 150.31, 'system': 1.82, 'cpu_pct': 99.94, 'voluntary': 1267, 'involuntary': 211, 'rss_kib': 961044}\n2027-01-02T06:37:25.161782+00:00 16 full begin\n2027-01-02T06:39:57.841105+00:00 16 pass {'seconds': 152.63, 'user': 150.71, 'system': 1.82, 'cpu_pct': 99.93, 'voluntary': 1341, 'involuntary': 206, 'rss_kib': 961036}\n2027-01-02T06:39:57.846298+00:00 22 full begin\n2027-01-02T06:42:28.203068+00:00 22 pass {'seconds': 150.3, 'user': 148.34, 'system': 1.85, 'cpu_pct': 99.93, 'voluntary': 1542, 'involuntary': 200, 'rss_kib': 961108}\n"
+        },
+        {
+          "file": "rows-portavx6-full-5.log",
+          "sha256": "45e3da1c2ab6aa5e8c0f59798b456caefd7a3b59ba7acae48eee01ca5a9859ec",
+          "text": "2027-01-02T06:32:19.918765+00:00 5 full begin\n2027-01-02T06:34:09.446233+00:00 5 pass {'seconds': 109.47, 'user': 107.66, 'system': 1.72, 'cpu_pct': 99.92, 'voluntary': 1504, 'involuntary': 340, 'rss_kib': 960952}\n2027-01-02T06:34:09.452548+00:00 11 full begin\n2027-01-02T06:35:58.737058+00:00 11 pass {'seconds': 109.23, 'user': 107.53, 'system': 1.61, 'cpu_pct': 99.92, 'voluntary': 1516, 'involuntary': 405, 'rss_kib': 961164}\n2027-01-02T06:35:58.742370+00:00 17 full begin\n2027-01-02T06:37:48.107718+00:00 17 pass {'seconds': 109.31, 'user': 107.55, 'system': 1.66, 'cpu_pct': 99.91, 'voluntary': 1279, 'involuntary': 396, 'rss_kib': 961012}\n2027-01-02T06:37:48.114358+00:00 23 full begin\n2027-01-02T06:39:26.555099+00:00 23 pass {'seconds': 98.39, 'user': 96.44, 'system': 1.86, 'cpu_pct': 99.91, 'voluntary': 1693, 'involuntary': 364, 'rss_kib': 955160}\n"
+        }
+      ]
+    },
+    {
+      "name": "portavx6",
+      "mode": "off",
+      "logs": [
+        {
+          "file": "rows-portavx6-off-0.log",
+          "sha256": "035ec25681326aefaf7be0d47ed5224e9cc51f575cae2cf5d8e5d99109b30f08",
+          "text": "2027-01-02T06:32:19.914684+00:00 0 off begin\n2027-01-02T06:34:51.620480+00:00 0 pass {'seconds': 151.67, 'user': 150.52, 'system': 1.11, 'cpu_pct': 99.97, 'voluntary': 549, 'involuntary': 215, 'rss_kib': 958392}\n2027-01-02T06:34:51.626441+00:00 6 off begin\n2027-01-02T06:37:23.589775+00:00 6 pass {'seconds': 151.93, 'user': 150.03, 'system': 1.85, 'cpu_pct': 99.97, 'voluntary': 546, 'involuntary': 193, 'rss_kib': 958008}\n2027-01-02T06:37:23.594852+00:00 12 off begin\n2027-01-02T06:39:55.539271+00:00 12 pass {'seconds': 151.91, 'user': 149.94, 'system': 1.93, 'cpu_pct': 99.97, 'voluntary': 540, 'involuntary': 174, 'rss_kib': 958300}\n2027-01-02T06:39:55.544174+00:00 18 off begin\n2027-01-02T06:42:26.435611+00:00 18 pass {'seconds': 150.85, 'user': 148.96, 'system': 1.85, 'cpu_pct': 99.97, 'voluntary': 570, 'involuntary': 177, 'rss_kib': 958472}\n"
+        },
+        {
+          "file": "rows-portavx6-off-1.log",
+          "sha256": "d1fbe0dcbd4fc1e2bc9da8cba45e1faf59085b7b3ab26e8d51ff400617ede986",
+          "text": "2027-01-02T06:32:19.912303+00:00 1 off begin\n2027-01-02T06:34:50.803239+00:00 1 pass {'seconds': 150.84, 'user': 149.73, 'system': 1.07, 'cpu_pct': 99.97, 'voluntary': 550, 'involuntary': 213, 'rss_kib': 958276}\n2027-01-02T06:34:50.809251+00:00 7 off begin\n2027-01-02T06:37:21.341777+00:00 7 pass {'seconds': 150.48, 'user': 148.65, 'system': 1.8, 'cpu_pct': 99.98, 'voluntary': 547, 'involuntary': 192, 'rss_kib': 958300}\n2027-01-02T06:37:21.346717+00:00 13 off begin\n2027-01-02T06:39:51.568044+00:00 13 pass {'seconds': 150.17, 'user': 148.33, 'system': 1.8, 'cpu_pct': 99.97, 'voluntary': 565, 'involuntary': 170, 'rss_kib': 958264}\n2027-01-02T06:39:51.573431+00:00 19 off begin\n2027-01-02T06:42:21.154411+00:00 19 pass {'seconds': 149.53, 'user': 147.63, 'system': 1.86, 'cpu_pct': 99.97, 'voluntary': 343, 'involuntary': 175, 'rss_kib': 958288}\n"
+        },
+        {
+          "file": "rows-portavx6-off-2.log",
+          "sha256": "d7b9278ec1c72cfd4b89fad9ec73e17a233e4f3a8c6deb2e70a65a7a5076999b",
+          "text": "2027-01-02T06:32:19.913276+00:00 2 off begin\n2027-01-02T06:34:48.307929+00:00 2 pass {'seconds': 148.34, 'user': 147.23, 'system': 1.08, 'cpu_pct': 99.98, 'voluntary': 559, 'involuntary': 203, 'rss_kib': 958132}\n2027-01-02T06:34:48.313972+00:00 8 off begin\n2027-01-02T06:37:16.459241+00:00 8 pass {'seconds': 148.09, 'user': 146.25, 'system': 1.8, 'cpu_pct': 99.97, 'voluntary': 566, 'involuntary': 188, 'rss_kib': 958252}\n2027-01-02T06:37:16.464475+00:00 14 off begin\n2027-01-02T06:39:44.097852+00:00 14 pass {'seconds': 147.58, 'user': 145.81, 'system': 1.68, 'cpu_pct': 99.94, 'voluntary': 678, 'involuntary': 174, 'rss_kib': 958096}\n2027-01-02T06:39:44.102740+00:00 20 off begin\n2027-01-02T06:42:11.670913+00:00 20 pass {'seconds': 147.52, 'user': 145.68, 'system': 1.77, 'cpu_pct': 99.95, 'voluntary': 644, 'involuntary': 171, 'rss_kib': 958092}\n"
+        },
+        {
+          "file": "rows-portavx6-off-3.log",
+          "sha256": "f79304d0e9f7c0b74f5e2d7f30ec982ce2554e82f8011ce4619db3db2aba6628",
+          "text": "2027-01-02T06:32:19.911225+00:00 3 off begin\n2027-01-02T06:34:49.682430+00:00 3 pass {'seconds': 149.72, 'user': 148.39, 'system': 1.29, 'cpu_pct': 99.97, 'voluntary': 323, 'involuntary': 207, 'rss_kib': 958048}\n2027-01-02T06:34:49.688459+00:00 9 off begin\n2027-01-02T06:37:19.438541+00:00 9 pass {'seconds': 149.7, 'user': 147.96, 'system': 1.7, 'cpu_pct': 99.97, 'voluntary': 557, 'involuntary': 226, 'rss_kib': 958340}\n2027-01-02T06:37:19.443312+00:00 15 off begin\n2027-01-02T06:39:48.791973+00:00 15 pass {'seconds': 149.3, 'user': 147.43, 'system': 1.83, 'cpu_pct': 99.97, 'voluntary': 515, 'involuntary': 176, 'rss_kib': 958204}\n2027-01-02T06:39:48.797304+00:00 21 off begin\n2027-01-02T06:42:17.823221+00:00 21 pass {'seconds': 148.97, 'user': 147.17, 'system': 1.77, 'cpu_pct': 99.98, 'voluntary': 401, 'involuntary': 182, 'rss_kib': 958200}\n"
+        },
+        {
+          "file": "rows-portavx6-off-4.log",
+          "sha256": "ca3d2735d3e5e217ebe7cd636c417fe91f64340b7c7b4194c0afece45215034a",
+          "text": "2027-01-02T06:32:19.908775+00:00 4 off begin\n2027-01-02T06:34:10.031089+00:00 4 pass {'seconds': 110.07, 'user': 108.42, 'system': 1.62, 'cpu_pct': 99.97, 'voluntary': 654, 'involuntary': 129, 'rss_kib': 958176}\n2027-01-02T06:34:10.036968+00:00 10 off begin\n2027-01-02T06:36:00.083620+00:00 10 pass {'seconds': 110.01, 'user': 108.45, 'system': 1.52, 'cpu_pct': 99.96, 'voluntary': 674, 'involuntary': 145, 'rss_kib': 958184}\n2027-01-02T06:36:00.088322+00:00 16 off begin\n2027-01-02T06:37:50.085712+00:00 16 pass {'seconds': 109.96, 'user': 108.35, 'system': 1.58, 'cpu_pct': 99.97, 'voluntary': 648, 'involuntary': 138, 'rss_kib': 958368}\n2027-01-02T06:37:50.090771+00:00 22 off begin\n2027-01-02T06:39:39.647515+00:00 22 pass {'seconds': 109.52, 'user': 107.86, 'system': 1.62, 'cpu_pct': 99.96, 'voluntary': 502, 'involuntary': 150, 'rss_kib': 958328}\n"
+        },
+        {
+          "file": "rows-portavx6-off-5.log",
+          "sha256": "52169760f7a2b3beea693ed66c826b11eb864c50accf1e06aa9cd379f1637343",
+          "text": "2027-01-02T06:32:19.909855+00:00 5 off begin\n2027-01-02T06:34:09.304336+00:00 5 pass {'seconds': 109.34, 'user': 107.71, 'system': 1.58, 'cpu_pct': 99.95, 'voluntary': 584, 'involuntary': 164, 'rss_kib': 958416}\n2027-01-02T06:34:09.309797+00:00 11 off begin\n2027-01-02T06:35:58.602178+00:00 11 pass {'seconds': 109.24, 'user': 107.66, 'system': 1.5, 'cpu_pct': 99.93, 'voluntary': 787, 'involuntary': 164, 'rss_kib': 958216}\n2027-01-02T06:35:58.606448+00:00 17 off begin\n2027-01-02T06:37:48.052970+00:00 17 pass {'seconds': 109.39, 'user': 107.75, 'system': 1.59, 'cpu_pct': 99.95, 'voluntary': 660, 'involuntary': 153, 'rss_kib': 958072}\n2027-01-02T06:37:48.057839+00:00 23 off begin\n2027-01-02T06:39:25.986881+00:00 23 pass {'seconds': 97.88, 'user': 96.36, 'system': 1.45, 'cpu_pct': 99.93, 'voluntary': 725, 'involuntary': 142, 'rss_kib': 952388}\n"
+        }
+      ]
+    }
+  ]
+}

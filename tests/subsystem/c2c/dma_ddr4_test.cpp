@@ -79,9 +79,10 @@ void test_ddr4_transfers_one_beat_per_cycle()
         require(partial.payload[tile][lane] == expected_byte,
             "DDR4 write did not commit exactly one beat");
     }
-    ddr4.tick();
-    ddr4.tick();
-    ddr4.tick();
+    for (std::size_t offset=8; offset<hw::kPhysicalVectorBytes; offset+=8) {
+        require(!ddr4.write_completion_ready(request), "DDR completed a partial write");
+        ddr4.tick();
+    }
     require(ddr4.write_completion_ready(request),
         "DDR4 write completion did not follow the final beat");
     require(ddr4.read_vector(kAddress).payload == expected.payload,
@@ -89,8 +90,8 @@ void test_ddr4_transfers_one_beat_per_cycle()
 }
 
 
-// On a cold row the first data transfer follows the four-cycle activate.
-// A single channel gets half the budget, and the B is a separate response.
+// The request starts on an aligned East stripe. Every stripe visited by
+// this vector is cold. On MAX the last 64 bytes also need the West route.
 void test_banked_partial_write()
 {
     auto cfg = ideal_ddr4(8, 2, 2, 2);
@@ -98,19 +99,26 @@ void test_banked_partial_write()
     Ddr4Model ddr(cfg);
     const auto value = make_vector(0x20);
     const auto request = ddr.request_write(0x800, value);
-    constexpr auto end = 4 + hw::kPhysicalVectorBytes / 4;
-    for (std::size_t tick = 1; tick <= end + 1; ++tick) {
+    constexpr auto stripe = DdrBankTiming::stripe_bytes;
+    constexpr auto bytes = hw::kPhysicalVectorBytes;
+    static_assert(bytes % 4 == 0 && stripe % 4 == 0 && bytes <= 2 * stripe);
+    for (std::size_t offset = 0; offset < bytes; offset += 4) {
+        if (offset % stripe == 0) {
+            const unsigned delay = 4 + (offset ? 3 : 0);
+            for (unsigned tick = 0; tick < delay; ++tick) {
+                ddr.tick();
+                require(!ddr.last_beat() && !ddr.write_completion_ready(request),
+                        "unexpected transfer during activate or route delay");
+            }
+        }
         ddr.tick();
         const auto& beat = ddr.last_beat();
-        if (tick > 4 && tick <= end) {
-            require(beat && beat->byte_count == 4 && beat->address == 0x800 + 4 * (tick - 5),
-                    "banked fragment or timing changed");
-        } else {
-            require(!beat, "unexpected beat during bank activate or B");
-        }
-        require(ddr.write_completion_ready(request) == (tick == end + 1),
-                "banked response timing changed");
+        require(beat && beat->byte_count == 4 && beat->address == 0x800 + offset,
+                "banked fragment or timing changed");
+        require(!ddr.write_completion_ready(request), "early banked write response");
     }
+    ddr.tick();
+    require(!ddr.last_beat() && ddr.write_completion_ready(request), "banked response timing changed");
     require(ddr.read_vector(0x800).payload == value.payload, "banked partial write data");
     ddr.pop_write_completion(request);
     require(ddr.drained(), "banked write did not drain");
@@ -121,7 +129,7 @@ void test_ddr4_exposes_eight_vector_channels()
     constexpr auto kBaseAddress = std::uint64_t {0x4000};
     constexpr auto kChannels = std::size_t {8};
     auto ddr4 = Ddr4Model(
-        ideal_ddr4(32, 2, 2, 64, kChannels));
+        ideal_ddr4(hw::kPhysicalVectorBytes, 2, 2, 64, kChannels));
     auto requests = std::array<Ddr4Model::RequestId, kChannels> {};
     for (std::size_t channel = 0; channel < kChannels; ++channel) {
         const auto address =
@@ -139,12 +147,22 @@ void test_ddr4_exposes_eight_vector_channels()
     ddr4.tick();
     for (const auto request : requests)
         require(ddr4.read_completion_ready(request),
-            "C2C did not complete eight 32-byte vectors in one cycle");
+            "C2C did not complete eight vectors in one cycle");
 }
 
 void test_default_ddr4_bandwidth_and_latency_jitter()
 {
     auto config = Ddr4Config {};
+    if (hw::config::kDdrBankTiming) {
+        require(config.bank_timing && config.lpu_clock_hz == hw::config::kDdrClockHz &&
+                config.peak_bandwidth_bytes_per_second == hw::config::kDdrBytesPerSecond,
+            "incorrect bank controller defaults");
+        // The following test exercises the flat controller's fractional budget.
+        config.bank_timing = false;
+        config.lpu_clock_hz = 500'000'000;
+        config.peak_bandwidth_bytes_per_second = 51'200'000'000;
+        config.request_queue_depth = 256;
+    }
     require(config.lpu_clock_hz == 500'000'000
             && config.peak_bandwidth_bytes_per_second == 51'200'000'000,
         "default DDR4 platform is not 500 MHz dual-channel DDR4-3200");
@@ -199,6 +217,14 @@ void test_default_ddr4_bandwidth_and_latency_jitter()
     config.peak_bandwidth_bytes_per_second =
         config.lpu_clock_hz * hw::kPhysicalVectorBytes
         * config.transfer_channels;
+    // MAX specifies zero jitter. Check that case explicitly before
+    // exercising the standalone controller with a non-zero jitter window.
+    if (config.read_latency_jitter_cycles == 0) {
+        for (auto t : completionCycles(config))
+            require(t == config.read_latency_cycles + 1,
+                    "DDR4 completion varied with jitter disabled");
+        config.read_latency_jitter_cycles = 15;
+    }
     const auto first = completionCycles(config);
     const auto second = completionCycles(config);
     require(first == second,
@@ -221,7 +247,7 @@ void test_c2c_stream_count_is_runtime_selectable()
     auto hardware = SystemHardwareConfiguration {};
     hardware.c2c_streams_per_direction = 4;
     auto system = C2cDmaSystem(
-        ideal_ddr4(32, 2, 2, 64, 4), 16, hardware);
+        ideal_ddr4(hw::kPhysicalVectorBytes, 2, 2, 64, 4), 16, hardware);
     system.dma(Hemisphere::East).issue(
         C2cDmaInstruction::Load(0x6000, 1, 32, 0, 3));
 
@@ -460,7 +486,7 @@ void test_ddr4_dma_rx_sr_mem()
     bool observed_dma_sync_wait = false;
     bool observed_dma_sync_release = false;
     bool observed_mem_synchronized_issue = false;
-    for (std::size_t cycle = 0; cycle < 64; ++cycle) {
+    for (std::size_t cycle = 0; cycle < 64 + hw::kPhysicalVectorBytes/8 + hw::kTileRows; ++cycle) {
         system.tick();
         const auto dma_action =
             chip.icu().c2c_dma_iq(kHemisphere).last_trace().action;
@@ -512,7 +538,7 @@ void test_eight_shared_c2c_lanes_write_through_mem()
     constexpr auto kTargetRow = std::size_t {73};
     constexpr auto kDdr4Base = std::uint64_t {0x10000};
     auto system = C2cDmaSystem(
-        ideal_ddr4(32, 2, 2, 64, kLaneCount));
+        ideal_ddr4(hw::kPhysicalVectorBytes, 2, 2, 64, kLaneCount));
     auto& chip = system.chip();
 
     for (std::size_t lane = 0; lane < kLaneCount; ++lane) {
@@ -559,7 +585,7 @@ void test_mem_sr_tx_dma_ddr4()
 {
     constexpr auto kHemisphere = Hemisphere::East;
     constexpr auto kStream = 7U;
-    constexpr auto kSourceSlice = 48U;
+    constexpr auto kSourceSlice = hw::kMemSliceColumns - hw::kMemSlicesPerGroup;
     constexpr auto kSourceRow = 23U;
     constexpr auto kDdr4Address = std::uint64_t {0x2000};
 
@@ -594,7 +620,7 @@ void test_mem_sr_tx_dma_ddr4()
 
     bool observed_dma_sync_wait = false;
     bool observed_dma_sync_release = false;
-    for (std::size_t cycle = 0; cycle < 40; ++cycle) {
+    for (std::size_t cycle = 0; cycle < 40 + hw::kPhysicalVectorBytes/8 + hw::kTileRows; ++cycle) {
         system.tick();
         const auto action =
             chip.icu().c2c_dma_iq(kHemisphere).last_trace().action;
@@ -626,7 +652,7 @@ void test_shared_rx_waits_for_mem_write_sync_head()
     constexpr auto kDdr4Address = std::uint64_t {0x8000};
     constexpr auto kHeadDelay = std::size_t {96};
 
-    auto system = C2cDmaSystem(ideal_ddr4(32, 2, 2, 64));
+    auto system = C2cDmaSystem(ideal_ddr4(hw::kPhysicalVectorBytes, 2, 2, 64));
     auto& chip = system.chip();
     const auto expected = make_vector(0x5a, 303);
     system.ddr4().initialize_vector(kDdr4Address, expected);
@@ -675,7 +701,10 @@ void test_mem_read_sync_tx_dma_ddr4()
     constexpr auto kSyncTag = std::uint32_t {0x8123};
     constexpr auto kDdr4Address = std::uint64_t {0x8000};
 
-    auto system = C2cDmaSystem(ideal_ddr4(8, 2, 2, 16));
+    // Keep the original four DDR beats per physical vector, including
+    // on wider profiles. This stream has no mid-vector SR backpressure.
+    static_assert(hw::kPhysicalVectorBytes % 4 == 0);
+    auto system = C2cDmaSystem(ideal_ddr4(hw::kPhysicalVectorBytes / 4, 2, 2, 16));
     auto& chip = system.chip();
     std::array<C2cVector, kVectorCount> expected{};
     for (std::size_t vector = 0; vector < kVectorCount; ++vector) {
@@ -746,7 +775,7 @@ void test_eight_indexed_tx_lanes_store_to_ddr4()
     constexpr auto kSourceRow = std::size_t {91};
     constexpr auto kDdr4Base = std::uint64_t {0x20000};
     auto system = C2cDmaSystem(
-        ideal_ddr4(32, 2, 2, 128, kLaneCount));
+        ideal_ddr4(hw::kPhysicalVectorBytes, 2, 2, 128, kLaneCount));
     auto& chip = system.chip();
 
     for (std::size_t lane = 0; lane < kLaneCount; ++lane) {

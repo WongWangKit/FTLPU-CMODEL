@@ -4,6 +4,7 @@
 
 using namespace ftlpu::rtl;
 constexpr auto lo = Config::raw_weight_lo, hi = Config::raw_weight_hi;
+static constexpr auto terms = ftlpu::hw::kLanesPerTile;
 static void check(bool ok, const char *message) {
   if (!ok) throw std::logic_error(message);
 }
@@ -20,7 +21,7 @@ static void run(bool column, bool buffer) {
     if (t<beats) {
       in.dequant = DequantInstruction::decode(6);
       in.weight_buffer = buffer;
-      for (int l=0;l<8;++l) {
+      for (unsigned l=0;l<terms;++l) {
         const auto v=std::uint16_t(0x8000+t*259+l*43);
         sr[lo].push_back(v & 255);
         sr[hi].push_back(v >> 8);
@@ -32,11 +33,11 @@ static void run(bool column, bool buffer) {
     const auto &captured=cell.tick(link);
     check(!out.fault && !captured.fault && out.accepted==(t<beats),"accept/fault");
     for (unsigned s=0;s<out.consume.size();++s)
-      check(out.consume[s]==((t<beats && (s==lo || s==hi)) ? 255u : 0u),"non-atomic consume");
+      check(out.consume[s]==((t<beats && (s==lo || s==hi)) ? (0xffffffffu >> (32-terms)) : 0u),"non-atomic consume");
     check(captured.weight_accepted==(t>=2 && t<beats+2),"wrong first-cell edge");
     if (captured.weight_accepted) {
       check(link.weight->buffer==buffer,"wrong buffer");
-      for (int l=0;l<8;++l) {
+      for (unsigned l=0;l<terms;++l) {
         const auto v=link.weight->values.at(l);
         check(v==std::uint16_t(0x8000+(t-2)*259+l*43),"wrong BF16 bits");
         std::cout<<"DIRECT "<<column<<" "<<buffer<<" "<<t-2<<" "<<t<<" "<<l<<" "
@@ -50,7 +51,7 @@ int main() try {
   for (unsigned missing : {lo,hi}) {
     WeightDequantizer dq;
     WeightDequantizer::Streams sr;
-    sr[lo].assign(8,0xff); sr[hi].assign(8,0x7f); sr[missing][3].reset();
+    sr[lo].assign(terms,0xff); sr[hi].assign(terms,0x7f); sr[missing][3].reset();
     WeightDequantizer::Input in;
     in.dequant=DequantInstruction::decode(6);
     const auto &o=dq.tick(in,sr);
@@ -60,7 +61,7 @@ int main() try {
   // must fault and suppress both writes to the single destination port.
   WeightDequantizer ingress;
   WeightDequantizer::Streams streams;
-  for (auto &sr : streams) sr.assign(8,0x3f);
+  for (auto &sr : streams) sr.assign(terms,0x3f);
   WeightDequantizer::Input in;
   in.load=ParamLoadInstruction{};
   check(ingress.tick(in,streams).parameter_accepted,"missing parameters");

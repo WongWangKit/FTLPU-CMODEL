@@ -1,5 +1,4 @@
 #pragma once
-#include <bit>
 
 #include "ftlpu/core/hardware_params.hpp"
 #include "ftlpu/core/stream_fabric.hpp"
@@ -102,9 +101,8 @@ public:
     // has one issue slot at SL0 and two relay slots per boundary. The fabric
     // services its read channel before write. A raw column has one channel.
     class Bank {
-        struct Stage {
-            InstructionSlot execute, d1, d2;
-        };
+        // Phase-major storage keeps each executing channel's vertical wave
+        // contiguous. The two relay planes remain distinct physical state.
         struct Address {
             std::size_t row;
             std::uint64_t owner, tag;
@@ -113,40 +111,47 @@ public:
     public:
         Bank() : Bank(hw::kTileRows, hw::kSramDepthRows, 2) {}
         Bank(std::size_t tiles, std::size_t depth, std::size_t channels)
-            : sram(tiles, depth), tiles_(tiles), stages_(tiles * channels) {}
+            : sram(tiles, depth), tiles_(tiles), slots_(tiles * channels), stages_(3 * slots_),
+              tile_mask_(tiles && tiles <= 64 && channels <= 2 ?
+                         ~std::uint64_t{0} >> (64 - tiles) : 0) {}
 
         void reset_execution_state()
         {
             for (auto& stage : stages_) stage = {};
+            in_flight_ = origin_ = phase_ = 0;
+            rotating_ = use_events_;
+            occupied_ = {};
+            long_hops_ = false;
             addresses_.clear();
-            origin_ = 0;
-            live_stages_ = 0;
-            rotating_ = event_mode_;
         }
 
-        // Unit-delay lanes advance together. Rotate the register origin
-        // instead of copying an entire instruction at every SL boundary.
-        void enable_events() {
-            if (stages_.size() <= 64 && stages_.size() == 2 * tiles_)
-                rotating_ = event_mode_ = true;
+        // The rotating and explicit relays implement the same clock edges.
+        // Retain a selectable reference for differential checks, including
+        // diagonal and delay3 trains. Never reinterpret a live register bank.
+        void enable_events(bool enabled = true) {
+            if (in_flight_) throw std::logic_error("change MEM event mode on a live bank");
+            rotating_ = use_events_ = enabled;
         }
+
         const InstructionSlot& instruction(std::size_t channel, std::size_t tile) const
         {
-            if (tile >= tiles_) throw std::out_of_range("MEM stage outside bank");
-            return stages_.at(channel * tiles_ + physical(tile)).execute;
+            if (tile >= tiles_) throw std::out_of_range("MEM tile out of range");
+            return phase_slot(channel * tiles_ + physical(tile));
         }
 
         template<class Predicate>
         bool busy(Predicate match) const
         {
-            for (const auto& stage : stages_)
-                if ((stage.execute && match(*stage.execute)) ||
-                    (stage.d1 && match(*stage.d1)) || (stage.d2 && match(*stage.d2)))
-                    return true;
+            if (!in_flight_) return false;
+            for (std::size_t i = 0; i < slots_; ++i)
+                for (std::size_t phase = 0; phase < 3; ++phase) {
+                    const auto& op = stages_[phase * slots_ + i];
+                    if (op && match(*op)) return true;
+                }
             return false;
         }
 
-        bool busy() const { return rotating_ ? live_stages_ != 0 : busy([](const auto&) { return true; }); }
+        bool busy() const { return in_flight_ != 0; }
         bool has_addresses() const { return !addresses_.empty(); }
 
         bool push_gather_address(std::size_t row, std::uint64_t owner, std::uint64_t tag)
@@ -161,17 +166,7 @@ public:
         // No address means the queue retains its Gather until a later edge.
         bool issue(std::size_t channel, MemInstruction instruction)
         {
-            // A long relay or diagonal phase changes per-stage state.
-            // Restore the conventional order until that bank drains.
-            if (rotating_ && (instruction.delay3 || is_diagonal_mem_access(instruction.opcode))) {
-                for (auto it = stages_.begin(); it != stages_.end(); it += tiles_)
-                    std::rotate(it, it + origin_, it + tiles_);
-                rotating_ = false;
-                origin_ = 0;
-                live_stages_ = 0;
-            }
-            auto& root = stages_.at(channel * tiles_ + origin_).execute;
-            if (root) return false;
+            if (phase_slot(channel * tiles_ + origin_)) return false;
             if (is_diagonal_mem_access(instruction.opcode)) {
                 check_diagonal_row_group(instruction.address, sram.active_rows(), tiles_);
                 instruction.diagonal_phase = instruction.address % tiles_;
@@ -185,8 +180,16 @@ public:
                 instruction.routing_transfer = address.tag;
                 addresses_.pop_front();
             }
-            root = instruction;
-            if (rotating_) live_stages_ |= std::uint64_t{1} << (channel * tiles_);
+            // A uniform wave has a fixed spacing between execute slots.
+            // Mixed hops and diagonal addresses need the explicit edge
+            // logic, including the illegal 3-to-1 transition check.
+            if (!in_flight_) long_hops_ = instruction.delay3;
+            if (rotating_ && (long_hops_ != instruction.delay3 ||
+                              is_diagonal_mem_access(instruction.opcode)))
+                materialize();
+            stages_[phase_ * slots_ + channel * tiles_ + origin_] = instruction;
+            if (rotating_ && tile_mask_) occupied_[phase_][channel] |= 1;
+            ++in_flight_;
             return true;
         }
 
@@ -195,7 +198,8 @@ public:
         template<class Trace, class Read, class Write>
         void execute(Trace trace, Read read, Write write)
         {
-            const auto run = [&](std::size_t tile, const MemInstruction& op) {
+            if (!in_flight_) return;
+            const auto visit = [&](std::size_t tile, const MemInstruction& op) {
                 trace(tile, op);
                 switch (op.opcode) {
                 case MemOpcode::Read:
@@ -213,34 +217,66 @@ public:
                     throw std::logic_error("lane-wise Scatter is not implemented");
                 }
             };
-            if (rotating_) {
-                for (auto bits = live_stages_; bits; bits &= bits - 1) {
-                    const auto index = std::size_t(std::countr_zero(bits));
-                    const auto tile = index < tiles_ ? index : index - tiles_;
-                    run(tile, *stages_[index - tile + physical(tile)].execute);
+            const auto* wave = stages_.data() + phase_ * slots_;
+            for (std::size_t base = 0, channel = 0; base < slots_;
+                 base += tiles_, ++channel) {
+                if (rotating_ && tile_mask_) {
+                    // A live wave need not be dense (e.g. repeat with II>1).
+                    // Visit the original channel/SL order, never the ring order.
+                    auto mask = occupied_[phase_][channel];
+                    while (mask) {
+                        const auto tile = std::countr_zero(mask);
+                        visit(tile, *wave[base + physical(tile)]);
+                        mask &= mask - 1;
+                    }
+                } else {
+                    for (std::size_t tile = 0; tile < tiles_; ++tile) {
+                        const auto& op = wave[base + physical(tile)];
+                        if (op) visit(tile, *op);
+                    }
                 }
-            } else {
-                for (std::size_t i = 0; i < stages_.size(); ++i)
-                    if (const auto& slot = stages_[i].execute) run(i % tiles_, *slot);
             }
         }
 
         void advance()
         {
+            if (!in_flight_) return;
             if (rotating_) {
-                origin_ = origin_ ? origin_ - 1 : tiles_ - 1;
-                for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
-                    stages_[base + origin_].execute.reset();
-                    live_stages_ &= ~(std::uint64_t{1} << (base + tiles_ - 1));
+                const auto tail = origin_ ? origin_ - 1 : tiles_ - 1;
+                for (std::size_t i = tail; i < slots_; i += tiles_) {
+                    auto& last = stages_[phase_ * slots_ + i];
+                    in_flight_ -= last.has_value();
+                    last.reset();
                 }
-                live_stages_ <<= 1;
+                // Each phase visits one SL per *visit* to that phase. In
+                // delay3 mode the next two edges use their own masks.
+                if (tile_mask_) {
+                    auto& live = occupied_[phase_];
+                    live[0] = (live[0] << 1) & tile_mask_;
+                    live[1] = (live[1] << 1) & tile_mask_;
+                }
+                // The linear order is SL0, d1, d2, SL1, d1, d2, ...
+                // In a long train one edge rotates one slot, not one SL.
+                // Two unused positions after the last SL stay empty.
+                if (!in_flight_) origin_ = phase_ = 0;
+                else if (phase_) --phase_;
+                else {
+                    origin_ = tail;
+                    phase_ = long_hops_ ? 2 : 0;
+                }
                 return;
             }
-            for (std::size_t base = 0; base < stages_.size(); base += tiles_) {
+            // An issued op occupies exactly one of execute/d1/d2 until it
+            // exits the last tile. Gather addresses are separate state.
+            std::size_t retired = 0;
+            for (std::size_t base = 0; base < slots_; base += tiles_) {
+                retired += stages_[base + tiles_ - 1].has_value();
                 for (std::size_t t = tiles_ - 1; t > 0; --t) {
-                    auto& stage = stages_[base + t];
-                    auto incoming = stages_[base + t - 1].execute;
-                    if (incoming && !incoming->delay3 && (stage.d1 || stage.d2))
+                    auto& execute = stages_[base + t];
+                    auto& d1 = stages_[slots_ + base + t];
+                    auto& d2 = stages_[2 * slots_ + base + t];
+                    auto incoming = stages_[base + t - 1];
+                    if (incoming && !incoming->delay3 && (d1 || d2))
                         throw StaticScheduleError("unsafe MEM 3-to-1 schedule: pending long instruction");
                     // Only crossings advance the phase, never relay cycles.
                     if (incoming && is_diagonal_mem_access(incoming->opcode)) {
@@ -251,31 +287,69 @@ public:
                             ++incoming->address;
                         }
                     }
-                    stage.execute = stage.d2;
-                    stage.d2 = stage.d1;
-                    stage.d1.reset();
+                    execute = d2;
+                    d2 = d1;
+                    d1.reset();
                     if (incoming) {
-                        if (incoming->delay3) stage.d1 = incoming;
-                        else stage.execute = incoming;
+                        if (incoming->delay3) d1 = incoming;
+                        else execute = incoming;
                     }
                 }
-                stages_[base].execute.reset();
+                stages_[base].reset();
             }
-            if (event_mode_ && !busy()) rotating_ = true;
+            in_flight_ -= retired;
+            if (!in_flight_) rotating_ = use_events_;
         }
 
         Sram sram;
 
     private:
         std::size_t physical(std::size_t tile) const {
-            const auto pos = origin_ + tile;
-            return pos >= tiles_ ? pos - tiles_ : pos;
+            auto index = tile + origin_;
+            return index < tiles_ ? index : index - tiles_;
         }
-        std::size_t origin_{};
-        std::uint64_t live_stages_{};
-        bool event_mode_{}, rotating_{};
-        std::size_t tiles_;
-        std::vector<Stage> stages_;
+        const InstructionSlot& phase_slot(std::size_t index) const {
+            if (index >= slots_) throw std::out_of_range("MEM channel out of range");
+            return stages_[phase_ * slots_ + index];
+        }
+        // Re-establish stage-local execute/d1/d2 on a change in hop mode.
+        // After aligning the head tile, each missing relay is either in the
+        // same tile or its predecessor. Descending order preserves both.
+        void materialize()
+        {
+            for (std::size_t base = 0; base < slots_; base += tiles_) {
+                if (origin_) {
+                    for (unsigned p = 0; p < 3; ++p) {
+                        auto first = stages_.begin() + p * slots_ + base;
+                        std::rotate(first, first + origin_, first + tiles_);
+                    }
+                }
+                if (long_hops_) {
+                    for (std::size_t t = tiles_; t--;) {
+                        const auto read = [&](unsigned delay) -> InstructionSlot {
+                            if (!t && delay) return {};
+                            const auto offset = 3*t + phase_ - delay;
+                            return stages_[(offset%3)*slots_ + base + offset/3];
+                        };
+                        const auto execute = read(0), d1 = read(2), d2 = read(1);
+                        stages_[base + t] = execute;
+                        stages_[slots_ + base + t] = d1;
+                        stages_[2 * slots_ + base + t] = d2;
+                    }
+                }
+            }
+            origin_ = phase_ = 0;
+            occupied_ = {};
+            rotating_ = false;
+        }
+        std::size_t tiles_, origin_{}, phase_{};
+        bool long_hops_{};
+        bool use_events_{true}, rotating_{true};
+        std::size_t slots_;
+        std::vector<InstructionSlot> stages_;
+        std::uint64_t tile_mask_{};
+        std::array<std::array<std::uint64_t, 2>, 3> occupied_{};
+        std::size_t in_flight_{};
         std::deque<Address> addresses_;
     };
 
@@ -332,8 +406,6 @@ public:
     void enable_bank_events() {
         if (!idle()) throw std::logic_error("enable MEM events on a drained array");
         bank_events_ = true;
-        for (auto& slice : banks_)
-            for (auto& bank : slice) bank.enable_events();
     }
 
     void advance_empty(std::size_t n) {
@@ -347,9 +419,9 @@ public:
 
     void reset_execution_state()
     {
-        live_.clear();
         cycle_ = 0;
         compute_cycle_ = 0;
+        live_banks_.fill(0);
         for (auto& slice : instruction_queues_) {
             for (auto& bank : slice)
                 for (auto& queue : bank) queue.clear();
@@ -359,6 +431,7 @@ public:
         executed_mem_.clear();
         executed_instructions_.clear();
         transport_commits_.clear();
+        transport_hint_ = {};
         read_responses_.clear();
         staged_read_responses_.clear();
         consumed_mem_.clear();
@@ -390,7 +463,8 @@ public:
     {
         if (has_pending_read_responses()) return false;
         if(control_pending_ || control_response_) return false;
-        if (bank_events_) return live_.empty();
+        if (bank_events_)
+            return std::none_of(live_banks_.begin(), live_banks_.end(), [](auto bits) { return bits != 0; });
         for (const auto& slice : instruction_queues_)
             for (const auto& bank : slice)
                 for (const auto& queue : bank)
@@ -404,22 +478,11 @@ public:
     bool compute_idle(std::uint64_t ignored_routing_owner = 0) const noexcept
     {
         if (pending_compute_read_) return false;
-        if (bank_events_) {
-            for (const auto id : live_) {
-                const auto s = id / hw::kMemBanksPerSlice, b = id % hw::kMemBanksPerSlice;
-                const auto match = [ignored_routing_owner](const auto& i) {
-                    return !i.transport_generation && (!ignored_routing_owner || i.routing_owner != ignored_routing_owner);
-                };
-                if (banks_[s][b].busy(match)) return false;
-                for (const auto& q : instruction_queues_[s][b])
-                    if (std::any_of(q.begin(), q.end(), match)) return false;
-            }
-            return true;
-        }
         const auto busy = [ignored_routing_owner](const MemInstruction& instruction) {
             return !instruction.transport_generation &&
                 (!ignored_routing_owner || instruction.routing_owner != ignored_routing_owner);
         };
+        if (bank_events_) return live_banks_idle(busy);
         for (const auto& slice : banks_)
             for (const auto& bank : slice)
                 if (bank.busy(busy)) return false;
@@ -435,16 +498,7 @@ public:
     bool transport_idle() const noexcept
     {
         if (pending_transport_read_) return false;
-        if (bank_events_) {
-            const auto transport = [](const auto& i) { return i.transport_generation != 0; };
-            for (const auto id : live_) {
-                const auto s = id / hw::kMemBanksPerSlice, b = id % hw::kMemBanksPerSlice;
-                if (banks_[s][b].busy(transport)) return false;
-                for (const auto& q : instruction_queues_[s][b])
-                    if (std::any_of(q.begin(), q.end(), transport)) return false;
-            }
-            return true;
-        }
+        if (bank_events_) return live_banks_idle([](const auto& i) { return i.transport_generation != 0; });
         for (const auto& slice : banks_)
             for (const auto& bank : slice)
                 if (bank.busy([](const auto& i) { return i.transport_generation != 0; })) return false;
@@ -463,6 +517,7 @@ public:
     {
         if (!idle()) throw std::logic_error("MEM program has not drained");
         transport_commits_.clear();
+        transport_hint_ = {};
     }
 
     void configure_transport_commit(std::uint64_t generation, std::uint32_t launch,
@@ -515,9 +570,10 @@ public:
         const bool resident_read=routing_owners_[mem_slice][bank]==kResidentWeightOwner && instruction.opcode==MemOpcode::Read;
         if(routing_owners_[mem_slice][bank] && instruction.routing_owner!=routing_owners_[mem_slice][bank] && !resident_read)
             throw StaticScheduleError("MEM issue conflicts with routing bank ownership; wait at a drained boundary");
-        if (bank_events_) wake(mem_slice, bank);
         instruction_queues_[mem_slice][bank][port].push_back(
             std::move(instruction));
+        const auto id = mem_slice * hw::kMemBanksPerSlice + bank;
+        live_banks_[id / 64] |= std::uint64_t{1} << (id % 64);
     }
 
     void set_sram_byte(
@@ -716,8 +772,10 @@ public:
         check_mem_slice(slice);check_bank(bank);
         if (routing_owners_[slice][bank] != owner)
             throw std::invalid_argument("invalid Gather address owner");
-        if (bank_events_) wake(slice, bank);
-        return banks_[slice][bank].push_gather_address(row, owner, tag);
+        if (!banks_[slice][bank].push_gather_address(row, owner, tag)) return false;
+        const auto id = slice * hw::kMemBanksPerSlice + bank;
+        live_banks_[id / 64] |= std::uint64_t{1} << (id % 64);
+        return true;
     }
     std::size_t routing_commit_count(std::uint64_t owner,std::uint64_t tag) const {
         for(const auto& c:routing_commits_)if(c.owner==owner && c.tag==tag)return c.count;return 0;
@@ -738,6 +796,7 @@ public:
         if (!fabric.cycle_open()) {
             throw std::logic_error("MemArrayModel::evaluate requires an open SR cycle");
         }
+
         if (bank_events_ && !capture_trace && idle()) {
             executed_mem_.clear();
             executed_instructions_.clear();
@@ -762,22 +821,9 @@ public:
                 response.bytes, response.vector_tag, "MEM Read");
         }
         last_control_trace_.reset();
+        dispatch_from_queues();
         capture_trace_ = capture_trace;
-        if (bank_events_) {
-            // Only a queued issue, an in-flight relay or a gather address
-            // keeps a bank live. Preserve physical slice/bank ordering.
-            for (const auto id : live_) {
-                const auto s = id / hw::kMemBanksPerSlice, b = id % hw::kMemBanksPerSlice;
-                for (std::size_t port = 0; port < 2; ++port) {
-                    auto& q = instruction_queues_[s][b][port];
-                    if (!q.empty() && banks_[s][b].issue(port, q.front())) q.pop_front();
-                }
-                execute_bank(fabric, s, b);
-            }
-        } else {
-            dispatch_from_queues();
-            execute_current_instructions(fabric);
-        }
+        execute_current_instructions(fabric);
         if(control_pending_) {
             auto& p=*control_pending_;
             if(--p.remaining==0) {
@@ -787,14 +833,7 @@ public:
                 control_pending_.reset();
             }
         }
-        if (bank_events_) {
-            for (const auto id : live_)
-                banks_[id / hw::kMemBanksPerSlice][id % hw::kMemBanksPerSlice].advance();
-            retire_banks();
-        } else {
-            for (auto& slice : banks_)
-                for (auto& bank : slice) bank.advance();
-        }
+        for_live_banks([&](std::size_t s, std::size_t b) { advance_bank(s, b); });
         ++cycle_;
         ++compute_cycle_;
     }
@@ -817,6 +856,8 @@ public:
                 const auto& bank = banks_[s][b];
                 if (routing_owners_[s][b] || bank.has_addresses())
                     throw StaticScheduleError("routing MEM ownership during compute HOLD");
+                const auto id = s * hw::kMemBanksPerSlice + b;
+                if (!(live_banks_[id / 64] & (std::uint64_t{1} << (id % 64)))) continue;
                 bool compute = false, transport = false;
                 const auto classify = [&](const MemInstruction& op) {
                     if (!op.transport_generation) compute = true;
@@ -855,10 +896,9 @@ public:
                     stores.pop_front();
                 }
                 execute_bank(fabric, s, b);
-                bank.advance();
+                advance_bank(s, b);
             }
         }
-        if (bank_events_) retire_banks();
         ++cycle_;
     }
 
@@ -943,39 +983,60 @@ private:
         }
     }
 
-    bool bank_events_{};
-    std::vector<std::size_t> live_;
-    void wake(std::size_t s, std::size_t b) {
-        const auto id = s * hw::kMemBanksPerSlice + b;
-        const auto pos = std::lower_bound(live_.begin(), live_.end(), id);
-        if (pos == live_.end() || *pos != id) live_.insert(pos, id);
-    }
-    void retire_banks() {
-        std::erase_if(live_, [&](std::size_t id) {
-            const auto s = id / hw::kMemBanksPerSlice, b = id % hw::kMemBanksPerSlice;
-            const auto& q = instruction_queues_[s][b];
-            return q[0].empty() && q[1].empty() && !banks_[s][b].busy() && !banks_[s][b].has_addresses();
-        });
-    }
-
-    void dispatch_from_queues()
+    // Keep the original slice -> bank -> port traversal, including the
+    // separate issue, execution and commit passes. A failed Gather stays
+    // live even if it has no address and no instructions in the relay.
+    template<class F>
+    void for_live_banks(F fn) const
     {
-        for (std::size_t s = 0; s < banks_.size(); ++s) {
-            for (std::size_t b = 0; b < banks_[s].size(); ++b) {
-                for (std::size_t p = 0; p < 2; ++p) {
-                    auto& queue = instruction_queues_[s][b][p];
-                    if (!queue.empty() && banks_[s][b].issue(p, queue.front()))
-                        queue.pop_front();
-                }
+        for (std::size_t w=0; w<live_banks_.size(); ++w) {
+            auto mask = live_banks_[w];
+            while (mask) {
+                const auto i = 64*w + std::countr_zero(mask);
+                fn(i / hw::kMemBanksPerSlice, i % hw::kMemBanksPerSlice);
+                mask &= mask - 1;
             }
         }
     }
 
+    template<class Predicate>
+    bool live_banks_idle(Predicate match) const
+    {
+        bool busy = false;
+        for_live_banks([&](std::size_t s, std::size_t b) {
+            if (busy) return;
+            busy = banks_[s][b].busy(match);
+            for (const auto& q : instruction_queues_[s][b])
+                busy |= std::any_of(q.begin(), q.end(), match);
+        });
+        return !busy;
+    }
+
+    void advance_bank(std::size_t s, std::size_t b)
+    {
+        auto& bank = banks_[s][b];
+        bank.advance();
+        const auto& q = instruction_queues_[s][b];
+        if (!bank.busy() && !bank.has_addresses() && q[0].empty() && q[1].empty()) {
+            const auto id = s * hw::kMemBanksPerSlice + b;
+            live_banks_[id / 64] &= ~(std::uint64_t{1} << (id % 64));
+        }
+    }
+
+    void dispatch_from_queues()
+    {
+        for_live_banks([&](std::size_t s, std::size_t b) {
+            for (std::size_t p = 0; p < 2; ++p) {
+                auto& queue = instruction_queues_[s][b][p];
+                if (!queue.empty() && banks_[s][b].issue(p, queue.front()))
+                    queue.pop_front();
+            }
+        });
+    }
+
     void execute_current_instructions(StreamRegisterFabric& fabric)
     {
-        for (std::size_t s = 0; s < banks_.size(); ++s)
-            for (std::size_t b = 0; b < banks_[s].size(); ++b)
-                execute_bank(fabric, s, b);
+        for_live_banks([&](std::size_t s, std::size_t b) { execute_bank(fabric, s, b); });
     }
 
     void execute_bank(StreamRegisterFabric& fabric, std::size_t s, std::size_t b)
@@ -1048,23 +1109,11 @@ private:
         const auto sr_column = ports_.input_column(mem_slice, stream.direction());
         StreamPayloadTileSegment bytes{};
         std::uint64_t vector_tag = 0;
-        const bool sparse = fabric.segment_events_enabled();
-        bool transport = false;
-        if (sparse ? fabric.read_event_payload(sr_column, tile, stream, !instruction.preserve_stream,
-                                               bytes, vector_tag, transport)
-                   : fabric.segment_valid(sr_column, tile, stream)) {
-            if (!sparse) {
-                const auto segment = fabric.segment(sr_column, tile, stream);
-                if (!instruction.preserve_stream)
-                    fabric.consume_segment(sr_column, tile, stream, "MEM Write");
-                vector_tag = segment.front().vector_tag;
-                if (instruction.transport_generation)
-                    transport = std::all_of(segment.begin(), segment.end(),
-                        [](const auto& cell) { return cell.transport; });
-                for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
-                    bytes[lane] = segment[lane].data;
-            }
-            if (instruction.transport_generation && !transport)
+        using Source = StreamRegisterFabric::PayloadSource;
+        const auto source = fabric.sample_payload(sr_column, tile, stream,
+            instruction.preserve_stream, bytes, vector_tag);
+        if (source != Source::Missing) {
+            if (instruction.transport_generation && source != Source::Transport)
                 throw std::logic_error("transport MEM write consumed computation SR data");
             if (!instruction.preserve_stream && (!bank_events_ || capture_trace_)) {
                 consumed_mem_.push_back(MemTransfer {
@@ -1185,21 +1234,24 @@ private:
             else ++it->count;
         }
         if (instruction.transport_generation) {
-            // Adjacent tiles and successive vectors normally share a commit
-            // owner. Recheck the complete key even after a clear or reset.
+            // A launch normally commits many consecutive segments on this
+            // bank. Cache the index, never an address into the growable list.
+            auto& hint = transport_hint_[mem_slice][bank];
             const auto matches = [&](const auto& s) {
-                return s.generation == instruction.transport_generation &&
-                    s.launch == instruction.transport_launch && s.slice == mem_slice && s.bank == bank;
+                return s.generation == instruction.transport_generation
+                    && s.launch == instruction.transport_launch
+                    && s.slice == mem_slice && s.bank == bank;
             };
-            auto& index = commit_index_[mem_slice][bank];
-            if (index >= transport_commits_.size() || !matches(transport_commits_[index])) {
-                const auto found = std::find_if(transport_commits_.begin(), transport_commits_.end(), matches);
-                index = static_cast<std::size_t>(found - transport_commits_.begin());
+            if (hint >= transport_commits_.size() || !matches(transport_commits_[hint])) {
+                auto it = std::find_if(transport_commits_.begin(), transport_commits_.end(), matches);
+                if (it == transport_commits_.end())
+                    throw std::logic_error("unbound or duplicate transport SRAM commit");
+                hint = std::size_t(it - transport_commits_.begin());
             }
-            if (index >= transport_commits_.size() ||
-                transport_commits_[index].committed >= transport_commits_[index].expected)
+            auto& entry = transport_commits_[hint];
+            if (entry.committed >= entry.expected)
                 throw std::logic_error("unbound or duplicate transport SRAM commit");
-            ++transport_commits_[index].committed;
+            ++entry.committed;
             ++last_transport_commit_segments_;
         }
         if (capture_trace_) {
@@ -1291,8 +1343,37 @@ private:
     MissingStreamPolicy missing_stream_policy_{MissingStreamPolicy::Error};
     ReadTiming read_timing_{ReadTiming::Main};
     std::vector<std::array<Bank, hw::kMemBanksPerSlice>> banks_{hw::kMemSliceColumns};
+    // Reuse the common one-instruction queue across edges. Larger queued
+    // programs remain unbounded. Compact only after a substantial prefix
+    // has retired, so a long stream never retains its entire history.
+    class PortQueue {
+        std::vector<MemInstruction> pending_;
+        std::size_t head_{};
+
+    public:
+        bool empty() const { return pending_.empty(); }
+        std::size_t size() const { return pending_.size() - head_; }
+        const MemInstruction& front() const { return pending_[head_]; }
+        using const_iterator = std::vector<MemInstruction>::const_iterator;
+        const_iterator begin() const { return pending_.begin() + head_; }
+        const_iterator end() const { return pending_.end(); }
+        void clear() { pending_.clear(); head_ = 0; }
+        void pop_front() {
+            if (++head_ == pending_.size()) clear();
+        }
+        void push_back(MemInstruction op) {
+            if (head_ >= 64 && head_ >= size()) {
+                pending_.erase(pending_.begin(), pending_.begin() + head_);
+                head_ = 0;
+            }
+            pending_.push_back(std::move(op));
+        }
+    };
+    static constexpr auto bank_count = hw::kMemBanksPerSlice * hw::kMemSliceColumns;
+    bool bank_events_{};
+    std::array<std::uint64_t, (bank_count + 63) / 64> live_banks_{};
     std::array<
-        std::array<std::array<std::deque<MemInstruction>, 2>,
+        std::array<std::array<PortQueue, 2>,
             hw::kMemBanksPerSlice>,
         hw::kMemSliceColumns> instruction_queues_{};
     std::vector<MemTransfer> executed_mem_{};
@@ -1312,7 +1393,8 @@ private:
         std::uint64_t expected, committed;
     };
     std::vector<TransportCommitState> transport_commits_{};
-    std::array<std::array<std::size_t, hw::kMemBanksPerSlice>, hw::kMemSliceColumns> commit_index_{};
+    std::array<std::array<std::size_t, hw::kMemBanksPerSlice>,
+               hw::kMemSliceColumns> transport_hint_{};
     std::size_t last_transport_commit_segments_{0};
     std::uint64_t expert_output_generation_{},expert_output_task_{},expert_output_segments_{};
     struct ControlPending {std::size_t slice,bank,tile,row,remaining;bool write;StreamPayloadTileSegment bytes;};

@@ -81,6 +81,52 @@ void finite_frontend()
     require(f.primed() && f.due(0)->operand==1,"RAM response latency lost control");
     f.retire();rejects([&]{f.due(0);}); // no ideal second port / cache bypass
 }
+void private_cache_refill()
+{
+    // Model fetch credits with absolute return edges, independently of the
+    // countdowns in the private frontend. Check simultaneous retirement,
+    // wraps at non-power-of-two depths and waits with the head held.
+    IcuQueueControlFrontend f;
+    for (std::size_t depth : {1, 2, 3, 7, 11})
+        for (std::size_t latency : {1, 2, 5, 9}) {
+            std::vector<IcuQueueControl> controls;
+            constexpr unsigned count = 73;
+            for (std::uint16_t i = 1; i <= count; ++i)
+                controls.push_back({0, IcuControlOpcode::WaitEvent, i});
+            f.configure(controls, count, depth, latency);
+            std::size_t fetched = 0, retired = 0;
+            std::size_t due[count]{};
+            for (std::size_t edge = 0; edge < 2000 && !f.done(); ++edge) {
+                f.begin_cycle();
+                const unsigned budget = edge % 5 < 2 ? 0 : 1 + edge % 3;
+                for (unsigned i = 0; i <= budget && retired != count; ++i) {
+                    const bool hit = retired < fetched && due[retired] <= edge;
+                    const auto* head = f.cached_due(0);
+                    require((head != nullptr) == hit, "control response edge mismatch");
+                    if (!hit) {
+                        rejects([&] { f.due(0); });
+                        rejects([&] { f.retire(); });
+                        break;
+                    }
+                    require(head == f.due(0) && head->operand == retired + 1,
+                            "control order changed across refill");
+                    if (i == budget) break;
+                    f.retire();
+                    ++retired;
+                }
+                if (fetched < count && fetched - retired < depth)
+                    due[fetched++] = edge + latency;
+                f.end_cycle();
+                require(f.retired() == retired, "control retirement count mismatch");
+            }
+            require(f.done() && retired == count, "private cache failed to drain");
+            rejects([&] { f.retire(); });
+        }
+    f.configure({}, 16, 8, 3);
+    f.prime_cycle();
+    require(f.done() && f.primed() && !f.cached_due(0), "empty control partition");
+}
+
 void transport_order()
 {
     Queue raw,native,transport;
@@ -313,6 +359,7 @@ void shared_pool_refill() {
 }
 int main() try {
     shared_pool_refill();compare(false,true);compare(true,true);
+    private_cache_refill();
     finite_frontend();compare(false);compare(true);transport_order();completion_generation();trailing_nops();
     overlapping_contexts();response_during_wait();
     issued_data_keeps_flowing(false);issued_data_keeps_flowing(true);

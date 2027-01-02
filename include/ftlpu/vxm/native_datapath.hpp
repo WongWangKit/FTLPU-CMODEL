@@ -528,6 +528,7 @@ public:
     remaining_ = 0;
     special_pending_ = false;
   }
+  bool has_result_in_flight() const { return pending_.has_value(); }
   bool ready() const {
     return !pending_ || (!special_pending_ && remaining_ == 0);
   }

@@ -2,6 +2,11 @@
 
 [Fast timing mode for static programs](docs/fast_timing.zh-CN.md) covers the hardware entry points, counters and compatibility limits.
 
+[Simulation speed and validation](docs/simulation-speed/README.md) ·
+[Full and Fast integration checks](docs/simulation-speed/integration.zh-CN.md) ·
+[Offline dashboard](docs/simulation-speed/index.html) ·
+[Benchmark commands](tools/simbench/README.md)
+
 The whole-chip VXM uses native tiles and resident controllers, including
 8-cycle special functions, FP32 two-beat SR transfers and MoE integration.
 See the [native VXM integration guide](docs/native_vxm_system.zh-CN.md).
@@ -134,7 +139,7 @@ Enable cycle logging with `TspSliceSystem::LogSinks`. These examples show SL0 is
 - `include/ftlpu/core/`: hardware constants, streams, FP16, and ISA codec.
 - `include/ftlpu/mem/`: [shared bank execution, SRAM and raw port adapter](docs/rtl_alignment.md#mem).
 - `include/ftlpu/mxm/` contains the native program frontend, weight ingress, Supercell array and FP32 accumulators.
-- `include/ftlpu/vxm/`: native ALU, tile, resident controller, NVX1 programs, slice and MoE routing.
+- `include/ftlpu/vxm/`: native ALU, tile, resident controller, NVX3 local and grouped programs, slice and MoE routing.
 - [SXM](docs/sxm_instruction_status.md) supports `mem-buffered` and `fifo` matrix transpose through `sxm.transpose_architecture`. Both use one shift register array per superlane and support `VectorRotate` through pipelined 2:1 muxes.
 - `include/ftlpu/system/`: ICU, stream topology, and full-chip integration.
 - `tests/`: unit and offline whole-system numerical regressions.

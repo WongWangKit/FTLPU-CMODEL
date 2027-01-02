@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -17,7 +18,7 @@ namespace ftlpu {
 // tiles.
 //
 // MEM instructions address rows.  As an instruction travels through a tile,
-// that tile reads or writes its own contiguous 8-byte portion of the row.
+// that tile reads or writes its own contiguous lane segment of the row.
 class Sram {
 public:
     static constexpr std::size_t kRows = hw::kSramDepthRows;
@@ -56,5 +57,62 @@ private:
     std::size_t tiles_, depth_, active_rows_;
     std::vector<std::unique_ptr<Page>> pages_;
 };
+
+inline StreamPayloadTileSegment Sram::read_segment(std::size_t tile, std::size_t row) const
+{
+    const auto byte_offset = tile_byte_offset(tile);
+    check_row(row);
+    StreamPayloadTileSegment result{};
+    const auto index = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    // Physical SR words are contiguous. Check the address once for each
+    // sampled tile, retaining sparse zero pages and odd segment widths.
+    if (kPageBytes % kBytesPerTileSegment == 0 ||
+        index % kPageBytes + result.size() <= kPageBytes) {
+        if (const auto& page = pages_[index / kPageBytes])
+            std::memcpy(result.data(), page->data() + index % kPageBytes, result.size());
+    } else {
+        for (std::size_t lane = 0; lane < result.size(); ++lane)
+            result[lane] = byte(row, byte_offset + lane);
+    }
+    return result;
+}
+
+inline void Sram::write_segment(
+    std::size_t tile,
+    std::size_t row,
+    const StreamPayloadTileSegment& values)
+{
+    const auto byte_offset = tile_byte_offset(tile);
+    check_row(row);
+    const auto index = row * tiles_ * kBytesPerTileSegment + byte_offset;
+    if (kPageBytes % kBytesPerTileSegment == 0 ||
+        index % kPageBytes + values.size() <= kPageBytes) {
+        const auto page = index / kPageBytes;
+        auto* storage = pages_[page].get();
+        if (!storage) {
+            if (values == StreamPayloadTileSegment{}) return;
+            storage = &ensure_page(page);
+        }
+        std::memcpy(storage->data() + index % kPageBytes, values.data(), values.size());
+    } else {
+        for (std::size_t lane = 0; lane < values.size(); ++lane)
+            set_byte(row, byte_offset + lane, values[lane]);
+    }
+}
+
+inline void Sram::check_row(std::size_t row) const
+{
+    if (row >= active_rows_) {
+        throw std::out_of_range("SRAM row is outside the configured slice SRAM");
+    }
+}
+
+inline std::size_t Sram::tile_byte_offset(std::size_t tile) const
+{
+    if (tile >= tiles_) {
+        throw std::out_of_range("SRAM tile is outside the configured MEM slice");
+    }
+    return tile * kBytesPerTileSegment;
+}
 
 } // namespace ftlpu

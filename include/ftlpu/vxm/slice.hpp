@@ -54,6 +54,7 @@ public:
     output_destinations_.fill(Hemisphere::East);
     idle_edges_ = owner_ = cycle_ = command_cycle_ = 0;
     active_ = false;
+    settled_ = false;
     topk_ = {};
     weights_ = {};
   }
@@ -61,7 +62,7 @@ public:
     if (active_ || topk_.active() || !weights_.idle())
       return false;
     for (unsigned t = 0; t < kTileCount; ++t)
-      if (!tile_idle(t) || !buffers_[t].empty())
+      if ((!settled_ && !tile_idle(t)) || !buffers_[t].empty())
         return false;
     return true;
   }
@@ -91,6 +92,7 @@ public:
         groups_.emplace_back(*c.groups, c.resident.count, c.resident.interval);
     }
     active_ = true;
+    settled_ = false;
     command_cycle_ = cycle_;
     finished_.fill(false);
     launched_ = {};
@@ -192,6 +194,14 @@ public:
   const auto &required_streams_at(std::size_t t) const {
     return required_.at(t);
   }
+  // The post-tick trace also observes pre-tick input requirements.
+  // Idle alone is insufficient on the final consume or result edge.
+  bool tile_trace_quiet() const {
+    if (!settled_ || topk_was_active_) return false;
+    for (const auto &r : required_)
+      if (r) return false;
+    return true;
+  }
   std::size_t cycle() const { return cycle_ + idle_edges_; }
   std::array<bool, 32> tile_required(std::size_t t) const {
     if (grouped()) {
@@ -208,6 +218,15 @@ public:
   bool expects_input(std::size_t t) const {
     const auto r = tile_required(t);
     return std::ranges::any_of(r, [](bool b) { return b; });
+  }
+  // Only the system adapter calls this, before sampling any inputs. An
+  // ordinary empty edge must have cleared the last output, done pulse,
+  // consume mask and controller state. Always observe external buffers,
+  // Top-K and route weights, even after a long inactive interval.
+  bool advance_if_settled() {
+    if (!settled_ || !idle()) return false;
+    ++cycle_;
+    return true;
   }
   void prepare_cycle(bool timing = false) {
     wake();
@@ -274,27 +293,36 @@ public:
       }
       return;
     }
-    for (unsigned t = 0; t < kTileCount; ++t) {
-      if (timing) {
+    if (timing) {
+      for (unsigned t = 0; t < kTileCount; ++t) {
         for (auto mask = requested_[t]; mask; mask &= mask - 1) {
           const auto s = std::countr_zero(mask);
           const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
           if (fabric[hemisphere_index(input_group_source(s / 2))].segment_valid(column, t, id))
             valid_[t] |= 1u << s;
         }
-        continue;
       }
-      for (unsigned s = 0; s < 32; ++s) {
-        StreamInputPort port(
-            fabric[hemisphere_index(input_group_source(s / 2))], column,
-            direction, "native VXM input");
-        if (!port.segment_valid(t, s))
-          continue;
-        const auto cells = port.peek_segment(t, s);
-        captured_[t] = true;
-        for (unsigned l = 0; l < kLanes; ++l)
-          input_[t].stream[s][l] = cells[l].data;
-      }
+      return;
+    }
+    std::array<std::uint32_t, hw::kHemispheres> inputs{};
+    for (unsigned g = 0; g < 16; ++g)
+      inputs[hemisphere_index(input_group_source(g))] |= std::uint32_t{3} << (g * 2);
+    for (std::size_t h = 0; h < fabric.size(); ++h) {
+      if (!inputs[h]) continue;
+      const auto& f = fabric[h];
+      f.for_each_valid_segment(column, direction,
+        [&](std::size_t t, std::size_t s, bool /* consumed */) {
+          if (s >= 32 || !(inputs[h] & (std::uint32_t{1} << s))) return;
+          const auto id = direction == StreamDirection::East ? StreamId::East(s) : StreamId::West(s);
+          if (const auto* packed = f.packed_view(column, t, id)) {
+            for (unsigned l = 0; l < kLanes; ++l)
+              input_[t].stream[s][l] = packed->bytes[l];
+          } else {
+            const auto& cells = f.segment_view(column, t, id);
+            for (unsigned l = 0; l < kLanes; ++l)
+              input_[t].stream[s][l] = cells[l].data;
+          }
+        });
     }
   }
   void
@@ -329,6 +357,8 @@ public:
     sampled_ = {};
     if (timing && (topk_.active() || !weights_.idle() || owner_))
       throw std::logic_error("Fast does not support dynamic VXM routing");
+    const bool clearing_edge = idle();
+    settled_ = false;
     for (auto &v : outputs_)
       v.clear();
     issued_stages_ = {};
@@ -365,7 +395,13 @@ public:
     if (!weights_.idle())
       weights_.tick(tiles_[0].lane_luts(0));
     for (unsigned t = 0; t < kTileCount; ++t) {
-      auto &in = input_[t];
+      // A tile owns these sampled pins. Use them in place through
+      // publication and drop every byte on all exits, including a fault.
+      auto& in = input_[t];
+      struct ClearPins {
+        rtl::VxmTile::Input& pins;
+        ~ClearPins() { pins = {}; }
+      } clear{in};
       const auto &pre = tile_output(t);
       const bool load_ready = tile_idle(t);
       if (buffers_[t].ready()) {
@@ -389,7 +425,7 @@ public:
           load_ready, pre.execute_ready, pre.done || phase_done);
       if (in.execute)
         launched_[t] = true;
-      sampled_[t] = captured_[t] ? UINT32_MAX : valid_[t];
+      sampled_[t] = (!timing || captured_[t]) ? UINT32_MAX : valid_[t];
       const auto &out = timing && !captured_[t]
           ? tiles_[t].tick_segments(in, valid_[t]) : tiles_[t].tick(in, timing);
       valid_[t] = 0;
@@ -402,6 +438,10 @@ public:
     if (active_ && std::ranges::all_of(finished_, [](bool b) { return b; }) &&
         std::ranges::all_of(tiles_, [](const auto &t) { return t.idle(); }))
       active_ = false;
+    // Tile state can change only in tick or on another command (which
+    // clears this proof). A caller may still hold an input buffer or a
+    // TopK handle, so idle() must keep checking those independently.
+    settled_ = clearing_edge && idle();
     ++cycle_;
   }
 
@@ -497,6 +537,6 @@ private:
     idle_edges_ = 0;
   }
   std::uint64_t owner_{}, cycle_{}, command_cycle_{}, idle_edges_{};
-  bool active_{}, topk_was_active_{};
+  bool active_{}, topk_was_active_{}, settled_{};
 };
 } // namespace ftlpu

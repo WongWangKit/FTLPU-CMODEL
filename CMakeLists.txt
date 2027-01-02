@@ -21,6 +21,8 @@ add_library(ftlpu_cmodel STATIC
     src/mem/sram.cpp
     src/system/stream_topology_builder.cpp
 )
+find_package(Threads REQUIRED)
+target_link_libraries(ftlpu_cmodel PUBLIC Threads::Threads)
 target_include_directories(ftlpu_cmodel PUBLIC
     "${FTLPU_GENERATED_INCLUDE_DIR}"
     include)
@@ -53,6 +55,11 @@ if(FTLPU_BUILD_FULL_SHAPE_TESTS)
     set_tests_properties(model.native.ffn_full PROPERTIES LABELS "model;native;slow" TIMEOUT 600)
 endif()
 
+add_executable(mem_relay_test tests/unit/mem/relay_test.cpp)
+target_link_libraries(mem_relay_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.mem.relay COMMAND mem_relay_test)
+set_tests_properties(unit.mem.relay PROPERTIES LABELS "unit;mem;fast")
+
 add_executable(mem_port_test tests/unit/mem/port_test.cpp)
 target_link_libraries(mem_port_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.mem.port COMMAND mem_port_test)
@@ -67,6 +74,12 @@ add_executable(native_mxm_system_test tests/subsystem/system/native_mxm_test.cpp
 target_link_libraries(native_mxm_system_test PRIVATE ftlpu_cmodel)
 add_test(NAME subsystem.mxm.native COMMAND native_mxm_system_test)
 set_tests_properties(subsystem.mxm.native PROPERTIES LABELS "subsystem;mxm;moe;mem;fast")
+
+add_executable(side_dispatch_test tests/subsystem/system/side_dispatch_test.cpp)
+target_link_libraries(side_dispatch_test PRIVATE ftlpu_cmodel)
+add_test(NAME subsystem.system.side_dispatch COMMAND side_dispatch_test)
+set_tests_properties(subsystem.system.side_dispatch PROPERTIES
+    ENVIRONMENT "FTLPU_SIM_MXM_THREADS=2" TIMEOUT 30 LABELS "subsystem;mxm;mem;fast")
 
 
 add_executable(native_vxm_system_test tests/subsystem/system/native_vxm_test.cpp)
@@ -131,6 +144,9 @@ set_tests_properties(unit.mxm.bf16_direct PROPERTIES LABELS "unit;mxm;fast")
 add_executable(mxm_native_datapath_test tests/unit/mxm/native_datapath_test.cpp)
 target_link_libraries(mxm_native_datapath_test PRIVATE ftlpu_cmodel)
 add_test(NAME unit.mxm.native_datapath COMMAND mxm_native_datapath_test)
+add_executable(mxm_batch_dot_test tests/unit/mxm/batch_dot_test.cpp)
+target_link_libraries(mxm_batch_dot_test PRIVATE ftlpu_cmodel)
+add_test(NAME unit.mxm.batch_dot COMMAND mxm_batch_dot_test)
 set_tests_properties(unit.mxm.native_datapath PROPERTIES LABELS "unit;mxm;fast")
 
 add_executable(rtl_probe tests/unit/rtl/probe.cpp)

@@ -1,5 +1,7 @@
 #include "ftlpu/vxm/program.hpp"
 #include "ftlpu/cmodel.hpp"
+#include "ftlpu/vxm/column_vector.hpp"
+#include <random>
 
 #include <bit>
 #include <cmath>
@@ -22,6 +24,78 @@ template <class F> void reject(F f) {
     return;
   }
   throw std::runtime_error("invalid VXM request accepted");
+}
+
+static void group_vector_math() {
+  using namespace ftlpu::rtl;
+  using O = VxmOperation;
+  using F = Format;
+  VxmTile::Vector a{}, b{}, out{};
+  // Cover both signs, signaling and quiet NaNs, cancellations and all BF16
+  // widening inputs. Scalar bit routines are independent of the host fenv.
+  constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000,
+      0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7f812345, 0xffabffff, 0xffc00001,
+      0x7f7fffff, 0xff7fffff, 0x007f8000, 0x807f8000, 0x3f808000, 0x3f818000, 0x80800001};
+  std::mt19937 rng(913);
+  const auto run = [&](unsigned trials) {
+    for (unsigned t=0; t<trials; ++t) {
+      for (unsigned i=0; i<a.size(); ++i) {
+        const auto n = t * a.size() + i;
+        a[i] = n < std::size(edge)*std::size(edge) ? edge[n % std::size(edge)] : rng();
+        b[i] = n < std::size(edge)*std::size(edge) ? edge[n / std::size(edge)] : rng();
+        if (t%47 == 5) b[i] = a[i] ^ 0x80000000u;
+      }
+      for (auto op : {O::Bypass, O::Negate, O::Add, O::Subtract, O::Multiply, O::Max}) {
+        vxmath::basic_lanes(out, op, a, b);
+        for (unsigned i=0; i<a.size(); ++i)
+          check(out[i] == vxmath::basic(op, F::Fp32, a[i], b[i]), "NVX3 host vector and scalar paths diverged");
+      }
+      out = a;
+      vxmath::convert_lanes(out, F::Fp32, F::Bf16);
+      for (unsigned i=0; i<a.size(); ++i) {
+        check(out[i] == vxmath::convert(true, F::Fp32, F::Bf16, a[i]).bits, "NVX3 host vector and scalar paths diverged");
+        a[i] = 0xa5000000u | std::uint32_t(t*a.size()+i);
+      }
+      out = a;
+      vxmath::convert_lanes(out, F::Bf16, F::Fp32);
+      for (unsigned i=0; i<a.size(); ++i)
+        check(out[i] == vxmath::convert(true, F::Bf16, F::Fp32, a[i]).bits, "NVX3 host vector and scalar paths diverged");
+    }
+  };
+  run(8192);
+#ifdef FTLPU_X86_DOT
+  const auto before = _mm_getcsr();
+  for (const unsigned control : {0u, 0x2000u, 0x4000u, 0x6000u, 0x8000u, 0x0040u, 0x8040u}) {
+    _mm_setcsr((before & ~0xe040u) | control);
+    run(512);
+    check(_mm_getcsr() == ((before & ~0xe040u) | control), "NVX3 host vector and scalar paths diverged");
+  }
+  _mm_setcsr(before);
+#endif
+}
+
+void ready_result_is_live() {
+  constexpr unsigned latency = vxm_operation_cycles(VxmOperation::Multiply);
+  VxmAlu alu(0);
+  LaneLuts tables{};
+  VxmAlu::Request r{VxmOperation::Multiply, Format::Fp32, 0x3f800000, 0x40000000, 19};
+  for (int i = 0; i < 32; ++i)
+    check(!alu.has_result_in_flight() && !alu.tick({}, tables), "idle ALU produced data");
+  const auto immediate = alu.tick(r, tables);
+  if (latency == 1) {
+    check(immediate && !alu.has_result_in_flight(), "single-edge result missing");
+    return;
+  }
+  check(!immediate, "early result");
+  for (unsigned edge = 2; edge < latency; ++edge)
+    check(alu.has_result_in_flight() && !alu.tick({}, tables), "lost multiply");
+  check(alu.ready() && alu.has_result_in_flight(), "ready stage still owes a result");
+  auto y = alu.tick({}, tables);
+  check(y && y->bits == 0x40000000 && y->tag == 19 && !alu.has_result_in_flight(),
+        "wrong retirement or tag");
+  alu.tick(r, tables);
+  alu.reset();
+  check(!alu.has_result_in_flight() && !alu.tick({}, tables), "reset retained ALU result");
 }
 
 void log_latency(unsigned stage, Format format) {
@@ -278,6 +352,8 @@ int main() try {
   }
   timed_accumulator();
   timed_feedback();
+  group_vector_math();
+  ready_result_is_live();
   native_ports();
   schedule();
   std::cout << "VXM native ALU, mirrored chains and program timing passed\n";

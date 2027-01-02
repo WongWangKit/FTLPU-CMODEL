@@ -1,5 +1,11 @@
 # FTLPU-CMODEL
 
+[仿真速度与逐拍核验](docs/simulation-speed/README.md) ·
+[主线集成回归](docs/simulation-speed/integration.zh-CN.md) ·
+[Fast 静态时序](docs/fast_timing.zh-CN.md) ·
+[离线性能看板](docs/simulation-speed/index.html) ·
+[复现命令](tools/simbench/README.md)
+
 整机 VXM 使用原生 tile 和驻留控制器，包含八拍特殊函数、FP32 两拍 SR 传输和 MoE 集成。
 接口、时序和执行边界见 [VXM 整机说明](docs/native_vxm_system.zh-CN.md)。
 
@@ -120,7 +126,7 @@ ctest --test-dir build -C Release --output-on-failure
 - `include/ftlpu/core/`：硬件常量、stream、FP16 和 ISA codec。
 - `include/ftlpu/mem/` 包含[共用的 Bank 执行逻辑、SRAM 和独立端口适配器](docs/rtl_alignment.md#mem)。
 - `include/ftlpu/mxm/` 包含原生程序前端、权重入口、Supercell 阵列和 FP32 累加器。
-- `include/ftlpu/vxm/` 包含原生 ALU、Tile、驻留控制器、NVX1 程序、整机 Slice 和 MoE 路由。
+- `include/ftlpu/vxm/` 包含原生 ALU、Tile、驻留控制器、NVX3 本地流与分组程序、整机 Slice 和 MoE 路由。
 - [SXM](docs/sxm_instruction_status.md) 通过 `sxm.transpose_architecture` 选择 `mem-buffered` 或 `fifo` 整矩阵转置。两者每个 SL 都使用一份移位寄存器阵列，`VectorRotate` 使用分级 2 选 1 MUX。
 - `include/ftlpu/system/`：ICU、stream topology 和完整芯片集成。
 - `tests/`：单元测试和离线整系统数值回归。

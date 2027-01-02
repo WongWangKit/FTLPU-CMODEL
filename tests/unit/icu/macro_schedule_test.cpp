@@ -55,6 +55,29 @@ try {
             q.prefetch_raw_macro();
         }
     };
+    // Empty native queues still expose every RUN edge and retain their
+    // exact current cycle on any number of intervening HOLD edges.
+    Queue empty;
+    for (unsigned i = 0; i < 64; ++i) {
+        require(!empty.dispatch_next() && empty.last_trace().cycle == i &&
+                empty.last_trace().action == IcuQueueAction::Idle,
+                "empty native clock diverged");
+        empty.hold_compute_cycle();
+        empty.hold_compute_cycle();
+        require(empty.last_trace().cycle == i + 1 && empty.cycle() == i + 1 &&
+                empty.last_trace().action == IcuQueueAction::ProgramPaused &&
+                !empty.last_trace().issue_pc && !empty.last_trace().fetch_completed_pc,
+                "empty native queue failed to hold");
+    }
+    empty.reset();
+    empty.append_program(MemInstruction::Read(33, 0));
+    auto firstAfterReset = empty.dispatch_next();
+    require(firstAfterReset && firstAfterReset->address == 33 && !empty.dispatch_next() &&
+            !empty.last_trace().issue_pc && empty.cycle() == 2,
+            "empty cache survived replacement or retained issue");
+    empty.dispatch_into(firstAfterReset);
+    require(!firstAfterReset && empty.last_trace().cycle == 2 && empty.cycle() == 3,
+            "quiet native dispatch published a previous instruction");
     Queue queue;
     queue.push_macro(IcuMacroSchedule {
         3, 3, 2, 1, 2, 8, 16,
@@ -64,8 +87,9 @@ try {
     prime(queue);
     std::vector<std::pair<std::size_t, std::size_t>> issues;
     for (std::size_t cycle = 0; cycle < 16; ++cycle) {
-        if (const auto instruction = queue.tick())
-            issues.emplace_back(cycle, instruction->address);
+        std::optional<MemInstruction> instruction;
+        queue.dispatch_into(instruction);
+        if (instruction) issues.emplace_back(cycle, instruction->address);
     }
     require(issues == std::vector<std::pair<std::size_t, std::size_t>> {
         {3, 100}, {5, 101}, {7, 102},
@@ -168,6 +192,27 @@ try {
             && unpackedContext.inner_remaining == 4096
             && unpackedContext.next_issue_cycle == 23,
         "packed Active Context did not advance its inner state");
+    // Compare the complete RAM image on every edge, including row changes,
+    // signed affine updates, non-power-of-two periods and maximum counts.
+    auto compare_cursor = [](const IcuMacroSchedule& schedule) {
+        const auto image = MemContextCodec::pack_initial(schedule, MemInstruction::Read(100,3));
+        MemContextCodec::IssueCursor cursor(image);
+        auto reference = MemContextCodec::unpack(image);
+        for (;;) {
+            require(cursor.image().words == MemContextCodec::pack(reference).words &&
+                    cursor.instruction().address == reference.instruction.address,
+                    "incremental issue changed physical context");
+            const bool done = MemContextCodec::advance_after_issue(reference);
+            require(cursor.advance() == done, "incremental issue changed release");
+            if (done) break;
+        }
+    };
+    compare_cursor(wideCountSchedule);
+    compare_cursor({0, 65536, 1, 0, 1, 65536, 0, IcuInductionTarget::None});
+    for (int stride=-2; stride<=2; ++stride)
+        for (int delta=-3; delta<=3; ++delta)
+            compare_cursor({3, 23, 5, stride, 7, 123, delta, IcuInductionTarget::MemAddress});
+
     const auto maximumCountContext = MemContextCodec::unpack(
         MemContextCodec::pack_initial(
             IcuMacroSchedule {0, 65536, 1, 0, 1, 1, 0,

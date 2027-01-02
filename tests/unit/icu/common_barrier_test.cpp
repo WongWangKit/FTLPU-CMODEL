@@ -455,6 +455,7 @@ void rotating_mem_bank()
 {
     constexpr auto tiles = hw::kTileRows;
     MemArrayModel::Bank full, fast;
+    full.enable_events(false);
     fast.enable_events();
     const auto issue = [&](unsigned ch, MemInstruction op) {
         require(full.issue(ch, op) && fast.issue(ch, op), "unexpected MEM stall");

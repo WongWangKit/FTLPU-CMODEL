@@ -3,7 +3,6 @@
 #include "ftlpu/icu/queue_control_pool.hpp"
 #include <algorithm>
 #include <cstdint>
-#include <deque>
 #include <optional>
 #include <vector>
 
@@ -33,7 +32,9 @@ public:
                 throw StaticScheduleError("invalid queue control entry or order");
         }
         *this=IcuQueueControlFrontend{};
-        entries_=std::move(entries); cache_depth_=cache_depth; latency_=read_latency;
+        entries_ = std::move(entries);
+        slots_.resize(std::min(cache_depth, entries_.size()));
+        latency_ = read_latency;
     }
     void configure_shared(IcuQueueControlPool& pool, std::vector<IcuQueueControl> entries, std::size_t limit)
     {
@@ -43,22 +44,26 @@ public:
     void begin_cycle()
     {
         if(pool_) return;
-        while (!pending_.empty() && !pending_.front().remaining) {
-            if (cache_.size() == cache_depth_)
-                throw StaticScheduleError("queue control response has no reserved credit");
-            cache_.push_back(pending_.front().entry); pending_.pop_front();
-        }
+        if (live() > slots_.size())
+            throw StaticScheduleError("queue control response has no reserved credit");
+        while (ready_ < live() && !slot(ready_).remaining)
+            ++ready_;
     }
     void end_cycle()
     {
-        if(pool_) return;
-        if (fetch_ < entries_.size() && cache_.size()+pending_.size() < cache_depth_)
-            pending_.push_back({entries_[fetch_++],latency_});
-        for (auto& p:pending_) if (p.remaining) --p.remaining;
+        if (pool_) return;
+        if (fetch_ < entries_.size() && live() < slots_.size()) {
+            slot(live()) = {entries_[fetch_], latency_};
+            ++fetch_;
+        }
+        for (std::size_t i = ready_; i < live(); ++i) {
+            auto& pending = slot(i);
+            if (pending.remaining) --pending.remaining;
+        }
     }
     void prime_cycle() { begin_cycle(); end_cycle(); }
     bool primed() const noexcept
-    { return pool_ ? pool_->primed(handle_) : cache_.size() == std::min(cache_depth_,entries_.size()); }
+    { return pool_ ? pool_->primed(handle_) : ready_ == slots_.size(); }
     bool done() const noexcept { return pool_ ? pool_->done(handle_) : retired_ == entries_.size(); }
     std::size_t retired() const noexcept { return pool_ ? pool_->retired(handle_) : retired_; }
     std::size_t size() const noexcept { return pool_ ? pool_->size(handle_) : entries_.size(); }
@@ -71,12 +76,12 @@ public:
         if (entries_[retired_].cycle < cycle)
             throw StaticScheduleError("queue control boundary was missed");
         if (entries_[retired_].cycle != cycle) return nullptr;
-        if (cache_.empty())
+        if (!ready_)
             throw StaticScheduleError("queue control cache underflow at dispatch boundary");
-        return &cache_.front();
+        return &slots_[first_].entry;
     }
     const IcuQueueControl* cached_due(std::size_t cycle) const noexcept
-    { return pool_ ? pool_->cached_due(handle_,cycle) : (!cache_.empty() && cache_.front().cycle == cycle ? &cache_.front() : nullptr); }
+    { return pool_ ? pool_->cached_due(handle_,cycle) : (ready_ && slots_[first_].entry.cycle == cycle ? &slots_[first_].entry : nullptr); }
     // Shared fetch progresses independently. Private caches still need
     // this queue's begin/end edges until they have retired all controls.
     std::size_t quiet_edges(std::size_t cycle, std::size_t limit) const {
@@ -86,17 +91,29 @@ public:
     void retire()
     {
         if(pool_) {pool_->retire(handle_);return;}
-        if (cache_.empty()) throw StaticScheduleError("queue control retired without a fetched entry");
-        cache_.pop_front(); ++retired_;
+        if (!ready_) throw StaticScheduleError("queue control retired without a fetched entry");
+        if (++first_ == slots_.size()) first_ = 0;
+        --ready_;
+        ++retired_;
     }
 private:
     IcuQueueControlPool* pool_{nullptr};
     IcuQueueControlPool::Handle handle_{};
     struct Pending { IcuQueueControl entry; std::size_t remaining; };
     std::vector<IcuQueueControl> entries_{};
-    std::deque<IcuQueueControl> cache_{};
-    std::deque<Pending> pending_{};
-    std::size_t cache_depth_{0},latency_{0},fetch_{0},retired_{0};
+    // Private control RAM only. A fetch reserves one cache slot through
+    // retirement, even during the RAM response latency. The ready prefix
+    // grows at begin_cycle; zero-latency bypass at end_cycle is forbidden.
+    // Shared or empty partitions allocate no private cache storage.
+    std::vector<Pending> slots_;
+    std::size_t first_{}, ready_{}, latency_{}, fetch_{}, retired_{};
+
+    std::size_t live() const noexcept { return fetch_ - retired_; }
+    Pending& slot(std::size_t offset) noexcept
+    {
+        const auto index = first_ + offset;
+        return slots_[index < slots_.size() ? index : index - slots_.size()];
+    }
 };
 
 } // namespace ftlpu

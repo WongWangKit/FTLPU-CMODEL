@@ -1,5 +1,6 @@
 #pragma once
 #include "ftlpu/vxm/group_wave.hpp"
+#include "ftlpu/vxm/column_vector.hpp"
 #include <utility>
 
 namespace ftlpu::rtl {
@@ -153,10 +154,12 @@ public:
         out.issued_stages|=1u<<i;
         if (c.opcode) out.arithmetic_stages|=1u<<i;
       } else sf|=1u<<(i-16);
-      if (!timing) for (unsigned l=0;l<lanes;++l) {
-        auto &v=t.data[l];
-        if (i<16) v=vxmath::basic(VxmOperation(c.opcode),Format::Fp32,x[l],y[l]);
-        else {
+      if (!timing) {
+        // Vectorize only the lanes of this single issued ALU operation.
+        // Group latency, link occupancy, SFU ports and row tags stay scalar.
+        if (i<16) vxmath::basic_lanes(t.data,VxmOperation(c.opcode),x,y);
+        else for (unsigned l=0;l<lanes;++l) {
+          auto &v=t.data[l];
           unsigned f=c.opcode-6;
           const auto &bank=tile.group_luts(i-16,l)[f];
           bool fault=false;
@@ -165,7 +168,9 @@ public:
           else v=VxmArithmetic::log(Format::Fp32,x[l],bank,fault);
           if (fault) throw std::logic_error("NVX3 wave SFU arithmetic fault");
         }
-        if (c.bf16) v=vxmath::widen(std::uint16_t(vxmath::narrow(v,Format::Bf16)),Format::Bf16);
+        // The group port uses narrow/widen, including its NaN sign rule.
+        if (c.bf16) for (auto &v:t.data)
+          v=vxmath::widen(std::uint16_t(vxmath::narrow(v,Format::Bf16)),Format::Bf16);
       }
       u.alu.put(edge,t);
       ++pending_;

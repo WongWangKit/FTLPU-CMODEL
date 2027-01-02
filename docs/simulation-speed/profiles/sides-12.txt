@@ -1,0 +1,112 @@
+Total samples: 74176, end: 74176
+function
+ 37.3%    27638 std::__atomic_base<unsigned int>::load
+  9.6%     7095 MxmDispatch::Worker::loop
+  2.4%     1799 libc.so.6
+  2.2%     1640 DistributedIcuQueue<MemInstruction, 96ul, 131072ul, 16ul, 1ul, 32ul,
+  2.2%     1629 rtl::fp::dot
+  1.9%     1377 rtl::PacketPipe::tick
+  1.8%     1340 StreamRegisterFabric::stage_link
+  1.6%     1216 MxmDispatch::Worker::finish
+  1.2%      855 software::runtime::pack_weight_binding_page
+  1.1%      827 _mm_pause
+  1.1%      792 rtl::MxmCore::tick_vnni
+  1.0%      758 InstructionControlUnit::dispatch
+  1.0%      727 rtl::MxmCore::clock_row
+  0.9%      697 software::runtime::
+  0.9%      674 StreamRegisterFabric::share
+  0.8%      585 software::runtime::validate_common_page_storage
+  0.8%      572 StreamRegisterFabric::clear
+  0.7%      553 Sram::read_segment
+  0.7%      544 _mm512_set1_epi32
+  0.6%      448 StreamRegisterFabric::sample_payload
+  0.6%      412 operator
+  0.5%      387 std::vector<StreamRegisterFabric::Entry, std::allocator<StreamRegisterFabric::Entry> >::operator[]
+  0.5%      352 auto software::runtime::resolve_ddr_input
+  0.4%      333 _mm512_dpwssd_epi32
+  0.4%      324 void C2cRxSlice::evaluate_shared<C2cDmaEngine, TspSliceSystem::evaluate_c2c
+  0.4%      295 MemArrayModel::MemTransfer& std::vector<MemArrayModel::MemTransfer, std::allocator<MemArrayModel::MemTransfer> >::emplace_back<MemArrayModel
+  0.4%      290 _mm512_add_round_ps
+  0.4%      282 StreamRegisterFabric::Group::push_back
+  0.4%      282 rtl::VxmColumnEngine::tick
+  0.4%      272 rtl::fp::narrow_dot
+  0.4%      269 rtl::fp::add_packet
+  0.3%      259 rtl::Accumulator::tick
+  0.3%      257 Ddr4Model::tick_banked
+  0.3%      254 __gnu_cxx::__normal_iterator<std::optional<unsigned char> const*, std::vector<std::optional<unsigned char>, std::allocator<std::optional<uns
+  0.3%      253 memcpy
+  0.3%      248 rtl::PacketPipe::partial
+source
+ 37.3%    27639 atomic_base.h
+ 11.5%     8553 mxm_dispatch.hpp
+  6.8%     5035 stream_fabric.hpp
+  3.1%     2269 libc.so.6
+  2.9%     2176 float_bits.hpp
+  2.9%     2120 weight_page_builder.cpp
+  2.8%     2107 distributed_queue.hpp
+  2.8%     2051 packet_cell.hpp
+  2.7%     1994 avx512fintrin.h
+  2.0%     1491 stl_vector.h
+  1.9%     1409 mem_array.hpp
+  1.5%     1098 native_core.hpp
+  1.4%     1069 string_fortified.h
+  1.1%      851 icu.hpp
+  1.1%      828 xmmintrin.h
+  1.1%      820 native_datapath.hpp
+  1.1%      795 common_transport_validation.hpp
+  0.9%      654 vector.tcc
+  0.9%      635 slice.hpp
+  0.8%      621 ddr4.hpp
+  0.8%      605 narrow_dot.hpp
+  0.8%      597 stored_ddr_binding.hpp
+  0.8%      574 sram.hpp
+  0.8%      569 stl_algobase.h
+  0.6%      479 column_engine.hpp
+  0.6%      475 stl_bvector.h
+  0.6%      429 stl_iterator.h
+  0.5%      353 native_mxm.hpp
+  0.4%      333 avx512vnniintrin.h
+  0.4%      324 libstdc++.so.6.0.30
+  0.4%      310 tsp_slice_system.hpp
+  0.4%      303 optional
+  0.4%      299 stl_deque.h
+  0.4%      291 runtime_execution_trace.cpp
+  0.4%      273 hashtable.h
+  0.3%      242 macro_bitstream_decoder.hpp
+line
+ 37.3%    27638 atomic_base.h:488
+  9.6%     7092 mxm_dispatch.hpp:72
+  1.6%     1189 mxm_dispatch.hpp:96
+  1.4%     1021 string_fortified.h:29
+  1.1%      827 xmmintrin.h:1331
+  0.9%      676 stl_vector.h:1046
+  0.7%      544 avx512fintrin.h:4130
+  0.7%      494 sram.hpp:72
+  0.6%      463 icu.hpp:1510
+  0.6%      462 stream_fabric.hpp:396
+  0.6%      423 vector.tcc:117
+  0.6%      422 weight_page_builder.cpp:1819
+  0.6%      409 libc.so.6:0x1aedd3
+  0.5%      405 weight_page_builder.cpp:111
+  0.5%      385 stl_vector.h:919
+  0.4%      333 avx512vnniintrin.h:92
+  0.4%      323 stored_ddr_binding.hpp:131
+  0.4%      317 stream_fabric.hpp:561
+  0.4%      317 common_transport_validation.hpp:182
+  0.4%      304 stl_iterator.h:1054
+  0.4%      290 avx512fintrin.h:2468
+  0.4%      268 weight_page_builder.cpp:1820
+  0.4%      261 float_bits.hpp:229
+  0.3%      252 packet_cell.hpp:100
+  0.3%      235 avx512fintrin.h:6450
+  0.3%      232 weight_page_builder.cpp:555
+  0.3%      230 weight_page_builder.cpp:1146
+  0.3%      228 stream_fabric.hpp:596
+  0.3%      226 stl_bvector.h:87
+  0.3%      226 packet_cell.hpp:154
+  0.3%      226 stl_algobase.h:2069
+  0.3%      208 stream_fabric.hpp:171
+  0.3%      202 stream_fabric.hpp:592
+  0.3%      202 macro_bitstream_decoder.hpp:234
+  0.3%      193 stream_fabric.hpp:152
+  0.3%      186 stl_bvector.h:348

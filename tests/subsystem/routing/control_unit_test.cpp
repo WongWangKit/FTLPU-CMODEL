@@ -83,7 +83,7 @@ static RoutingTensorView view(RoutingElement f, std::uint32_t rows,
 static void scenario(std::size_t latency) {
   auto rig = std::make_unique<Rig>(latency);
   auto &r = *rig;
-  constexpr std::uint32_t T = 7, E = 5, K = 3, H = 64;
+  constexpr std::uint32_t T = 7, E = 5, K = 3, H = 2*hw::kPhysicalVectorBytes;
   RoutingDescriptor select;
   auto &s = select.select;
   s.tokens = T;
@@ -273,13 +273,13 @@ static void limits_and_same_bank() {
   p.opcode = RoutingOpcode::Plan;
   r->run(p, 2);
   for (auto type : {RoutingElement::F16, RoutingElement::BF16}) {
-    auto src = view(type, 4, 32, 24, 64, 0, 1),
-         dst = view(type, 3, 32, 24, 256, 0, 1);
+    auto src = view(type, 4, hw::kPhysicalVectorBytes, 24, 64, 0, 1),
+         dst = view(type, 3, hw::kPhysicalVectorBytes, 24, 256, 0, 1);
     for (std::size_t t = 0; t < 4; ++t)
-      for (std::size_t c = 0; c < 32; ++c)
+      for (std::size_t c = 0; c < hw::kPhysicalVectorBytes; ++c)
         r->put(src, t, c, static_cast<std::uint32_t>(t * 100 + c));
     for (std::size_t t = 0; t < 3; ++t)
-      for (std::size_t c = 0; c < 32; ++c)
+      for (std::size_t c = 0; c < hw::kPhysicalVectorBytes; ++c)
         r->put(dst, t, c, 0xbeef);
     RoutingDescriptor a;
     a.opcode = RoutingOpcode::Address;
@@ -290,7 +290,7 @@ static void limits_and_same_bank() {
     r->run(a, type == RoutingElement::F16 ? 3 : 4);
     require(r->rcu.block_info().valid_rows == 1 && !r->rcu.block_info().more,
             "tail block length");
-    for (std::size_t c = 0; c < 32; ++c) {
+    for (std::size_t c = 0; c < hw::kPhysicalVectorBytes; ++c) {
       require(r->get(dst, 0, c) == 300 + c, "same single-port bank Gather");
       require(r->get(dst, 1, c) == 0xbeef && r->get(dst, 2, c) == 0xbeef,
               "Gather wrote padding rows");
@@ -334,11 +334,11 @@ static void ownership_and_backpressure() {
   r->run(plan, 2);
   RoutingDescriptor a;
   a.opcode = RoutingOpcode::Address;
-  a.address.source = view(RoutingElement::BF16, 4, 64, 24, 64);
-  a.address.destination = view(RoutingElement::BF16, 4, 64, 26, 128, 1, 1);
+  a.address.source = view(RoutingElement::BF16, 4, 2*hw::kPhysicalVectorBytes, 24, 64);
+  a.address.destination = view(RoutingElement::BF16, 4, 2*hw::kPhysicalVectorBytes, 26, 128, 1, 1);
   a.address.max_rows = 4;
   for (std::size_t t = 0; t < 4; ++t)
-    for (std::size_t c = 0; c < 64; ++c)
+    for (std::size_t c = 0; c < 2*hw::kPhysicalVectorBytes; ++c)
       r->put(a.address.source, t, c, static_cast<std::uint32_t>(100 * t + c));
   r->rcu.start({RoutingOpcode::Address, 0, 3}, a, 1);
   rejects([&] { r->rcu.reset_program(); });
@@ -378,7 +378,7 @@ static void ownership_and_backpressure() {
   require(r->rcu.statistics().peak_addresses == RoutingConfig::address_depth,
           "address FIFO never exercised full credit");
   for (std::size_t t = 0; t < 4; ++t)
-    for (std::size_t c = 0; c < 64; ++c)
+    for (std::size_t c = 0; c < 2*hw::kPhysicalVectorBytes; ++c)
       require(r->get(a.address.destination, t, c) == 100 * t + c,
               "lost/repeated Gather under backpressure");
   require(r->rcu.statistics().address_wait_cycles > 0,
@@ -407,10 +407,10 @@ static void combine_case(bool half=false) {
   SystemHardwareConfiguration cfg;cfg.routing.enabled=true;
   auto chip=std::make_unique<TspSliceSystem>(cfg);
   const auto put=[&](const RoutingTensorView &v,unsigned r,unsigned c,std::uint32_t bits) {
-    for(unsigned p=0;p<v.bytes();++p) {const auto q=v.planes[p];chip->mem_array(static_cast<Hemisphere>(q.hemisphere)).set_sram_byte(q.slice,q.bank,v.row(r,c,p),c%32,static_cast<std::uint8_t>(bits>>(8*p)));}
+    for(unsigned p=0;p<v.bytes();++p) {const auto q=v.planes[p];chip->mem_array(static_cast<Hemisphere>(q.hemisphere)).set_sram_byte(q.slice,q.bank,v.row(r,c,p),c%hw::kPhysicalVectorBytes,static_cast<std::uint8_t>(bits>>(8*p)));}
   };
   const auto get=[&](const RoutingTensorView &v,unsigned r,unsigned c) {
-    std::uint32_t bits=0;for(unsigned p=0;p<v.bytes();++p){const auto q=v.planes[p];bits|=std::uint32_t(chip->mem_array(static_cast<Hemisphere>(q.hemisphere)).sram_byte(q.slice,q.bank,v.row(r,c,p),c%32))<<(8*p);}return bits;
+    std::uint32_t bits=0;for(unsigned p=0;p<v.bytes();++p){const auto q=v.planes[p];bits|=std::uint32_t(chip->mem_array(static_cast<Hemisphere>(q.hemisphere)).sram_byte(q.slice,q.bank,v.row(r,c,p),c%hw::kPhysicalVectorBytes))<<(8*p);}return bits;
   };
   RoutingDescriptor select;select.select.tokens=2;select.select.experts=2;select.select.k=2;
   select.select.choice_scores=view(RoutingElement::F32,2,2,20);
@@ -423,15 +423,15 @@ static void combine_case(bool half=false) {
     chip->routing().start({d.opcode,0,1},d,1);
     for(unsigned n=0;!chip->routing().idle();++n){require(n<10000,"combine setup timeout");chip->tick({});}
   }
-  RouteCombineDescriptor d;d.source=view(half?RoutingElement::F16:RoutingElement::BF16,4,64,0,0,1);
-  d.destination=view(d.source.element,2,64,10,0,0,1);
+  RouteCombineDescriptor d;d.source=view(half?RoutingElement::F16:RoutingElement::BF16,4,2*hw::kPhysicalVectorBytes,0,0,1);
+  d.destination=view(d.source.element,2,2*hw::kPhysicalVectorBytes,10,0,0,1);
   for(unsigned j=0;j<4;++j) {
     const auto a=chip->routing().assignments()[j];
-    for(unsigned c=0;c<64;++c)put(d.source,j,c,encode(a.token+1.f+a.slot*0.0625f+c/256.f));
+    for(unsigned c=0;c<2*hw::kPhysicalVectorBytes;++c)put(d.source,j,c,encode(a.token+1.f+a.slot*0.0625f+c/256.f));
   }
-  auto sentinel=d.destination;sentinel.rows=1;sentinel.columns=32;
+  auto sentinel=d.destination;sentinel.rows=1;sentinel.columns=hw::kPhysicalVectorBytes;
   for(auto &p:sentinel.planes)p.base_row+=4;
-  for(unsigned c=0;c<32;++c)put(sentinel,0,c,0xbeef);
+  for(unsigned c=0;c<hw::kPhysicalVectorBytes;++c)put(sentinel,0,c,0xbeef);
   auto &controller=chip->routing_combine();
   rejects([&]{controller.start({RoutingOpcode::Combine,0,2},d,1,chip->routing());});
   controller.publish_outputs(1,chip->routing().plan_epoch(),1,d.source);
@@ -444,15 +444,18 @@ static void combine_case(bool half=false) {
   require(!controller.idle() && controller.statistics().committed_segments==0,"combine completed during bank backpressure");
   chip->mem_array(Hemisphere::East).release_routing_bank(10,1,777);
   for(unsigned n=0;!controller.idle();++n){require(n<20000,"combine pipeline timeout");require(!chip->can_load_program(),"program switch during combine");chip->tick({});}
-  for(unsigned t=0;t<2;++t)for(unsigned c=0;c<64;++c) {
+  for(unsigned t=0;t<2;++t)for(unsigned c=0;c<2*hw::kPhysicalVectorBytes;++c) {
     const float first=decode(encode(t+1.f+c/256.f))*0.1f;
     const float second=decode(encode(t+1.f+0.0625f+c/256.f))*0.9f;
-    require(get(d.destination,t,c)==encode(first+second),"VXM weighted combine result mismatch");
-    require(get(sentinel,0,c%32)==0xbeef,"combine tail overwrite");
+    if (get(d.destination,t,c) != encode(first+second))
+      throw std::runtime_error("VXM combine mismatch token=" + std::to_string(t) +
+          " column=" + std::to_string(c) + " observed=" + std::to_string(get(d.destination,t,c)) +
+          " expected=" + std::to_string(encode(first+second)));
+    require(get(sentinel,0,c%hw::kPhysicalVectorBytes)==0xbeef,"combine tail overwrite");
   }
-  require(controller.statistics().contributions==8 && controller.statistics().committed_segments==32 && controller.statistics().bank_wait>0,"combine accounting");
+  require(controller.statistics().contributions==8 && controller.statistics().committed_segments==8*hw::kTileRows && controller.statistics().bank_wait>0,"combine accounting");
   rejects([&]{controller.start({RoutingOpcode::Combine,0,2},d,1,chip->routing());});
-  std::cout<<"combine "<<(half?"FP16":"BF16")<<" K2 H64 cycles="<<controller.statistics().cycles<<" exact\n";
+  std::cout<<"combine "<<(half?"FP16":"BF16")<<" K2 H"<<2*hw::kPhysicalVectorBytes<<" cycles="<<controller.statistics().cycles<<" exact\n";
 }
 static void vxm_selection_protocol() {
   Rig rig;

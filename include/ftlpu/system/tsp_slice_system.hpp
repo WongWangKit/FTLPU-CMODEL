@@ -14,6 +14,7 @@
 #include "ftlpu/core/stream_port.hpp"
 #include "ftlpu/mem/mem_array.hpp"
 #include "ftlpu/mxm/mxm.hpp"
+#include "ftlpu/system/mxm_dispatch.hpp"
 #include "ftlpu/sxm/slice.hpp"
 #include "ftlpu/system/hardware_configuration.hpp"
 #include "ftlpu/system/icu.hpp"
@@ -24,6 +25,7 @@
 
 #include <array>
 #include <chrono>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -869,7 +871,7 @@ private:
     {
         require_phase(CyclePhase::MxmEvaluated, "evaluating VXM");
         if (fast_ && vxm_.idle()) vxm_.advance_idle(1);
-        else {
+        else if (fast_ || !vxm_.advance_if_settled()) {
             vxm_.prepare_cycle(fast_);
             transfer_mem_edges_to_vxm(sinks);
             vxm_.tick(sinks.vxm, sinks.vxm_log_tile, fast_);
@@ -895,10 +897,34 @@ private:
         phase_ = CyclePhase::VxmEvaluated;
     }
 
+    // The system owns its immutable topology. Selections are externally
+    // mutable (even by assignment), so compare the actual switch vector.
+    // Rebuild in route order and publish only a fully validated selection.
+    void stage_selected_links(std::size_t hemisphere, StreamRegisterFabric& fabric)
+    {
+        if (fabric.column_count() != stream_layout_.topology.column_count())
+            throw std::invalid_argument("stream fabric column count does not match topology");
+        auto& cache = route_cache_[hemisphere];
+        const auto& selection = active_stream_routes_[hemisphere];
+        if (!cache.valid || cache.switches != selection.switches()) {
+            auto links = stream_layout_.topology.active_links(selection);
+            cache.switches = selection.switches();
+            cache.links = std::move(links);
+            cache.valid = true;
+        }
+        fabric.stage_links(cache.links);
+    }
+
     void mem_sxm_commit_phase(LogSinks sinks)
     {
         require_phase(CyclePhase::VxmEvaluated, "committing MEM and SXM");
-        for (std::size_t hemisphere = 0; hemisphere < hw::kHemispheres; ++hemisphere) {
+        // Text sinks may alias and must see complete records in source order.
+        // External chip links can also be shared by the system harness.
+        const bool serial = fast_ || host_profile_.enabled || sinks.mem || sinks.sxm ||
+            std::ranges::any_of(peers_, [](const auto& side) {
+                return std::ranges::any_of(side, [](const auto& port) { return port.rx != nullptr; });
+            });
+        mxm_dispatch_.tick_sides(serial, [&](std::size_t hemisphere, MxmDispatch::TransportOrder* order) {
             try {
                 auto& fabric = streams_[hemisphere];
                 if (sinks.mem != nullptr) {
@@ -923,10 +949,12 @@ private:
                 }
                 loads_[hemisphere].commit(mems_[hemisphere], cycle_);
                 if (p.enabled) p.mem_ns += HostProfile::lap(mark);
+                if (order && hemisphere == 1 && !order->wait()) return;
                 if (has_c2c(static_cast<Hemisphere>(hemisphere))) {
                     evaluate_c2c(hemisphere, fabric);
                     if (p.enabled) p.c2c_ns += HostProfile::lap(mark);
                 }
+                if (order && hemisphere == 0) order->release();
                 const auto& selection = active_stream_routes_[hemisphere];
                 if (fast_) {
                     auto& cache = routes_[hemisphere];
@@ -940,7 +968,7 @@ private:
                     }
                     if (!fabric.empty()) fabric.stage_live_links(cache.destinations);
                 } else {
-                    stream_layout_.topology.stage_active_routes(fabric, selection);
+                    stage_selected_links(hemisphere, fabric);
                 }
                 if (p.enabled) p.routes_ns += HostProfile::lap(mark);
                 fabric.commit_cycle();
@@ -965,7 +993,7 @@ private:
                             << " system_cycle " << cycle_ << '\n';
                 sxms_[hemisphere].log_cycle(*sinks.sxm);
             }
-        }
+        });
         phase_ = CyclePhase::MemSxmCommitted;
     }
 
@@ -1102,6 +1130,15 @@ private:
 
     void tick_mxm_datapaths(LogSinks sinks)
     {
+        if (!fast_ && mxm_dispatch_.enabled()) {
+            mxm_dispatch_.tick(mxms_, [&](std::size_t i) -> auto& {
+                return streams_[hemisphere_index(mxm_hemisphere(i))];
+            }, [&](std::size_t i) {
+                if (sinks.mxm) *sinks.mxm << "native MXM" << i << " cycle " << cycle_ << '\n';
+            }, stream_layout_.mxm_activation_input.column, stream_layout_.mxm_weight_input.column,
+               stream_layout_.mxm_weight_input.direction, stream_layout_.mxm_result_output.column, cycle_);
+            return;
+        }
         for (std::size_t mxm = 0; mxm < kMxmCount; ++mxm) {
             const auto h = hemisphere_index(mxm_hemisphere(mxm));
             try {
@@ -1284,20 +1321,27 @@ private:
             const auto destination_index = transfer.destination_fabric;
             const auto source = static_cast<Hemisphere>(source_index);
             const auto& source_fabric = streams_[source_index];
-            if (fast_ && !source_fabric.may_forward_from(transfer.source.column)) continue;
-            auto destination = StreamOutputPort(
-                streams_[destination_index],
-                transfer.destination.column,
-                transfer.destination.direction,
-                transfer.name);
-
+            if (!source_fabric.has_live_port(transfer.source.column, transfer.source.direction))
+                continue;
+            // The layout owns the stable diagnostic string for this whole
+            // edge. Stage through the fabric directly to avoid an owning
+            // port (and a name allocation) per active bridge per cycle.
+            auto& destination = streams_[destination_index];
+            const auto column = transfer.destination.column;
+            if (column >= destination.column_count())
+                throw std::out_of_range("stream output port column is outside fabric");
+            // Keep tile/stream ordering for arbitration, diagnostics and
+            // first-fault behaviour, independent of the order of SR writes.
+            static_assert(hw::kStreamsPerDirection <= 64);
+            std::array<std::uint64_t, hw::kTileRows> pending{};
+            source_fabric.for_each_valid_segment(
+                transfer.source.column, transfer.source.direction,
+                [&](std::size_t tile, std::size_t stream, bool consumed) {
+                    if (!consumed) pending[tile] |= std::uint64_t{1} << stream;
+                });
             for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
-                const bool sparse = fast_ && hw::kStreamsPerDirection <= 64;
-                auto live = sparse ? source_fabric.live_streams(transfer.source.column,
-                    tile, transfer.source.direction) : 0;
-                for (std::size_t next = 0; sparse ? live != 0 : next < hw::kStreamsPerDirection;) {
-                    const std::size_t stream = sparse ? std::countr_zero(live) : next++;
-                    if (sparse) live &= live - 1;
+                for (auto mask = pending[tile]; mask; mask &= mask - 1) {
+                    const std::size_t stream = std::countr_zero(mask);
                     // The VXM output and passive bypass share one boundary
                     // mux. Legacy results take priority. NVX3 also checks
                     // for an unrelated live input needing the same output.
@@ -1330,15 +1374,18 @@ private:
                         continue;
                     }
 
-                    if (!sparse && !source_fabric.segment_available_for_forwarding(
-                            transfer.source.column, tile, stream_id)) continue;
-
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        const auto& cell = source_fabric.cell(
-                            transfer.source.column,
-                            tile, lane, stream_id);
-                        destination.write_cell(tile, lane, stream, cell);
-                    }
+                    // A bridge forwards provenance, but is not a new
+                    // transport ingress. Preserve per-lane metadata on
+                    // mixed, initialised and C2C-originating segments.
+                    const auto* p = source_fabric.packed_view(transfer.source.column, tile, stream_id);
+                    const auto output_id = transfer.destination.direction == StreamDirection::East
+                        ? StreamId::East(stream) : StreamId::West(stream);
+                    if (p && !p->transport && !p->last_all)
+                        destination.stage_payload_segment(column, tile, output_id, p->bytes,
+                            p->tag, transfer.name.c_str());
+                    else
+                        destination.stage_segment(column, tile, output_id, source_fabric.segment_view(
+                            transfer.source.column, tile, stream_id), transfer.name.c_str());
                     ++passive_bridge_transfer_counts_[source_index][stream];
                     last_passive_bridge_cycles_[source_index][stream] = cycle_ + 1;
                     if (sinks.system != nullptr) {
@@ -1382,13 +1429,10 @@ private:
                         stream_output.write_payload_segment(tile, stream, {});
                         continue;
                     }
-                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane) {
-                        stream_output.write_cell(
-                            tile, lane, stream,
-                            StreamCell::Valid(
-                                output.byte_values[lane][byte],
-                                lane + 1 == hw::kLanesPerTile));
-                    }
+                    StreamPayloadTileSegment data;
+                    for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
+                        data[lane] = output.byte_values[lane][byte];
+                    stream_output.write_payload_segment(tile, stream, data);
                 }
                 if (sinks.mem != nullptr && (!sinks.mem_log_tile.has_value() || tile == *sinks.mem_log_tile)) {
                     *sinks.mem << "  VXM -> MEM." << hemisphere_short_name(destination)
@@ -1524,6 +1568,12 @@ private:
     const StreamLayout& stream_layout_;
     std::array<StreamTopology::RouteSelection, hw::kHemispheres>
         active_stream_routes_;
+    struct ActiveRoutes {
+        std::vector<bool> switches;
+        std::vector<StreamRegisterFabric::Link> links;
+        bool valid{};
+    };
+    std::array<ActiveRoutes, hw::kHemispheres> route_cache_{};
     std::array<MemArrayModel, hw::kHemispheres> mems_;
     std::array<StreamRegisterFabric, hw::kHemispheres> streams_;
     VxmSlice vxm_{};
@@ -1571,6 +1621,7 @@ private:
     };
     std::array<RouteCache, hw::kHemispheres> routes_{};
     std::array<Mxm, kMxmCount> mxms_{};
+    MxmDispatch mxm_dispatch_;
     InstructionControlUnit icu_{};
     bool compute_hold_enabled_{false};
     bool compute_frozen_{false};

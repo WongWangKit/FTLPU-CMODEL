@@ -5,7 +5,8 @@
 #include "ftlpu/sxm/instruction.hpp"
 #include <array>
 #include <deque>
-#include <optional>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace ftlpu {
@@ -17,10 +18,26 @@ class SxmFifoTranspose {
     using Direction = SxmTransposeShiftArray::Direction;
     struct Packet {
         Pair data;
-        int target, position;
         StreamId dest;
     };
-    using Beat = std::optional<Packet>;
+    // Only descriptors traverse the exchange. Payloads occupy a fixed pool
+    // with one position per physical delay slot plus one incoming wave.
+    // Keep all the per-hop registers and the original checks at each switch.
+    struct Beat {
+        std::size_t id{}; // zero is a bubble
+        int target{}, position{};
+        explicit operator bool() const { return id != 0; }
+    };
+    std::vector<Packet> packets_;
+    std::vector<std::size_t> free_;
+
+    Beat inject(Pair&& data, int target, int sl, StreamId dest) {
+        if (free_.empty()) throw std::logic_error("SXM FIFO payload pool exhausted");
+        const auto id = free_.back();
+        free_.pop_back();
+        packets_[id - 1] = {std::move(data), dest};
+        return {id, target, sl};
+    }
     using Wave = std::array<Beat, S>;
     // Depth is fixed at construction. One push/pop per clock, including bubbles.
     struct Delay {
@@ -55,7 +72,7 @@ class SxmFifoTranspose {
             auto& next = stages_[stage];
             for (int port = 0; port < S; ++port) {
                 if (!prev[port]) continue;
-                const auto& packet = *prev[port];
+                const auto& packet = prev[port];
                 // position holds the ingress SL on this topology. The stage
                 // array index is the physical SL occupied in the current tick.
                 const int dest = sxm_fifo::interval_exchange_port(
@@ -63,7 +80,7 @@ class SxmFifoTranspose {
                 if (next[dest]) throw std::logic_error("SXM interval exchange collision");
                 if (stage + 1 == sxm_fifo::exchange_stages && dest != packet.target)
                     throw std::logic_error("SXM interval exchange target mismatch");
-                next[dest].swap(prev[port]);
+                next[dest] = std::exchange(prev[port], Beat{});
             }
         }
         return output;
@@ -75,7 +92,7 @@ class SxmFifoTranspose {
     Wave exchange(Wave input) {
         if constexpr (!sxm_fifo::binary_exchange) return interval_exchange(std::move(input));
         int stage = int(stages_.size())-1;
-        Wave output;
+        Wave output{};
         if constexpr (S == 1) return input;
         output.swap(stages_.back());
         for (int distance=1; distance<S; distance*=2) {
@@ -84,13 +101,12 @@ class SxmFifoTranspose {
                 auto& next = stages_[stage];
                 for (int origin=0; origin<S; ++origin) {
                     if (!prev[origin]) continue;
-                    auto packet = std::move(*prev[origin]);
-                    prev[origin].reset();
+                    auto packet = std::exchange(prev[origin], Beat{});
                     if ((origin ^ packet.target) & distance)
                         packet.position += (origin & distance) ? -1 : 1;
                     const auto port = hop+1==distance ? packet.position : origin;
                     if (next[port]) throw std::logic_error("SXM FIFO exchange register collision");
-                    next[port].emplace(std::move(packet));
+                    next[port] = packet;
                 }
             }
         }
@@ -98,10 +114,15 @@ class SxmFifoTranspose {
     }
 public:
     SxmFifoTranspose() {
+        std::size_t capacity = S * (sxm_fifo::exchange_stages + 1);
         for (int sl=0; sl<S; ++sl) {
             before_[sl].slots.resize(sxm_fifo::input_delay(sl));
             after_[sl].slots.resize(sxm_fifo::output_delay(sl));
+            capacity += before_[sl].slots.size() + after_[sl].slots.size();
         }
+        packets_.resize(capacity);
+        free_.reserve(capacity);
+        for (std::size_t i=capacity; i; --i) free_.push_back(i);
     }
     static bool accepts(const SxmInstruction& op) {
         if (op.opcode != SxmOpcode::FifoTranspose) return false;
@@ -160,7 +181,7 @@ public:
             auto shifted = arrays[sl].clock(direction, data);
             if (drain) {
                 const int target = static_cast<int>((t - drain->start - sl - K) / K);
-                input[sl].emplace(Packet{std::move(shifted), target, sl, drain->dst});
+                input[sl] = inject(std::move(shifted), target, sl, drain->dst);
             }
         }
         for (int sl=0;sl<S;++sl) input[sl]=before_[sl].clock(std::move(input[sl]));
@@ -168,8 +189,11 @@ public:
         for (int sl=0;sl<S;++sl) {
             auto out=after_[sl].clock(std::move(routed[sl]));
             if (!out) continue;
-            StreamOutputPort port(fabric,ports.output_column(out->dest.direction()),out->dest.direction(),"FIFO transpose");
-            for (int p=0;p<2;++p) port.write_segment(sl,out->dest.index()+p,out->data[p]);
+            const auto& packet = packets_[out.id-1];
+            StreamOutputPort port(fabric, ports.output_column(packet.dest.direction()),
+                                  packet.dest.direction(), "FIFO transpose");
+            for (int p=0;p<2;++p) port.write_segment(sl,packet.dest.index()+p,packet.data[p]);
+            free_.push_back(out.id);
         }
         if (t + 1 == commands_.front().start + sxm_fifo::execution_cycles)
             commands_.pop_front();

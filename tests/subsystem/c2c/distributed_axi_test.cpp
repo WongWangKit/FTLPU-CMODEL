@@ -602,7 +602,7 @@ void page_in_with_compute_stopped() {
     constexpr auto side=Hemisphere::East;
     icu.set_transport_overlap_enabled(true);
     icu.configure_common_barriers(40,{{0,1}},{{1,{90}}});
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     // Both programs are installed, but neither can issue before the page is visible.
     MxmProgram mxm;
     mxm.unit=0;
@@ -614,10 +614,9 @@ void page_in_with_compute_stopped() {
     icu.launch_mxm_program(0);
     VxmCommand c;
     c.resident.count=c.resident.interval=1;
-    c.resident.output_each=true;
-    c.columns.emplace().columns[2]={true,rtl::VxmOperation::Subtract,
-        {VxmColumnSource::Stream,4,rtl::Format::Bf16},
-        {VxmColumnSource::Stream,6,rtl::Format::Bf16},rtl::Format::Bf16,true,37,0};
+    c.groups.emplace().wave.emplace().slots[2] = {
+        true, unsigned(rtl::VxmOperation::Subtract), 37,
+        {WaveSource::Bf16,4}, {WaveSource::Bf16,6}, true, true, 0};
     auto [program,count]=decode_vxm_program_image(encode_vxm_program_image({{{50,c,false}}}));
     icu.install_vxm_program(program,count);
     icu.launch_vxm_program();
@@ -630,7 +629,7 @@ void page_in_with_compute_stopped() {
     while (chip.loads(side).receipts().empty() && system->cycle()<256) {
         system->tick();
         check(icu.logical_cycle()==0,"page barrier advanced compute before commit");
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
         check(chip.compute_frozen() && chip.vxm_unit().cycle()==0,"HOLD advanced VXM");
 #endif
     }

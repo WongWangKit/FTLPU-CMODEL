@@ -12,6 +12,53 @@
 
 namespace ftlpu {
 
+// Word operations on little-bit-numbered RAM payloads. The checked callers
+// limit fields to 64 bits, including fields spanning three 32-bit lanes.
+// No byte loads or type punning, so host endianness and alignment are immaterial.
+namespace icu_packed {
+
+inline constexpr std::uint64_t mask(std::size_t width) noexcept
+{
+    return width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+}
+
+template<class Word, std::size_t N>
+inline std::uint64_t read(const std::array<Word, N>& data,
+    std::size_t offset, std::size_t width) noexcept
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    static_assert(std::is_unsigned_v<Word> && (bits == 32 || bits == 64));
+    std::uint64_t value = 0;
+    for (std::size_t done = 0; done < width;) {
+        const std::size_t bit = offset % bits;
+        const auto n = std::min(width - done, bits - bit);
+        const auto lane = data[offset / bits] >> bit;
+        value |= (lane & mask(n)) << done;
+        offset += n;
+        done += n;
+    }
+    return value;
+}
+
+template<class Word, std::size_t N>
+inline void write(std::array<Word, N>& data, std::size_t offset,
+    std::size_t width, std::uint64_t value) noexcept
+{
+    constexpr auto bits = std::numeric_limits<Word>::digits;
+    static_assert(std::is_unsigned_v<Word> && (bits == 32 || bits == 64));
+    for (std::size_t done = 0; done < width;) {
+        const std::size_t bit = offset % bits;
+        const auto n = std::min(width - done, bits - bit);
+        const auto field = mask(n) << bit;
+        auto& lane = data[offset / bits];
+        lane = static_cast<Word>((lane & ~field) | (((value >> done) << bit) & field));
+        offset += n;
+        done += n;
+    }
+}
+
+} // namespace icu_packed
+
 // Physical Active Context RAM entry. Bit numbering is little-endian within
 // each 32-bit word and the entry is always exactly eight words wide.
 struct IcuPackedActiveMacroContext256 {
@@ -24,15 +71,7 @@ struct IcuPackedActiveMacroContext256 {
     {
         if (width > 64 || offset > bit_count - width)
             throw std::logic_error("invalid packed Active Context read");
-        std::uint64_t result = 0;
-        for (std::size_t shift = 0; shift < width;) {
-            const auto pos = offset + shift;
-            const auto count = std::min(width - shift, 32 - pos % 32);
-            const auto mask = (std::uint64_t{1} << count) - 1;
-            result |= ((words[pos / 32] >> (pos % 32)) & mask) << shift;
-            shift += count;
-        }
-        return result;
+        return icu_packed::read(words, offset, width);
     }
 
     void write(std::size_t offset, std::size_t width, std::uint64_t value)
@@ -40,14 +79,7 @@ struct IcuPackedActiveMacroContext256 {
         if (width > 64 || offset > bit_count - width
             || (width < 64 && (value >> width) != 0))
             throw std::logic_error("invalid packed Active Context write");
-        for (std::size_t shift = 0; shift < width;) {
-            const auto pos = offset + shift;
-            const auto count = std::min(width - shift, 32 - pos % 32);
-            const auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << count) - 1) << (pos % 32);
-            auto& word = words[pos / 32];
-            word = (word & ~mask) | ((static_cast<std::uint32_t>(value >> shift) << (pos % 32)) & mask);
-            shift += count;
-        }
+        icu_packed::write(words, offset, width, value);
     }
 };
 
@@ -283,6 +315,41 @@ public:
         }
         return true;
     }
+
+    // One host decoder per queue. A cursor can only start from a validated
+    // 256-bit context. Repeating it cannot change the counts, strides, final
+    // cycle or opcode. Keep the physical RAM image current on every issue.
+    class IssueCursor {
+    public:
+        explicit IssueCursor(const Packed& payload)
+            : state_(unpack(payload)), image_(payload) {}
+
+        const FuncInstruction& instruction() const { return state_.instruction; }
+        const Packed& image() const { return image_; }
+
+        bool advance()
+        {
+            State next = state_;
+            if (advance_after_issue(next)) return true;
+            // Same validation as pack(). The two constant step fields have
+            // already been sign-extended from exactly their hardware width.
+            validate_mutable_state_fields(next);
+            validate_mutable_state_induction(next);
+            const bool new_row = state_.inner_remaining == 1;
+            if (new_row ? state_.row_transition_step : state_.inner_operand_step)
+                image_.write(native_offset, native_bits, encode_native(next.instruction));
+            image_.write(inner_remaining_offset, inner_remaining_bits, next.inner_remaining - 1);
+            if (new_row)
+                image_.write(outer_remaining_offset, outer_remaining_bits, next.outer_remaining - 1);
+            image_.write(next_issue_cycle_offset, issue_cycle_bits, next.next_issue_cycle);
+            state_ = next;
+            return false;
+        }
+
+    private:
+        State state_;
+        Packed image_;
+    };
 
 private:
     static constexpr std::size_t max_count = std::size_t{1}

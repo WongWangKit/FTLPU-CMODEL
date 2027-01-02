@@ -191,38 +191,20 @@ class VxmGroupEngine {
     }
     if (timing)
       return;
-    for (unsigned l = 0; l < lanes; ++l) {
-      std::uint32_t b = 0;
-      switch (a.rhs) {
-      case GroupSource::None:
-        break;
-      case GroupSource::Previous:
-        b = t.value[l];
-        break;
-      case GroupSource::Original:
-        b = t.original[l];
-        break;
-      case GroupSource::Auxiliary:
-        b = t.auxiliary[l];
-        break;
-      case GroupSource::Extra:
-        b = t.extra[l];
-        break;
-      case GroupSource::LocalA:
-        b = t.local_a[l];
-        break;
-      case GroupSource::LocalB:
-        b = t.local_b[l];
-        break;
-      case GroupSource::Immediate:
-        b = a.immediate;
-        break;
-      case GroupSource::Accumulator:
-        b = s.accumulator[l];
-        break;
-      }
-      t.value[l] = vxmath::basic(a.op, Format::Fp32, t.value[l], b);
+    Vector constant{};
+    const Vector *rhs = &constant;
+    switch (a.rhs) {
+    case GroupSource::None: break;
+    case GroupSource::Previous: rhs = &t.value; break;
+    case GroupSource::Original: rhs = &t.original; break;
+    case GroupSource::Auxiliary: rhs = &t.auxiliary; break;
+    case GroupSource::Extra: rhs = &t.extra; break;
+    case GroupSource::LocalA: rhs = &t.local_a; break;
+    case GroupSource::LocalB: rhs = &t.local_b; break;
+    case GroupSource::Immediate: constant.fill(a.immediate); break;
+    case GroupSource::Accumulator: rhs = &s.accumulator; break;
     }
+    vxmath::basic_lanes(t.value, a.op, t.value, *rhs);
   }
   void retire(Chain &chain, unsigned i, Token &t) {
     auto &s = chain.stages[i];

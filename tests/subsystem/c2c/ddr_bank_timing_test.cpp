@@ -64,6 +64,61 @@ void boundaries() {
     }
 }
 
+// Read data is sampled on each data grant, not when the request enters
+// the queue. Writes also become visible at beat granularity. Cross a page
+// boundary, stall partway through a new stripe, reuse credits, then reset.
+void sampled_payloads() {
+    for (bool banked : {false, true}) {
+        auto cfg = fixture();
+        cfg.bank_timing = banked;
+        cfg.beat_bytes = 7;
+        cfg.request_queue_depth = 8;
+        Ddr4Model d(cfg);
+        constexpr std::uint64_t start = 4093;
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            const auto old = pattern(11+pass);
+            auto replacement = pattern(83+pass);
+            replacement.vector_tag = 789;
+            d.initialize_vector(start, old);
+            const auto id = d.request_read(start, 0);
+            for (int n=0; n<200 && !d.last_beat(); ++n) d.tick();
+            check(d.last_beat().has_value(), "missing initial grant");
+            const auto split = d.last_beat()->byte_count;
+            check(split != 0 && split < width, "invalid first grant length");
+            d.initialize_vector(start, replacement);
+            for (int n=0; n<1000 && !d.read_completion_ready(id); ++n) d.tick();
+            const auto result = d.pop_read_completion(id).vector;
+            check(!result.vector_tag, "old write tag leaked to a read");
+            auto expected = replacement;
+            for (std::size_t i=0; i<split; ++i)
+                expected.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile] =
+                    old.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile];
+            check(result.payload == expected.payload, "read sampled on wrong edge");
+
+            auto write = d.request_write(start, old, 1);
+            for (int n=0; n<1000 && !d.write_completion_ready(write); ++n) {
+                d.tick();
+                if (auto grant = d.last_beat()) {
+                    for (std::size_t j=0; j<grant->byte_count; ++j) {
+                        auto i = grant->address - start + j;
+                        replacement.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile] =
+                            old.payload[i / hw::kLanesPerTile][i % hw::kLanesPerTile];
+                    }
+                    check(d.read_vector(start).payload == replacement.payload,
+                          "write modified data outside the granted bytes");
+                }
+            }
+            (void)d.pop_write_completion(write);
+            check(d.read_vector(start).payload == old.payload && d.drained(), "missing write");
+            (void)d.request_read(start, 0);
+            d.tick();
+            d.reset_execution_state();
+            check(d.drained() && d.read_vector(start).payload == old.payload,
+                  "reset dropped storage or left transfers live");
+        }
+    }
+}
+
 void commands() {
     auto c = fixture();
     Ddr4Model d(c);
@@ -218,6 +273,82 @@ void dma_response() {
     const auto v = dma.pop_received();
     check(dma.drained() && d.drained() && v.payload == pattern(55).payload &&
         v.vector_tag == 87, "DMA readback or tag");
+}
+
+void wrapped_credits() {
+    Ddr4Model d(fixture());
+    C2cDmaEngine dma(d, 3);
+    constexpr unsigned n = 17;
+    for (unsigned i = 0; i < 3; ++i) dma.send(pattern(i));
+    bool full = false;
+    try { dma.send(pattern(99)); } catch (const std::logic_error&) { full = true; }
+    check(full && !dma.can_send() && !dma.drained(), "TX credit overflow accepted");
+    dma.reset();
+    check(dma.drained() && dma.can_send(), "DMA reset retained buffered vectors");
+
+    dma.issue(C2cDmaInstruction::Store(0, n, width));
+    unsigned sent = 0;
+    for (unsigned t = 0; t < 10000 && !dma.drained(); ++t) {
+        if (sent < n && dma.can_send()) dma.send(pattern(53 + sent++));
+        dma.tick();
+        d.tick();
+    }
+    check(sent == n && dma.drained() && d.drained(), "wrapped writes stuck");
+    for (unsigned i = 0; i < n; ++i)
+        check(d.read_vector(i * width).payload == pattern(53 + i).payload, "TX order");
+
+    dma.issue(C2cDmaInstruction::Load(0, n, width, 87));
+    unsigned received = 0;
+    bool waited = false;
+    const C2cVector* held = nullptr;
+    for (unsigned t = 0; t < 10000 && received < n; ++t) {
+        dma.tick();
+        d.tick();
+        check(dma.receive_queue_size() + dma.outstanding_reads() <= 3, "RX overcommit");
+        if (!dma.receive_ready()) continue;
+        if (!held) held = &dma.front_received();
+        check(held == &dma.front_received() && held->vector_tag == 87 + received,
+              "RX front changed under backpressure");
+        waited |= dma.receive_queue_size() == 3;
+        if (!waited || t % 3) continue;
+        const auto v = dma.pop_received();
+        check(v.vector_tag == 87 + received && v.payload == pattern(53 + received).payload,
+              "wrapped RX vector or tag mismatch");
+        held = nullptr;
+        ++received;
+    }
+    check(waited && received == n && dma.drained() && d.drained(), "RX drain");
+}
+
+void shuffled_completions() {
+    Ddr4Model d(fixture());
+    constexpr unsigned n = 17;
+    std::array<Ddr4Model::RequestId, n> reads{}, writes{};
+    for (unsigned i = 0; i < n; ++i) {
+        const auto addr = width * i;
+        writes[i] = d.request_write(addr, pattern(71 + i), 1);
+        for (unsigned t = 0; t < 500 && !d.idle(); ++t) d.tick();
+        check(d.idle() && !d.drained(), "write completion retention");
+        reads[i] = d.request_read(addr, 0);
+        for (unsigned t = 0; t < 500 && !d.idle(); ++t) d.tick();
+        check(d.idle() && !d.drained(), "read completion retention");
+    }
+    for (unsigned k = 0; k < n; ++k) {
+        const auto r = (7 * k) % n, w = (11 * k) % n;
+        check(d.read_completion_ready(reads[r]) && d.write_completion_ready(writes[w]),
+              "completion vanished before collection");
+        const auto data = d.pop_read_completion(reads[r]);
+        const auto ack = d.pop_write_completion(writes[w]);
+        check(data.address == width * r && ack.address == width * w &&
+              data.vector.payload == pattern(71 + r).payload, "mistaken completion identity");
+        bool stale_read = false, stale_write = false;
+        try { d.pop_read_completion(reads[r]); }
+        catch (const std::logic_error&) { stale_read = true; }
+        try { d.pop_write_completion(writes[w]); }
+        catch (const std::logic_error&) { stale_write = true; }
+        check(stale_read && stale_write, "duplicate completion accepted");
+    }
+    check(d.drained(), "completion leak");
 }
 
 void shared_ports() {
@@ -402,10 +533,13 @@ void max_dma_page() {
 
 int main() try {
     boundaries();
+    sampled_payloads();
     commands();
     locality_fixture();
     age_and_refresh();
     dma_response();
+    wrapped_credits();
+    shuffled_completions();
     shared_ports();
     mixed_budget();
     max_budget();
