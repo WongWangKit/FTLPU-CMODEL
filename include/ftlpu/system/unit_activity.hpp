@@ -28,9 +28,7 @@ struct UnitActivity {
     std::uint64_t ticks{};
     std::array<BusyIntervals, hw::kMxmCount> mxm{}, compute{};
     std::array<BusyIntervals, hw::kVxmAluCount> arithmetic{};
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     std::array<BusyIntervals, 8> sfu{};
-#endif
     BusyIntervals vxm{};
     std::array<BusyIntervals, hw::kHemispheres> mem{}, sxm{}, sr{}, dma{};
     void observe(BusyIntervals& counter, bool active) {

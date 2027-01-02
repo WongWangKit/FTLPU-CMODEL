@@ -9,7 +9,7 @@
 namespace ftlpu::isa {
 
 // The distributed 96-bit control queues carry Top-K and the common ICU
-// envelope only. Arithmetic programs use the NVX1 codec in vxm/program.hpp.
+// envelope only. Arithmetic programs use the NVX3 codec in vxm/program.hpp.
 struct EncodedVxmIcuWord { std::array<std::uint32_t, 3> lanes{}; };
 static_assert(sizeof(EncodedVxmIcuWord) == 12);
 

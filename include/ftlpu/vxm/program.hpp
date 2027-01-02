@@ -3,9 +3,7 @@
 #include <map>
 #include "ftlpu/vxm/program_limits.hpp"
 #include "ftlpu/vxm/resident_controller.hpp"
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
 #include "ftlpu/vxm/group_program.hpp"
-#endif
 
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/column_program.hpp"
@@ -18,9 +16,7 @@ struct VxmCommand {
   std::array<std::optional<std::uint32_t>, 8> immediate{};
   // MoE contributions share accumulators across separately weighted launches.
   std::optional<rtl::VxmTile::Phase> phase;
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   std::optional<VxmGroupProgram> groups{};
-#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
   std::optional<VxmColumnProgram> columns{};
 #endif
@@ -28,30 +24,20 @@ struct VxmCommand {
 inline void validate_vxm_command(const VxmCommand &c) {
   const auto &r = c.resident;
   const auto &g = r.config.global;
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   if (c.groups) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (c.columns) throw std::invalid_argument("mixed NVX2/NVX3 configuration");
+    if (c.columns) throw std::invalid_argument("mixed unplaced and placed VXM configuration");
 #endif
     if (c.phase || r.accumulate || !r.output || r.output_each || g.encode())
-      throw std::invalid_argument("NVX3 mixed legacy controls");
+      throw std::invalid_argument("NVX3 mixed local controls");
     for (unsigned q = 0; q < 8; ++q)
       if (r.config.active[q] || r.config.words[q] || c.immediate[q])
-        throw std::invalid_argument("NVX3 mixed legacy columns");
+        throw std::invalid_argument("NVX3 mixed local columns");
     validate_vxm_groups(*c.groups, r.count, r.interval);
     return;
   }
-#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-  if (c.columns) {
-    if (c.phase || r.accumulate || !r.output || !r.output_each || g.encode())
-      throw std::invalid_argument("NVX2 mixed legacy control fields");
-    for (unsigned q = 0; q < 8; ++q)
-      if (r.config.active[q] || r.config.words[q] || c.immediate[q])
-        throw std::invalid_argument("NVX2 mixed legacy columns");
-    validate_vxm_columns(*c.columns, r.count, r.interval);
-    return;
-  }
+  if (c.columns) throw std::invalid_argument("unplaced VXM schedule candidate");
 #endif
   g.encode();
   if ((r.output_each && (r.accumulate || !r.output || c.phase)) ||
@@ -96,13 +82,8 @@ struct VxmProgram {
 inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
   if (p.runs.empty() || p.runs.size() > kVxmProgramMaxRuns || !rows || rows > 32)
     throw std::invalid_argument("native VXM program capacity");
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-  std::size_t words = 0;
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   std::size_t group_words = 3;
   WaveTable templates;
-#endif
   for (std::size_t i = 0; i < p.runs.size(); ++i) {
     auto c = p.runs[i].command;
     if (p.runs[i].per_token) {
@@ -111,7 +92,6 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
       c.resident.count *= rows;
     }
     validate_vxm_command(c);
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (bool(c.groups) != bool(p.runs.front().command.groups))
       throw std::invalid_argument("NVX3 requires a homogeneous program");
     if (c.groups) {
@@ -131,20 +111,6 @@ inline void validate_vxm_program(const VxmProgram &p, std::uint32_t rows = 1) {
           (i+1 < p.runs.size() && p.runs[i+1].start < last+2))
         throw std::invalid_argument("NVX3 command has not drained");
     }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    words += c.columns ? vxm_column_record_words(*c.columns) : 25;
-    if (words > 25 * kVxmProgramMaxRuns)
-      throw std::invalid_argument("NVX2 physical program capacity");
-    if (c.columns) {
-      const std::uint64_t last = std::uint64_t(p.runs[i].start) +
-          vxm_column_last_result(*c.columns, c.resident.count, c.resident.interval) +
-          hw::kTileRows - 1;
-      if (last > UINT32_MAX ||
-          (i+1 < p.runs.size() && p.runs[i+1].start < last+2))
-        throw std::invalid_argument("NVX2 command has not drained");
-    }
-#endif
     if (i && p.runs[i].start <= p.runs[i - 1].start)
       throw std::invalid_argument("native VXM command starts must increase");
   }
@@ -165,18 +131,11 @@ public:
   void reset() { *this = {}; }
   bool done() const { return !active_; }
   bool has_wave_program() const {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (!program_.runs.empty()) {
       for (const auto &run : program_.runs)
         if (!run.command.groups || !run.command.groups->wave) return false;
       return true;
     }
-#endif
-    return false;
-  }
-  bool has_column_program() const {
-    for (const auto &run : program_.runs)
-      if (uses_columns(run.command)) return true;
     return false;
   }
   void install(VxmProgram p, std::uint32_t rows = 1) {
@@ -224,7 +183,7 @@ public:
       if (cycle_ == std::uint64_t(call.start) + std::uint64_t(outer_) * call.period) {
         if (!ready) throw std::logic_error("VXM template call before previous command drained");
         // The call index is held until the last acceptance. Select one
-        // resident configuration on the same edge as a plain NVX1 command.
+        // resident configuration on the same edge as a plain NVX3 local command.
         const auto& t = dictionary_.templates.runs[call.id];
         command = t.command;
         if (t.per_token) command->resident.count *= rows_;
@@ -249,11 +208,6 @@ public:
   }
 
 private:
-  template <class Command>
-  static bool uses_columns(const Command &cmd) {
-    if constexpr (requires { cmd.columns; }) return cmd.columns.has_value();
-    return false;
-  }
   VxmDictionary dictionary_;
   std::uint32_t outer_{};
   VxmProgram program_;
@@ -262,53 +216,85 @@ private:
   std::uint32_t rows_{1};
   bool active_{}, prepared_{};
 };
+// NVX3 local stream. The header selects four paired group descriptors,
+// mirrored across the two halves of the lane. An SFU opcode occupies the
+// second issue position and leaves the second basic ALU idle.
+inline constexpr unsigned kLocalStream = 1u << 31;
+inline constexpr unsigned kLocalWords = 12;
+inline constexpr unsigned kVxmImageWords =
+    hw::kIcuVxmImemDepth * hw::kIcuVxmInstructionBits / 32;
+
+inline void encode_local_stream(std::vector<std::uint32_t> &w, const VxmCommandRun &run) {
+  const auto &c = run.command;
+  const auto &r = c.resident;
+  unsigned header = kLocalStream | (unsigned(run.per_token) << 30) |
+                    r.count | (r.interval << 10);
+  unsigned flags = r.config.global.encode() | (unsigned(r.accumulate) << 16) |
+                   (unsigned(r.output) << 17) | (unsigned(r.output_each) << 18);
+  if (c.phase)
+    flags |= (16u | unsigned(c.phase->first) | (unsigned(c.phase->last) << 1) |
+              (unsigned(c.phase->accumulate) << 2) | (unsigned(c.phase->output) << 3)) << 19;
+  std::array<unsigned, 2> groups{};
+  for (unsigned q = 0; q < 8; ++q) {
+    if (c.immediate[q]) header |= 1u << (22 + q);
+    if (!r.config.active[q]) continue;
+    header |= 1u << (18 + q / 2);
+    const auto slot = rtl::LocalSlot::bind(q, r.config.global.chain, r.config.words[q]);
+    groups[q / 4] |= slot.encode() << (8 * (q % 4));
+  }
+  w.insert(w.end(), {header, flags, groups[0], groups[1]});
+  for (const auto &v : c.immediate) w.push_back(v.value_or(0));
+}
+
+template<class Read>
+inline void decode_local_stream(Read &get, VxmCommandRun &run) {
+  const auto header = get(), flags = get(0xffffff);
+  if (!(header & kLocalStream) || (flags & 0x8000))
+    throw std::invalid_argument("invalid NVX3 local header");
+  auto &c = run.command;
+  auto &r = c.resident;
+  run.per_token = (header >> 30) & 1;
+  r.count = header & 1023;
+  r.interval = (header >> 10) & 255;
+  r.config.global = rtl::VxmGlobalConfig::decode(flags & 32767);
+  r.accumulate = flags & (1u << 16);
+  r.output = flags & (1u << 17);
+  r.output_each = flags & (1u << 18);
+  const auto phase = flags >> 19;
+  if (phase & 16)
+    c.phase = rtl::VxmTile::Phase{bool(phase & 1), bool(phase & 2),
+                                  bool(phase & 4), bool(phase & 8)};
+  else if (phase) throw std::invalid_argument("NVX3 phase flags");
+  const unsigned groups[] = {get(), get()};
+  for (unsigned q = 0; q < 8; ++q) {
+    const auto op = (groups[q / 4] >> (8 * (q % 4))) & 255;
+    r.config.active[q] = (header >> (18 + q / 2)) & 1;
+    if (r.config.active[q])
+      r.config.words[q] = rtl::LocalSlot::control(q, r.config.global.chain, op);
+    else if (op) throw std::invalid_argument("disabled NVX3 group with active slots");
+    const auto imm = get();
+    if (header & (1u << (22 + q))) c.immediate[q] = imm;
+    else if (imm) throw std::invalid_argument("unbound NVX3 immediate");
+  }
+}
+
 inline std::vector<std::uint32_t>
 encode_plain_vxm_image(const VxmProgram &p, std::uint32_t rows = 1) {
   validate_vxm_program(p, rows);
-  std::vector<std::uint32_t> w{0x3158564eu, rows, std::uint32_t(p.runs.size())};
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  std::vector<std::uint32_t> w{kVxmGroupMagic, rows, std::uint32_t(p.runs.size())};
   WaveTable templates;
-#endif
   for (const auto &run : p.runs) {
     const auto &c = run.command;
     const auto &r = c.resident;
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (c.groups) {
-      w[0] = kVxmGroupMagic;
       w.push_back(run.start);
       if (c.groups->wave)
         encode_wave(w,templates,*c.groups->wave,r.count,r.interval,run.per_token);
       else encode_vxm_groups(w, *c.groups, r.count, r.interval, run.per_token);
       continue;
     }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (c.columns) {
-      w[0] = 0x3258564eu;
-      w.insert(w.end(), {run.start, 2u | unsigned(run.per_token), r.count, r.interval});
-      encode_vxm_columns(w, *c.columns);
-      continue;
-    }
-#endif
-    unsigned active = 0, immediate = 0;
-    for (unsigned q = 0; q < 8; ++q) {
-      active |= unsigned(r.config.active[q]) << q;
-      immediate |= unsigned(c.immediate[q].has_value()) << q;
-    }
-    w.insert(w.end(),
-             {run.start, unsigned(run.per_token), r.config.global.encode(),
-              active, r.count, r.interval,
-              unsigned(r.accumulate) | (unsigned(r.output) << 1) |
-                  (unsigned(r.output_each) << 2), immediate});
-    for (auto word : r.config.words)
-      w.push_back(word);
-    for (auto v : c.immediate)
-      w.push_back(v.value_or(0));
-    w.push_back(c.phase ? 16u | unsigned(c.phase->first) |
-                              (unsigned(c.phase->last) << 1) |
-                              (unsigned(c.phase->accumulate) << 2) |
-                              (unsigned(c.phase->output) << 3)
-                        : 0u);
+    w.push_back(run.start);
+    encode_local_stream(w, run);
   }
   return w;
 }
@@ -320,10 +306,9 @@ decode_plain_vxm_image(const std::vector<std::uint32_t> &w) {
       throw std::invalid_argument("native VXM image field/truncation");
     return w[at++];
   };
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   if (!w.empty() && w.front() == kVxmGroupMagic) {
     get();
-    if (w.size()>hw::kIcuVxmImemDepth*hw::kIcuVxmInstructionBits/32)
+    if (w.size()>kVxmImageWords)
       throw std::invalid_argument("NVX3 physical image capacity");
     std::vector<VxmWave> templates;
     const auto rows = get(32), n = get(kVxmProgramMaxRuns);
@@ -332,92 +317,26 @@ decode_plain_vxm_image(const std::vector<std::uint32_t> &w) {
       auto &run = p.runs.emplace_back();
       run.start = get();
       auto &r = run.command.resident;
-      run.command.groups = decode_vxm_groups(get, r.count, r.interval, run.per_token, &templates);
+      if (at < w.size() && (w[at] & kLocalStream))
+        decode_local_stream(get, run);
+      else run.command.groups = decode_vxm_groups(get, r.count, r.interval, run.per_token, &templates);
     }
     if (at != w.size()) throw std::invalid_argument("NVX3 image trailing words");
     validate_vxm_program(p, rows);
     return {p, rows};
   }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-  const auto version = get();
-  const bool extended = version == 0x3258564eu;
-  bool has_columns = false;
-  if (w.size() > 3 + 25 * kVxmProgramMaxRuns)
-    throw std::invalid_argument("native VXM physical program capacity");
-  if (!extended && version != 0x3158564eu)
-#else
-  if (get() != 0x3158564eu)
-#endif
-    throw std::invalid_argument("native VXM image version");
-  const auto rows = get(32), count = get(kVxmProgramMaxRuns);
-  VxmProgram p;
-  for (unsigned n = 0; n < count; ++n) {
-    VxmCommandRun run;
-    auto &c = run.command;
-    auto &r = c.resident;
-    run.start = get();
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    const auto tag = get(extended ? 3 : 1);
-    run.per_token = tag & 1;
-    if (tag & 2) {
-      has_columns = true;
-      r.count = get(kVxmResidentMaxCount);
-      r.interval = get(255);
-      r.output_each = true;
-      c.columns = decode_vxm_columns(get);
-      p.runs.push_back(run);
-      continue;
-    }
-#else
-    run.per_token = get(1);
-#endif
-    r.config.global = rtl::VxmGlobalConfig::decode(get(32767));
-    const auto active = get(255);
-    r.count = get(kVxmResidentMaxCount);
-    r.interval = get(255);
-    const auto flags = get(7), immediate = get(255);
-    r.accumulate = flags & 1;
-    r.output = flags & 2;
-    r.output_each = flags & 4;
-    for (unsigned q = 0; q < 8; ++q) {
-      r.config.active[q] = (active >> q) & 1;
-      r.config.words[q] = get(255);
-    }
-    for (unsigned q = 0; q < 8; ++q) {
-      auto v = get();
-      if (immediate & (1u << q))
-        c.immediate[q] = v;
-      else if (v)
-        throw std::invalid_argument("unbound VXM immediate payload");
-    }
-    const auto phase = get(31);
-    if (phase & 16)
-      c.phase = rtl::VxmTile::Phase{bool(phase & 1), bool(phase & 2),
-                                    bool(phase & 4), bool(phase & 8)};
-    else if (phase)
-      throw std::invalid_argument("VXM phase flags");
-    p.runs.push_back(run);
-  }
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-  if (extended != has_columns)
-    throw std::invalid_argument("NVX2 image without column records");
-#endif
-  if (at != w.size())
-    throw std::invalid_argument("native VXM image trailing words");
-  validate_vxm_program(p, rows);
-  return {p, rows};
+  throw std::invalid_argument("expected NVX3 image");
 }
 
 inline std::vector<std::uint32_t>
 encode_vxm_program_image(const VxmProgram& p, std::uint32_t rows = 1) {
   auto plain = encode_plain_vxm_image(p, rows);
-  if (plain.front() != 0x3158564eu || p.runs.size() < 2) return plain;
-  using Payload = std::array<std::uint32_t, 24>;
+  if (p.runs.front().command.groups || p.runs.size() < 2) return plain;
+  using Payload = std::array<std::uint32_t, kLocalWords>;
   std::map<Payload, std::uint32_t> ids;
   std::vector<std::uint32_t> image{plain[0], rows, plain[2] | kVxmDictionary, 0};
   std::vector<std::uint32_t> seq;
-  for (std::size_t pos = 3; pos < plain.size(); pos += 25) {
+  for (std::size_t pos = 3; pos < plain.size(); pos += 1 + kLocalWords) {
     Payload key{};
     std::copy_n(plain.begin() + pos + 1, key.size(), key.begin());
     auto [it, inserted] = ids.emplace(key, static_cast<std::uint32_t>(ids.size()));
@@ -439,23 +358,26 @@ encode_vxm_program_image(const VxmProgram& p, std::uint32_t rows = 1) {
     if (end > i+1) image.push_back(step);
     i = end;
   }
+  if (std::min(image.size(), plain.size()) > kVxmImageWords)
+    throw std::invalid_argument("NVX3 local program exceeds iMEM");
   return image.size() < plain.size() ? image : plain;
 }
 
 inline VxmDictionary decode_vxm_dictionary(const std::vector<std::uint32_t>& w) {
-  if (w.size() < 4 || w[0] != 0x3158564eu || !(w[2] & kVxmDictionary))
+  if (w.size() < 4 || w[0] != kVxmGroupMagic || !(w[2] & kVxmDictionary))
     throw std::invalid_argument("invalid VXM dictionary header");
   const auto n = w[2] & ~kVxmDictionary;
   const auto k = w[3];
-  if (!k || k > n || n > kVxmProgramMaxRuns || w.size() < 4 + 24*k ||
-      w.size() > 3 + 25*kVxmProgramMaxRuns)
+  if (!k || k > n || n > kVxmProgramMaxRuns || w.size() < 4 + kLocalWords*k ||
+      w.size() > kVxmImageWords)
     throw std::invalid_argument("invalid VXM dictionary geometry");
   // Reuse the native payload validator once per distinct template.
   std::vector<std::uint32_t> table{w[0], w[1], k};
   std::size_t at = 4;
-  for (unsigned i = 0; i < k; ++i, at += 24) {
+  for (unsigned i = 0; i < k; ++i, at += kLocalWords) {
+    if (!(w[at] & kLocalStream)) throw std::invalid_argument("expected local stream template");
     table.push_back(i);
-    table.insert(table.end(), w.begin()+at, w.begin()+at+24);
+    table.insert(table.end(), w.begin()+at, w.begin()+at+kLocalWords);
   }
   VxmDictionary dict;
   dict.templates = decode_plain_vxm_image(table).first;

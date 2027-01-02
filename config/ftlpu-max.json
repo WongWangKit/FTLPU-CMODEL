@@ -484,7 +484,11 @@
     "header": "ftlpu/vxm/native_tile.hpp",
     "system_type": "ftlpu::VxmSlice",
     "port_accessor": "vxm",
-    "program": "NVX1",
+    "program": "NVX3",
+    "groups": 8,
+    "sfus": 8,
+    "input_bytes_per_lane": 64,
+    "output_bytes_per_lane": 32,
     "mirrored_stages": 8,
     "chain_lengths": [
       2,

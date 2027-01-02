@@ -6,12 +6,7 @@
 #include "ftlpu/vxm/route_lane.hpp"
 #include "ftlpu/vxm/route_topk.hpp"
 #include "ftlpu/vxm/route_weights.hpp"
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-#include "ftlpu/vxm/column_engine.hpp"
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
 #include "ftlpu/vxm/group_engine.hpp"
-#endif
 #include <ostream>
 
 namespace ftlpu {
@@ -29,9 +24,7 @@ public:
   struct Output {
     std::size_t stream{}, byte_count{};
     std::array<std::array<std::uint8_t, 4>, kLanes> byte_values{};
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     std::optional<Hemisphere> destination{};
-#endif
   };
   VxmSlice() { reset(); }
   void reset() {
@@ -39,18 +32,13 @@ public:
       t.reset();
     for (auto &c : controllers_)
       c.reset();
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    columns_.clear();
-    command_.columns.reset();
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     groups_.clear();
     command_.groups.reset();
     group_masks_ = {};
-#endif
     controls_ = {};
     issued_stages_ = {};
     arithmetic_stages_ = {};
+    local_sfu_ = {}; local_forward_ = {}; local_feedback_ = {};
     launched_ = {};
     finished_.fill(true);
     input_ = {};
@@ -85,6 +73,7 @@ public:
       required_ = {};
       issued_stages_ = {};
       arithmetic_stages_ = {};
+      local_sfu_ = {}; local_forward_ = {}; local_feedback_ = {};
       topk_was_active_ = false;
     }
     idle_edges_ += n;
@@ -95,18 +84,12 @@ public:
     validate_vxm_command(c);
     wake();
     command_ = c;
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     groups_.clear();
     if (c.groups) {
       groups_.reserve(kTileCount);
       for (unsigned t = 0; t < kTileCount; ++t)
         groups_.emplace_back(*c.groups, c.resident.count, c.resident.interval);
     }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (c.columns)
-      columns_.resize(kTileCount);
-#endif
     active_ = true;
     command_cycle_ = cycle_;
     finished_.fill(false);
@@ -122,23 +105,11 @@ public:
   }
   const rtl::VxmTile &native_tile(std::size_t t) const { return tiles_.at(t); }
   bool tile_idle(std::size_t t) const {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (command_.groups) return finished_.at(t);
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (command_.columns)
-      return columns_.at(t).idle();
-#endif
     return tiles_.at(t).idle();
   }
   const rtl::VxmTile::Output &tile_output(std::size_t t) const {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (command_.groups) return groups_.at(t).output();
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (command_.columns)
-      return columns_.at(t).output();
-#endif
     return tiles_.at(t).output();
   }
   bool acquire_control(std::uint64_t owner) {
@@ -186,25 +157,21 @@ public:
   Hemisphere output_stream_destination(std::size_t s) const {
     return output_block_destination(s / 2);
   }
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
   bool grouped() const { return command_.groups.has_value(); }
   std::uint32_t group_inputs(unsigned sl, Hemisphere side) const {
     return grouped() ? group_masks_.at(sl)[hemisphere_index(side)] : 0;
   }
   std::uint8_t sfu_stages(unsigned sl) const {
-    return grouped() ? groups_.at(sl).sfu : 0;
+    return grouped() ? groups_.at(sl).sfu : local_sfu_.at(sl);
   }
   std::uint16_t feedback_stages(unsigned sl) const {
-    return grouped() ? groups_.at(sl).feedback : 0;
+    return grouped() ? groups_.at(sl).feedback : local_feedback_.at(sl);
   }
   std::uint8_t forwarded_groups(unsigned sl) const {
-    return grouped() ? groups_.at(sl).forwarded : 0;
+    return grouped() ? groups_.at(sl).forwarded : local_forward_.at(sl);
   }
-#endif
   Hemisphere output_stream_destination(const Output &o) const {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (o.destination) return *o.destination;
-#endif
     return output_stream_destination(o.stream);
   }
   InputBuffer &input_buffer(std::size_t t) { return buffers_.at(t); }
@@ -227,7 +194,6 @@ public:
   }
   std::size_t cycle() const { return cycle_ + idle_edges_; }
   std::array<bool, 32> tile_required(std::size_t t) const {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (grouped()) {
       std::array<bool, 32> r{};
       if (cycle_ >= command_cycle_ + t) {
@@ -237,11 +203,6 @@ public:
       }
       return r;
     }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-    if (command_.columns)
-      return columns_.at(t).required_streams(column_edge(t));
-#endif
     return tiles_.at(t).required_streams();
   }
   bool expects_input(std::size_t t) const {
@@ -254,7 +215,6 @@ public:
       required_[t].reset();
       valid_[t] = 0;
       requested_[t] = 0;
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
       if (grouped()) {
         group_masks_[t] = {};
         if (cycle_ >= command_cycle_ + t) {
@@ -268,19 +228,6 @@ public:
         }
         continue;
       }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-      if (timing && command_.columns) {
-        const auto r = tile_required(t);
-        for (unsigned s = 0; s < r.size(); ++s)
-          if (r[s]) requested_[t] |= 1u << s;
-        if (requested_[t]) {
-          required_[t].emplace();
-          std::copy(r.begin(), r.end(), required_[t]->begin());
-        }
-        continue;
-      }
-#endif
       if (timing) {
         auto mask = requested_[t] = tiles_[t].required_mask();
         if (mask) required_[t].emplace();
@@ -306,7 +253,6 @@ public:
   }
   void read_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
                     std::size_t column, StreamDirection direction, bool timing = false) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (grouped()) {
       for (unsigned d = 0; d < 2; ++d) {
         StreamInputPort port(fabric[d], column, direction, "NVX3 input");
@@ -328,7 +274,6 @@ public:
       }
       return;
     }
-#endif
     for (unsigned t = 0; t < kTileCount; ++t) {
       if (timing) {
         for (auto mask = requested_[t]; mask; mask &= mask - 1) {
@@ -355,7 +300,6 @@ public:
   void
   consume_streams(std::array<StreamRegisterFabric, hw::kHemispheres> &fabric,
                   std::size_t column, StreamDirection direction) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (grouped()) {
       for (unsigned t = 0; t < kTileCount; ++t)
         for (unsigned d = 0; d < 2; ++d)
@@ -366,7 +310,6 @@ public:
           }
       return;
     }
-#endif
     if (topk_was_active_)
       return;
     for (unsigned t = 0; t < kTileCount; ++t)
@@ -390,14 +333,13 @@ public:
       v.clear();
     issued_stages_ = {};
     arithmetic_stages_ = {};
+    local_sfu_ = {}; local_forward_ = {}; local_feedback_ = {};
     topk_was_active_ = topk_.active();
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
     if (grouped()) {
       tick_groups(os, log_tile, timing);
       ++cycle_;
       return;
     }
-#endif
     if (topk_was_active_) {
       for (unsigned t = 0; t < kTileCount; ++t)
         topk_.tick_tile(t, buffers_[t], [&](unsigned l) -> VxmRouteLane & {
@@ -434,28 +376,6 @@ public:
             in.stream[s][l] = b[l][s];
         buffers_[t].release_after_issue();
       }
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-      if (command_.columns) {
-        const auto next = controllers_[t].tick(
-            active_ && cycle_ == command_cycle_ + t
-                ? std::optional(command_.resident)
-                : std::nullopt,
-            load_ready, true, pre.done);
-        in.configure = controls_[t].load;
-        in.execute = controls_[t].execute;
-        if (timing && !captured_[t])
-          for (auto mask = valid_[t]; mask; mask &= mask - 1)
-            in.stream[std::countr_zero(mask)].fill(0);
-        const auto &out = columns_[t].tick(column_edge(t), *command_.columns,
-                                           command_.resident, bool(in.configure),
-                                           in.execute, in, tiles_[t], timing);
-        publish(t, next, in, out, os, log_tile);
-        sampled_[t] = UINT32_MAX;
-        in = {};
-        captured_[t] = false;
-        continue;
-      }
-#endif
       in.configure = load_ready ? controls_[t].load : std::nullopt;
       in.execute = controls_[t].execute && pre.execute_ready;
       in.phase = command_.phase.value_or(controls_[t].phase);
@@ -486,7 +406,8 @@ public:
   }
 
 private:
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
+  std::array<std::uint8_t, kTileCount> local_sfu_{}, local_forward_{};
+  std::array<std::uint16_t, kTileCount> local_feedback_{};
   std::vector<rtl::VxmGroupEngine> groups_;
   std::array<std::array<std::uint32_t, 2>, kTileCount> group_masks_{};
   void tick_groups(std::ostream *os, std::optional<std::size_t> log_tile, bool timing) {
@@ -524,18 +445,14 @@ private:
       command_.groups.reset();
     }
   }
-#endif
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-  std::vector<rtl::VxmColumnEngine> columns_;
-  unsigned column_edge(std::size_t t) const {
-    return cycle_ > command_cycle_ + t ? unsigned(cycle_ - command_cycle_ - t) : 0;
-  }
-#endif
   void publish(unsigned t, const rtl::VxmController::Output &next,
                const rtl::VxmTile::Input &in, const rtl::VxmTile::Output &out,
                std::ostream *os, std::optional<std::size_t> log_tile) {
     issued_stages_[t] = out.issued_stages;
     arithmetic_stages_[t] = out.arithmetic_stages;
+    local_sfu_[t] = out.sfu;
+    local_feedback_[t] = out.feedback;
+    local_forward_[t] = out.forwarded;
     controls_[t] = next;
     if (next.fault || out.fault)
       throw std::logic_error("native VXM tile/controller fault");
@@ -555,9 +472,6 @@ private:
       *os << "native VXM cycle=" << cycle_ << " SL=" << t
           << " load=" << bool(in.configure) << " execute=" << in.execute
           << " done=" << out.done
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-          << (command_.columns ? " columns=1" : "")
-#endif
           << '\n';
   }
 

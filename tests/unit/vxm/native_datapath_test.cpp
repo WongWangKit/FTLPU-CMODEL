@@ -215,9 +215,16 @@ void timed_feedback() {
   fast.tick(launch, true);
   VxmTile::Input op;
   op.immediate[0] = 0;
-  // Both mirrored stages need the same LUT port. Timing alone cannot
-  // prove that one of the two data-dependent requests can be omitted.
-  reject([&] { for (unsigned edge = 0; edge < 16; ++edge) fast.tick(op, true); });
+  unsigned launches = 0;
+  for (unsigned edge = 0; edge < 16; ++edge) {
+    const auto &out = fast.tick(op, true);
+    check(!out.fault, "independent NVX3 LUT issue");
+    if (out.sfu) {
+      check(out.sfu == 0x11 && !out.arithmetic_stages, "SFU issue must not consume ALU slots");
+      ++launches;
+    }
+  }
+  check(launches == 1 && fast.idle(), "mirrored SFUs did not drain");
 }
 
 template<class Word = MemPort::Word>

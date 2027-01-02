@@ -1,6 +1,8 @@
 # NVX3 分组 VXM 的整机接口与带宽实测
 
-本轮从 `main@48b587c` 建立临时分支 `codex/vxm-groups`，按 `new_vxm_fzd@c034138` 的 `tools/vxm/broadcast.hpp` 和 `organization.hpp` 移植分组、广播和 SFU 位置选择。两个源分支的共同基点为 `09374a5`。本轮没有合并研究分支的 NVX1、FIFO、模型排程或性能估计代码。
+> 当前分支默认仅支持 NVX3，包含本地流、广播和独立组。NVX1 / NVX2 镜像不能加载。当前本地流与测试命令见[整机接口](native_vxm_system.zh-CN.md)。下文保留初次移植时的构建开关、兼容性和带宽测量条件。
+
+初次移植从 `main@48b587c` 建立临时分支 `codex/vxm-groups`，按 `new_vxm_fzd@c034138` 的 `tools/vxm/broadcast.hpp` 和 `organization.hpp` 移植分组、广播和 SFU 位置选择。两个源分支的共同基点为 `09374a5`。本轮没有合并研究分支的 NVX1、FIFO、模型排程或性能估计代码。
 
 **结论**　在 LPU32 和 MAX 整机 CModel 中，16 条独立 FP16 ADD 或 MUL 链连续处理 96 行，每条链每拍接收一行。16 条 FP32 SUM 或 MAX 反馈链同样达到 II=1。16 个基本 ALU 在两类测试里都已占满。二元和反馈是分开执行的两种程序，不能据此把 16 次二元计算和 16 次累加合并计作同拍 32 次基本运算。
 

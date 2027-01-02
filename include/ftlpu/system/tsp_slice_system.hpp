@@ -483,10 +483,8 @@ public:
                     const auto& compute = mxms_[i].core().output().compute;
                     activity_.observe(activity_.compute[i], !compute.empty() && bool(compute.front()));
                 }
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
                 for (auto bits = vxm_.sfu_stages(0); bits; bits &= bits - 1)
                     activity_.observe(activity_.sfu[std::countr_zero(bits)], true);
-#endif
                 const auto stages = vxm_.arithmetic_stages(0);
                 for (auto bits = stages; bits; bits &= bits - 1) {
                     const auto stage = static_cast<std::size_t>(std::countr_zero(bits));
@@ -781,11 +779,10 @@ private:
         bool mxm_program = false;
         for (std::size_t m = 0; m < kMxmCount; ++m)
             mxm_program |= !icu_.native_mxm_iq(m).program().runs.empty();
-        if (!mxm_program || (!icu_.native_vxm_iq().has_column_program() &&
-                             !icu_.native_vxm_iq().has_wave_program())
+        if (!mxm_program || !icu_.native_vxm_iq().has_wave_program()
             || !icu_.transport_overlap_enabled() || icu_.program_loading()
             || !icu_.program_issue_enabled())
-            throw StaticScheduleError("compute HOLD requires a mixed NVX2/MXM program and independent transport");
+            throw StaticScheduleError("compute HOLD requires a mixed NVX3 wave/MXM program and independent transport");
         if (!icu_.routing_iq().done() || !icu_.routing_descriptors().empty()
             || !routing_.idle() || routing_.plan_in_use() || routing_pending_
             || !expert_tasks_.idle() || !expert_weights_.idle()
@@ -1164,10 +1161,8 @@ private:
         std::size_t tile,
         std::size_t stream) const
     {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
         if (vxm_.grouped())
             return (vxm_.group_inputs(tile, source) >> stream) & 1u;
-#endif
         const auto& required = vxm_.required_streams_at(tile);
         if (!required.has_value() || !(*required)[stream]) {
             return false;
@@ -1322,12 +1317,10 @@ private:
                         break;
                     }
                     if (vxm_output_owns_destination) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
                         if (vxm_.grouped() && !vxm_requires_stream_from(source, tile, stream)
                             && source_fabric.segment_available_for_forwarding(
                                 transfer.source.column, tile, stream_id))
                             throw std::logic_error("NVX3 result conflicts with passive bridge");
-#endif
                         continue;
                     }
                     if (transfer.source.column == stream_layout_.vxm_input.column

@@ -1,4 +1,5 @@
 #pragma once
+#include "ftlpu/vxm/column_lut.hpp"
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
 #include "ftlpu/vxm/native_tile.hpp"
 #include <array>
@@ -24,7 +25,7 @@ struct VxmColumn {
   bool emit = false;
   unsigned issue = 0; // relative to command acceptance plus superlane skew
   unsigned output_pair = 0;
-  // Existing opcodes keep their column-specific meaning. Only NVX2
+  // Implicit functions depend on the candidate column. Candidate
   // opcodes 9..12 carry an explicit EXP/RCP/RSQRT/LOG selector.
   static constexpr unsigned implicit_function = 4;
   unsigned special_function = implicit_function;
@@ -37,8 +38,7 @@ struct VxmColumnProgram {
 
 inline constexpr unsigned kVxmColumnMaxDelay = 0;
 inline constexpr unsigned kVxmColumnMaxIssue = 1023;
-// NVX2 has a separate fully pipelined lane in every active column.
-// NVX1 still uses VxmAlu::ready() and its original issue restrictions.
+// Fully pipelined candidates must still fit the physical ALU and SFU slots.
 inline constexpr unsigned vxm_column_initiation_interval(rtl::VxmOperation) noexcept {
   return 1;
 }
@@ -68,12 +68,12 @@ static_assert(unsigned(rtl::VxmOperation::Log) + 1 == kVxmExplicitOpcode);
 inline unsigned vxm_column_opcode(const VxmColumn &c) {
   if (c.special_function == VxmColumn::implicit_function) {
     if (unsigned(c.op) >= kVxmExplicitOpcode)
-      throw std::invalid_argument("invalid NVX2 opcode");
+      throw std::invalid_argument("invalid VXM candidate opcode");
     return unsigned(c.op);
   }
   if (!kVxmAllColumnSpecial || c.special_function >= hw::config::kVxmLutFunctions ||
       !c.active || c.op != rtl::VxmOperation::Special0)
-    throw std::invalid_argument("invalid NVX2 explicit special function");
+    throw std::invalid_argument("invalid VXM candidate explicit special function");
   return kVxmExplicitOpcode + c.special_function;
 }
 
@@ -102,7 +102,7 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
   using O = rtl::VxmOperation;
   if (!count || count > kVxmResidentMaxCount || !interval || interval > 255 ||
       p.first_column >= 16)
-    throw std::invalid_argument("NVX2 issue fields");
+    throw std::invalid_argument("VXM candidate issue fields");
 
   std::array<unsigned, 16> sample{}, owner{};
   std::array<bool, 16> consumed{};
@@ -122,38 +122,38 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
       if (c.op != O::Bypass || c.issue || !empty(c.lhs) || !empty(c.rhs) ||
           c.emit || c.output != F::Fp32 || c.output_pair ||
           c.special_function != VxmColumn::implicit_function)
-        throw std::invalid_argument("NVX2 inactive column has payload");
+        throw std::invalid_argument("VXM candidate inactive column has payload");
       continue;
     }
     if (c.issue < 3 || c.issue > kVxmColumnMaxIssue ||
         (c.output != F::Fp32 && c.output != F::Bf16) ||
         (c.emit ? c.output_pair >= 8 || c.output_pair % vxm_column_pairs(c.output) : c.output_pair != 0))
-      throw std::invalid_argument("NVX2 issue or output format");
+      throw std::invalid_argument("VXM candidate issue or output format");
     if (vxm_column_opcode(c) < kVxmExplicitOpcode &&
         ((c.op == O::Special0 && !(j & 1)) ||
          (c.op > O::Special0 && j % 4 != 3)))
-      throw std::invalid_argument("NVX2 unsupported operation at physical column");
+      throw std::invalid_argument("VXM candidate unsupported operation at physical column");
     const bool special = c.op >= O::Special0;
     if (count > 1 && interval < vxm_column_initiation_interval(c.op))
-      throw std::invalid_argument("NVX2 initiation interval");
+      throw std::invalid_argument("VXM candidate initiation interval");
     const auto input = [&](const VxmColumnInput &a) {
       if (a.delay != 0)
-        throw std::invalid_argument("NVX2 input delay is not supported");
+        throw std::invalid_argument("VXM candidate input delay is not supported");
       if (a.index >= 16 ||
           (a.source != S::Immediate && a.bits))
-        throw std::invalid_argument("NVX2 input fields");
+        throw std::invalid_argument("VXM candidate input fields");
       switch (a.source) {
       case S::Stream: {
         if ((a.format != F::Bf16 && a.format != F::Fp32) ||
             a.index % vxm_column_pairs(a.format))
-          throw std::invalid_argument("NVX2 external source format or time");
+          throw std::invalid_argument("VXM candidate external source format or time");
         unsigned t = c.issue - 1;
         if (sample[a.index] && sample[a.index] != t)
-          throw std::invalid_argument("NVX2 stream has conflicting sample times");
+          throw std::invalid_argument("VXM candidate stream has conflicting sample times");
         const unsigned width = vxm_column_pairs(a.format);
         for (unsigned i = a.index; i < a.index + width; ++i) {
           if (owner[i] && owner[i] != width)
-            throw std::invalid_argument("NVX2 overlapping input SR formats");
+            throw std::invalid_argument("VXM candidate overlapping input SR formats");
           owner[i] = width;
         }
         sample[a.index] = t;
@@ -164,33 +164,33 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
           if ((c.op != O::Add && c.op != O::Max) || !c.emit ||
               c.output != F::Fp32 || a.format != F::Fp32 ||
               rtl::vxm_operation_cycles(c.op) != 1)
-            throw std::invalid_argument("NVX2 invalid reduction feedback");
+            throw std::invalid_argument("VXM candidate invalid reduction feedback");
           break;
         }
         const auto &src = p.columns[a.index];
         if (vxm_column_reduce(src, a.index))
-          throw std::invalid_argument("NVX2 reduction only exposes the final row");
+          throw std::invalid_argument("VXM candidate reduction only exposes the final row");
         if (!src.active || rank(a.index) >= rank(j) || src.output != a.format)
-          throw std::invalid_argument("NVX2 column order or format");
+          throw std::invalid_argument("VXM candidate column order or format");
         unsigned arrival = vxm_column_result(src) + vxm_column_distance(a.index,j);
         if (c.issue != arrival)
-          throw std::invalid_argument("NVX2 column operand must issue on the physical SR arrival edge");
+          throw std::invalid_argument("VXM candidate column operand must issue on the physical SR arrival edge");
         consumed[a.index] = true;
         break;
       }
       case S::Immediate:
         if (a.index || a.format != F::Fp32)
-          throw std::invalid_argument("NVX2 immediate format");
+          throw std::invalid_argument("VXM candidate immediate format");
         break;
       default:
-        throw std::invalid_argument("NVX2 missing or invalid input");
+        throw std::invalid_argument("VXM candidate missing or invalid input");
       }
     };
     input(c.lhs);
     if (vxm_column_binary(c.op))
       input(c.rhs);
     else if (!empty(c.rhs))
-      throw std::invalid_argument("NVX2 unary column has a second operand");
+      throw std::invalid_argument("VXM candidate unary column has a second operand");
     emitted |= c.emit;
     // Each physical bank has one read port per superlane and lane.
     for (unsigned i = 0; i < j; ++i) {
@@ -199,33 +199,23 @@ inline void validate_vxm_columns(const VxmColumnProgram &p, unsigned count,
       if (c.emit && x.emit && c.output_pair < x.output_pair + vxm_column_pairs(x.output) &&
           x.output_pair < c.output_pair + vxm_column_pairs(c.output) &&
           collision(vxm_column_result(c),vxm_column_result(x)))
-        throw std::invalid_argument("NVX2 output SR collision");
+        throw std::invalid_argument("VXM candidate output SR collision");
       if (special && x.op >= O::Special0 &&
           vxm_column_lut_port(i, vxm_column_lut(i,x)) ==
               vxm_column_lut_port(j, vxm_column_lut(j,c)) &&
           collision(c.issue,x.issue))
-        throw std::invalid_argument("NVX2 superlane LUT collision");
+        throw std::invalid_argument("VXM candidate superlane LUT collision");
     }
   }
   if (!emitted)
-    throw std::invalid_argument("NVX2 missing output");
+    throw std::invalid_argument("VXM candidate missing output");
   for (unsigned j=0;j<16;++j)
     if (p.columns[j].active && !p.columns[j].emit && !consumed[j])
-      throw std::invalid_argument("NVX2 unused column result");
+      throw std::invalid_argument("VXM candidate unused column result");
 }
 
-// NVX2 keeps the three-word NVX1 header and every legacy run verbatim.
-// Bit 1 of the per_token word distinguishes column runs. After start/tag,
-// count/interval/first_column/active, each active physical column contributes
-// two words and one literal word for each immediate operand.
-inline std::size_t vxm_column_record_words(const VxmColumnProgram &p) {
-  std::size_t n = 6;
-  for (const auto &c : p.columns)
-    if (c.active)
-      n += 2 + (c.lhs.source == VxmColumnSource::Immediate) +
-               (c.rhs.source == VxmColumnSource::Immediate);
-  return n;
-}
+// Compiler-only Schedule candidate payload. These words are never issued.
+// Group placement must resolve the graph before command encoding.
 inline void encode_vxm_columns(std::vector<std::uint32_t> &w,
                                const VxmColumnProgram &p) {
   unsigned active = 0;
@@ -235,7 +225,7 @@ inline void encode_vxm_columns(std::vector<std::uint32_t> &w,
   w.push_back(active);
   const auto wire = [](const VxmColumnInput &a) {
     if (a.delay)
-      throw std::invalid_argument("NVX2 input delay is not supported");
+      throw std::invalid_argument("VXM candidate input delay is not supported");
     return unsigned(a.source) | (a.index << 2) |
            (unsigned(a.format == rtl::Format::Bf16) << 6);
   };
@@ -264,7 +254,7 @@ inline VxmColumnProgram decode_vxm_columns(Reader &get) {
     if (opcode >= kVxmExplicitOpcode) {
       if (!kVxmAllColumnSpecial ||
           opcode >= kVxmExplicitOpcode + hw::config::kVxmLutFunctions)
-        throw std::invalid_argument("unsupported NVX2 explicit special opcode");
+        throw std::invalid_argument("unsupported VXM candidate explicit special opcode");
       c.op = rtl::VxmOperation::Special0;
       c.special_function = opcode - kVxmExplicitOpcode;
     } else {
@@ -280,7 +270,7 @@ inline VxmColumnProgram decode_vxm_columns(Reader &get) {
       a->index = (wire >> 2) & 15;
       a->format = (wire & 64) ? rtl::Format::Bf16 : rtl::Format::Fp32;
       if ((wire >> 7) & 127)
-        throw std::invalid_argument("NVX2 image contains a nonzero reserved input delay");
+        throw std::invalid_argument("candidate contains a nonzero reserved input delay");
       if (a->source == VxmColumnSource::Immediate)
         a->bits = get();
       wire >>= 14;

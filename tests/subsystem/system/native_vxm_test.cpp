@@ -109,7 +109,7 @@ void run_special(unsigned function, rtl::Format format, bool stagger = true) {
         "native VXM did not drain");
   for (unsigned t = 0; t < seen.size(); ++t) {
     check(seen[t] == beats, "native pair beat count");
-    check(first[t] == first[0] + t % hw::kTileRows + (t >= hw::kTileRows),
+    check(first[t] == first[0] + t % hw::kTileRows + (stagger && t >= hw::kTileRows),
           "VXM SL command wave or mirrored lookup timing");
     for (unsigned l = 0; l < hw::kLanesPerTile; ++l) {
       const float x = function == 0 ? float(l % 8) / 8 : 1.f + float(l % 8) / 8;
@@ -152,7 +152,7 @@ void routing_weights() {
         "native softmax weight");
   v.release_control(7);
 }
-// Exercise the decoded NVX1 command, both mirrored chains and the complete
+// Exercise the decoded NVX3 command, both mirrored chains and the complete
 // SL wave. Distinct lane data catches accidental replication of lanes 0..7.
 void repeated_rows(rtl::Format fmt, bool reduce) {
   auto sys = std::make_unique<TspSliceSystem>();
@@ -171,7 +171,7 @@ void repeated_rows(rtl::Format fmt, bool reduce) {
   auto words = encode_vxm_program_image({{{0,c,false}}});
   auto [decoded, rows] = decode_vxm_program_image(words);
   check(decoded.runs.front().command.resident.output_each == !reduce,
-        "lost NVX1 output mode");
+        "lost NVX3 output mode");
   icu.install_vxm_program(decoded, rows);
   icu.launch_vxm_program();
   const unsigned beats = fmt == rtl::Format::Fp32 ? 2 : 1;
@@ -237,10 +237,10 @@ void codec_and_rejection() {
   auto [decoded, rows] = decode_vxm_program_image(words);
   check(rows == 1 && encode_vxm_program_image(decoded) == words,
         "VXM image roundtrip");
-  check(words.at(9)==2, "NVX1 default flags changed");
+  check((words.at(5) >> 16)==2, "NVX3 default flags changed");
   for (auto flags : {4u,7u,8u}) {
     auto invalid = words;
-    invalid[9] = flags;
+    invalid[5] = (words[5] & 0xffffu) | (flags << 16);
     rejects([&] { decode_vxm_program_image(invalid); });
   }
   auto override = command(0);
@@ -260,7 +260,7 @@ void codec_and_rejection() {
   check(isa::decode_vxm_icu_instruction(packet) == topk, "Top-K roundtrip");
   packet.lanes[2] = 1;
   rejects([&] { isa::decode_vxm_icu_instruction(packet); });
-  // Arithmetic must be sent through NVX1. Reject the old ALU opcode here.
+  // Arithmetic must be sent through NVX3. Reject the old ALU opcode here.
   rejects([&] { isa::decode_vxm_icu_instruction({{1u << 2, 0, 0}}); });
   auto icu = std::make_unique<InstructionControlUnit>();
   VxmSlice v;
@@ -291,7 +291,7 @@ int main() {
     for (auto f : {rtl::Format::Fp16, rtl::Format::Bf16, rtl::Format::Fp32})
       for (unsigned op = 0; op < 4; ++op)
         run_special(op, f);
-    rejects([] { run_special(0, rtl::Format::Fp32, false); });
+    run_special(0, rtl::Format::Fp32, false);
     for (auto fmt : {rtl::Format::Bf16,rtl::Format::Fp32})
       for (bool reduce : {false,true}) repeated_rows(fmt,reduce);
     routing_weights();
