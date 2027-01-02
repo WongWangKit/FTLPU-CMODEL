@@ -69,6 +69,16 @@ AVX2 的收益用同一台 gpu01 屏蔽 AVX-512 分派来检查。控制组 `cap
 - 负例按原始诊断对照。[CModel 原生差分](pkt256-matrix.json)、[强制选择 AVX2 的逐拍核对](p256avx2-audit.json) 和 [SOFTWARE 运行时对照](runtime-pkt256.json) 保留历史失败。MAX 的 `subsystem.routing.control` 在原版和候选上均失败，未改硬件或阈值来消除失败。
 - 性能证据不包含模型权重和张量正文。归档由 `tools/simbench/archive.py`、`row_archive.py` 重读并验证。命令和校验入口见[复现说明](../../tools/simbench/README.md)。
 
+## 离线复核
+
+在含两个 ZIP 的目录运行以下命令。脚本重新核对时间、CPU、内存、页事件和设备调用区间，从归档的 18 份不同流水重新计算双窗口。已核实 68 次图运行和 96 个独立 FFN 请求，见 [复核记录](receipt.json)。原始张量留在测试目录，ZIP 保存输出摘要。新版本的数值验收仍需实跑。
+
+```bash
+python3 "$B/check_receipts.py" pkt256-evidence.zip base-pkt256-long.zip --receipt receipt.json
+```
+
+其中 `B` 指向 CModel 工作树的 `tools/simbench` 目录。
+
 ## 证据索引
 
 - 两层每轮共 2,311,888 条物理边沿记录，每条 128 字节，SHA-256 为 `b0977f24aa0fe3be03a36dd7a588c2b53acaacc5bf06b8dc059fb495300c8863`。另有 4,816 次 TX、8,832 次 RX、13,648 次 DMA、656 次 SXM 实际发令。27,952 条记录 SHA-256 为 `65db979aac5aaa9961493d843aac01e5fbe924e8ad81f79e1021638b3891cb67`。原版、原生优化版、AVX2 对照在两种追踪模式下均一致。

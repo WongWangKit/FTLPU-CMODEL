@@ -173,6 +173,19 @@ images and actual runtime pipeline. The archive stores its relative-path
 manifest and deduplicated diagnostics without the model tensors. A new
 machine needs its own original control for each case and trace mode.
 
+## Verify already downloaded receipts
+
+```bash
+python3 "$B/check_receipts.py" pkt256-evidence.zip base-pkt256-long.zip --receipt receipt.json
+```
+
+This runs both ZIP validators, checks GNU time records, CPU affinity,
+package intervals and page histories, and recomputes the full diagnostic
+windows directly from the archived pipeline CSVs. Identical traces are
+parsed once per digest and duration. The archives retain output hashes
+instead of model tensors. Checking new numerical outputs still requires the
+frozen input fixtures and running the simulator.
+
 ## CPU fallback and stress verification
 
 On the Xeon hosts, the following optional procedure verifies the AVX2 path
